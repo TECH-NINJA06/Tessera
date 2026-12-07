@@ -1,0 +1,70 @@
+//! Usage metering: append-only events, summed per kind.
+
+use serde_json::Value;
+use sqlx::types::Json;
+use sqlx::{FromRow, PgConnection};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+pub const ENCODE_SOURCE_MINUTES: &str = "encode.source_minutes";
+pub const ENCODE_RENDITION_MINUTES: &str = "encode.rendition_minutes";
+pub const STORAGE_BYTES_WRITTEN: &str = "storage.bytes_written";
+pub const DELIVERY_BYTES: &str = "delivery.bytes";
+pub const DELIVERY_REQUESTS: &str = "delivery.requests";
+pub const UPLOAD_BYTES: &str = "upload.bytes";
+
+#[allow(clippy::too_many_arguments)]
+pub async fn record(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    kind: &str,
+    quantity: f64,
+    asset: Option<Uuid>,
+    revision: Option<Uuid>,
+    detail: Option<&Value>,
+) -> Result<(), sqlx::Error> {
+    if quantity <= 0.0 {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO usage_events (tenant_id, kind, quantity, asset_id, revision_id, detail)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(tenant)
+    .bind(kind)
+    .bind(quantity)
+    .bind(asset)
+    .bind(revision)
+    .bind(detail.map(Json))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UsageLine {
+    pub kind: String,
+    pub quantity: f64,
+    pub events: i64,
+}
+
+pub async fn summary(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+    asset: Option<Uuid>,
+) -> Result<Vec<UsageLine>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT kind, sum(quantity) AS quantity, count(*) AS events FROM usage_events
+         WHERE tenant_id = $1 AND occurred_at >= $2 AND occurred_at < $3
+           AND ($4::uuid IS NULL OR asset_id = $4)
+         GROUP BY kind ORDER BY kind",
+    )
+    .bind(tenant)
+    .bind(from)
+    .bind(to)
+    .bind(asset)
+    .fetch_all(conn)
+    .await
+}

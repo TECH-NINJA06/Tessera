@@ -1,0 +1,296 @@
+//! `/v1/connections`: storage connections (spec: "Core endpoints").
+//!
+//! `POST` validates the request, seals the credentials with the tenant's data key,
+//! stores the connection as `verifying` and returns 201 at once; the conformance
+//! check runs in the background and moves it to `active` or `failed`. Poll
+//! `GET /v1/connections/{id}`.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::IntoResponse;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tessera_conformance::KitProfile;
+use tessera_core::{ConnectionState, Provider, ids, vault};
+use tessera_db::connections::{self, ConnectionRow, NewConnection};
+use uuid::Uuid;
+
+use crate::auth::AuthContext;
+use crate::extract::{ApiJson, ApiQuery, PageParams, path_id};
+use crate::problem::{FieldError, Problem};
+use tessera_connector::provider::{self as providers, ConnectionOptions, Credentials};
+use crate::state::AppState;
+use crate::{ts, verify};
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateConnection {
+    pub name: String,
+    pub provider: Provider,
+    /// Tessera root prefix inside the bucket. Default `tessera`.
+    #[serde(default)]
+    pub root: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+    #[serde(default)]
+    pub region: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub credentials: Credentials,
+}
+
+pub fn view(row: &ConnectionRow) -> Value {
+    let mut v = json!({
+        "id": row.id,
+        "name": row.name,
+        "provider": row.provider,
+        "tier": row.tier,
+        "root": row.root,
+        "state": row.state,
+        "capabilities": row.capabilities.as_ref().map(|c| &c.0),
+        "conformance": row.conformance.as_ref().map(|c| &c.0),
+        "last_error": row.last_error.as_ref().map(|c| &c.0),
+        "created_at": ts(row.created_at),
+        "updated_at": ts(row.updated_at),
+        "verified_at": row.verified_at.map(ts),
+    });
+    if let Value::Object(opts) = &row.options.0 {
+        for (k, val) in opts {
+            v[k] = val.clone();
+        }
+    }
+    v
+}
+
+fn location(id: Uuid) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    if let Ok(v) = HeaderValue::from_str(&format!("/v1/connections/{id}")) {
+        h.insert(header::LOCATION, v);
+    }
+    h
+}
+
+pub async fn create(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    ApiJson(req): ApiJson<CreateConnection>,
+) -> Result<impl IntoResponse, Problem> {
+    let tenant = auth.tenant_id;
+    let mut errs = vec![];
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.len() > 200 {
+        errs.push(FieldError::new("name", "must be 1-200 characters"));
+    }
+    let root = match providers::normalize_root(req.root.as_deref().unwrap_or("tessera")) {
+        Ok(r) => r,
+        Err(m) => {
+            errs.push(FieldError::new("root", m));
+            String::new()
+        }
+    };
+    let options = ConnectionOptions {
+        bucket: req.bucket,
+        region: req.region,
+        endpoint: req.endpoint,
+        account_id: req.account_id,
+        path: req.path,
+    };
+    errs.extend(providers::validate(
+        req.provider,
+        &options,
+        &req.credentials,
+        state.config.dev_mode,
+    ));
+    if !errs.is_empty() {
+        return Err(Problem::invalid("connection.invalid_options", errs));
+    }
+
+    let id = ids::new_id();
+    let verification_id = ids::new_id();
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let dek = state.tenant_dek(&mut tx, tenant).await?;
+    let sealed = vault::seal(
+        &dek,
+        &vault::credentials_aad(tenant, id),
+        &req.credentials.to_sealable(),
+    );
+    drop(dek);
+    let options_json = serde_json::to_value(&options).expect("options serialize");
+    let row = connections::insert(
+        &mut tx,
+        &NewConnection {
+            id,
+            tenant_id: tenant,
+            name: &name,
+            provider: req.provider.as_str(),
+            tier: req.provider.tier().as_str(),
+            root: &root,
+            options: &options_json,
+            credentials: &sealed,
+            verification_id,
+        },
+    )
+    .await
+    .map_err(|e| {
+        if tessera_db::is_unique_violation(&e, connections::NAME_INDEX) {
+            Problem::new(
+                StatusCode::CONFLICT,
+                "connection.name_taken",
+                "Name already in use",
+            )
+            .detail(format!("a connection named {name:?} already exists"))
+        } else {
+            e.into()
+        }
+    })?;
+    tx.commit().await?;
+    verify::spawn(state.clone(), tenant, id, verification_id, KitProfile::Connect);
+    Ok((StatusCode::CREATED, location(id), Json(view(&row))))
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    ApiQuery(page): ApiQuery<PageParams>,
+) -> Result<Json<Value>, Problem> {
+    let limit = page.limit();
+    let after = page.uuid_cursor()?;
+    let mut tx = state.db.tenant_tx(auth.tenant_id).await?;
+    let rows = connections::list(&mut tx, auth.tenant_id, after, limit).await?;
+    tx.commit().await?;
+    let next = (rows.len() as i64 == limit)
+        .then(|| rows.last().map(|r| r.id.to_string()))
+        .flatten();
+    Ok(Json(json!({
+        "data": rows.iter().map(view).collect::<Vec<_>>(),
+        "next_cursor": next,
+    })))
+}
+
+async fn load(state: &AppState, tenant: Uuid, raw_id: &str) -> Result<ConnectionRow, Problem> {
+    let id = path_id(raw_id, "connection")?;
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let row = connections::get(&mut tx, tenant, id)
+        .await?
+        .ok_or_else(|| Problem::not_found("connection"))?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub async fn get(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Problem> {
+    Ok(Json(view(&load(&state, auth.tenant_id, &id).await?)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyRequest {
+    #[serde(default)]
+    pub profile: Option<String>,
+}
+
+/// Re-run the conformance check (`{"profile": "full"}` runs every check).
+pub async fn verify(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+    body: bytes::Bytes,
+) -> Result<impl IntoResponse, Problem> {
+    // The body is optional.
+    let req: VerifyRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        VerifyRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            Problem::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "request.invalid_body",
+                "Invalid request body",
+            )
+            .detail(e.to_string())
+        })?
+    };
+    let profile = match req.profile.as_deref() {
+        None | Some("connect") => KitProfile::Connect,
+        Some("full") => KitProfile::Full,
+        Some(_) => {
+            return Err(Problem::invalid(
+                "connection.invalid_options",
+                vec![FieldError::new("profile", "must be \"connect\" or \"full\"")],
+            ));
+        }
+    };
+    let tenant = auth.tenant_id;
+    let id = path_id(&id, "connection")?;
+    let verification_id = ids::new_id();
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let row = connections::start_verification(&mut tx, tenant, id, verification_id)
+        .await?
+        .ok_or_else(|| Problem::not_found("connection"))?;
+    tx.commit().await?;
+    state.forget_connection(tenant, id);
+    verify::spawn(state.clone(), tenant, id, verification_id, profile);
+    Ok((StatusCode::ACCEPTED, Json(view(&row))))
+}
+
+pub async fn delete(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Problem> {
+    let tenant = auth.tenant_id;
+    let id = path_id(&id, "connection")?;
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let in_use = connections::count_assets(&mut tx, tenant, id).await?;
+    if in_use > 0 {
+        return Err(Problem::new(
+            StatusCode::CONFLICT,
+            "connection.in_use",
+            "Connection in use",
+        )
+        .detail(format!("{in_use} asset(s) use this connection; delete them first"))
+        .with("assets", in_use));
+    }
+    let row = connections::soft_delete(&mut tx, tenant, id)
+        .await?
+        .ok_or_else(|| Problem::not_found("connection"))?;
+    tx.commit().await?;
+    state.forget_connection(tenant, id);
+    Ok(Json(view(&row)))
+}
+
+/// Spec: "GET /v1/connections/{id}/health: token validity, quota burn, last error".
+pub async fn health(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Problem> {
+    let row = load(&state, auth.tenant_id, &id).await?;
+    let live = state.cached_connection(auth.tenant_id, row.id);
+    let state_enum: Option<ConnectionState> = row.state.parse().ok();
+    Ok(Json(json!({
+        "id": row.id,
+        "state": row.state,
+        "credentials": {
+            // Static keys and service accounts do not expire; they were valid at the
+            // last successful verification.
+            "valid": match state_enum {
+                Some(ConnectionState::Active) => Some(true),
+                Some(ConnectionState::Failed) => Some(false),
+                _ => None,
+            },
+            "checked_at": row.verified_at.map(ts),
+        },
+        "quota": live.as_ref().map(|c| c.budgets().snapshots()),
+        "io": live.as_ref().map(|c| c.io_stats()),
+        "last_error": row.last_error.as_ref().map(|e| &e.0),
+    })))
+}

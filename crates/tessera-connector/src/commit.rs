@@ -17,7 +17,6 @@
 //! reader ever sees a partial revision.
 
 use bytes::Bytes;
-use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 
 use crate::connection::{Connection, ConnectorError};
@@ -34,6 +33,12 @@ pub enum CommitError {
     AlreadyCommitted(String),
     #[error("commit record read-back mismatch at {0} (concurrent writer?)")]
     ReadBackMismatch(String),
+    #[error("{path}: expected committed generation {expected}, found {found:?}")]
+    GenerationConflict {
+        path: String,
+        expected: u64,
+        found: Option<u64>,
+    },
     #[error(transparent)]
     Connector(#[from] ConnectorError),
 }
@@ -95,6 +100,23 @@ pub enum CommitRead {
     Committed(serde_json::Value),
 }
 
+/// Verify records 16 at a time. (Batches of `join_all` rather than a stream
+/// combinator: futures built by a closure kept inside a stream are not provably
+/// `Send` when borrowed, which callers spawned onto tokio need.)
+async fn verify_all(
+    conn: &Connection,
+    records: &[ObjectRecord],
+    trust_etag: bool,
+) -> Result<Vec<Verification>, ConnectorError> {
+    let mut out = Vec::with_capacity(records.len());
+    for batch in records.chunks(16) {
+        for v in futures::future::join_all(batch.iter().map(|r| verify_object(conn, r, trust_etag))).await {
+            out.push(v?);
+        }
+    }
+    Ok(out)
+}
+
 fn commit_path(revision_prefix: &str) -> String {
     format!("{}/{}", revision_prefix.trim_end_matches('/'), COMMIT_FILE)
 }
@@ -141,11 +163,7 @@ pub async fn commit_revision(
         .contains(&crate::capability::ExposedChecksum::EtagIsMd5);
 
     // Step 2: verify every object, bounded concurrency.
-    let verifications: Vec<Verification> = futures::stream::iter(records)
-        .map(|rec| verify_object(conn, rec, trust_etag))
-        .buffer_unordered(16)
-        .try_collect()
-        .await?;
+    let verifications = verify_all(conn, records, trust_etag).await?;
     let failed: Vec<Verification> = verifications.iter().filter(|v| !v.ok).cloned().collect();
     if !failed.is_empty() {
         return Err(CommitError::VerificationFailed(failed));
@@ -196,6 +214,117 @@ pub async fn commit_revision(
         mode,
         verifications,
         repaired_torn_record: repaired,
+    })
+}
+
+/// Commit generation `generation` of a revision (spec: "A lazy revision stays
+/// committed while rungs are added; each addition is a new tessera.json
+/// generation"). `body` must carry `"generation": generation`.
+///
+/// - Generation 1 is [`commit_revision`]: create-only.
+/// - Generation `n > 1` replaces a committed generation `n - 1`: conditional on its
+///   ETag (If-Match) where the provider supports it, else overwrite and read back.
+///   Object stores replace objects atomically; `fs` connections use OpenDAL's
+///   atomic write directory, so a reader sees the old record or the new one.
+/// - Re-committing an identical body is a no-op success, so a step retried after a
+///   crash that happened right after its commit converges.
+pub async fn commit_generation(
+    conn: &Connection,
+    revision_prefix: &str,
+    records: &[ObjectRecord],
+    body: &serde_json::Value,
+    generation: u64,
+) -> Result<CommitOutcome, CommitError> {
+    let path = commit_path(revision_prefix);
+    let existing = read_commit(conn, revision_prefix).await?;
+    if let CommitRead::Committed(current) = &existing
+        && current == body
+    {
+        return Ok(CommitOutcome {
+            commit_path: path,
+            mode: CommitMode::ReadBackVerified,
+            verifications: vec![],
+            repaired_torn_record: false,
+        });
+    }
+    if generation <= 1 {
+        return commit_revision(conn, revision_prefix, records, body).await;
+    }
+    let current_gen = match &existing {
+        CommitRead::Committed(c) => c["generation"].as_u64().unwrap_or(1),
+        _ => {
+            return Err(CommitError::GenerationConflict {
+                path,
+                expected: generation - 1,
+                found: None,
+            });
+        }
+    };
+    if current_gen != generation - 1 {
+        return Err(CommitError::GenerationConflict {
+            path,
+            expected: generation - 1,
+            found: Some(current_gen),
+        });
+    }
+
+    let caps = conn.capabilities();
+    let trust_etag = caps
+        .checksums
+        .exposed
+        .contains(&crate::capability::ExposedChecksum::EtagIsMd5);
+    let verifications = verify_all(conn, records, trust_etag).await?;
+    let failed: Vec<Verification> = verifications.iter().filter(|v| !v.ok).cloned().collect();
+    if !failed.is_empty() {
+        return Err(CommitError::VerificationFailed(failed));
+    }
+
+    let sealed = seal(body);
+    let etag = conn.stat(&path).await?.etag().map(str::to_string);
+    let if_match_supported = conn.operator().info().capability().write_with_if_match;
+    let mode = match etag.filter(|_| if_match_supported) {
+        Some(etag) => {
+            match conn
+                .write_with(
+                    &path,
+                    sealed.clone(),
+                    opendal::options::WriteOptions {
+                        if_match: Some(etag),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                Ok(_) => CommitMode::ConditionalWrite,
+                Err(ConnectorError::ConditionFailed(_)) => {
+                    return Err(CommitError::GenerationConflict {
+                        path,
+                        expected: generation - 1,
+                        found: None,
+                    });
+                }
+                // Providers that declare If-Match but refuse it fall back below.
+                Err(ConnectorError::Unsupported(_)) => {
+                    conn.write(&path, sealed.clone()).await?;
+                    CommitMode::ReadBackVerified
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        None => {
+            conn.write(&path, sealed.clone()).await?;
+            CommitMode::ReadBackVerified
+        }
+    };
+    let stored = conn.read_all(&path).await?;
+    if sha256_hex(&stored) != sha256_hex(&sealed) {
+        return Err(CommitError::ReadBackMismatch(path));
+    }
+    Ok(CommitOutcome {
+        commit_path: path,
+        mode,
+        verifications,
+        repaired_torn_record: false,
     })
 }
 
@@ -308,5 +437,32 @@ mod tests {
             .unwrap();
         assert!(out.repaired_torn_record);
         assert!(is_committed(&c, p).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn generations_replace_in_order_and_retries_converge() {
+        let c = Connection::memory("gen");
+        let rec = crate::verify::write_recorded(&c, "r/seg1", Bytes::from_static(b"segment"))
+            .await
+            .unwrap();
+        let g1 = serde_json::json!({"generation": 1, "state": "fast_start_ready"});
+        let g2 = serde_json::json!({"generation": 2, "state": "committed"});
+        // Generation 2 cannot skip generation 1.
+        assert!(matches!(
+            commit_generation(&c, "r", &[rec.clone()], &g2, 2).await,
+            Err(CommitError::GenerationConflict { .. })
+        ));
+        commit_generation(&c, "r", &[rec.clone()], &g1, 1).await.unwrap();
+        // A retried generation-1 commit with the same body is a no-op.
+        commit_generation(&c, "r", &[rec.clone()], &g1, 1).await.unwrap();
+        commit_generation(&c, "r", &[rec.clone()], &g2, 2).await.unwrap();
+        assert_eq!(read_commit(&c, "r").await.unwrap(), CommitRead::Committed(g2.clone()));
+        commit_generation(&c, "r", &[rec.clone()], &g2, 2).await.unwrap();
+        // A stale writer that still thinks generation 1 is current is refused.
+        let other = serde_json::json!({"generation": 2, "state": "other"});
+        assert!(matches!(
+            commit_generation(&c, "r", &[rec], &other, 2).await,
+            Err(CommitError::GenerationConflict { found: Some(2), .. })
+        ));
     }
 }

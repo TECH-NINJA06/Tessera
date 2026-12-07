@@ -7,6 +7,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+tessera-core.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
 opendal = { workspace = true, features = [
   "services-fs", "services-memory", "services-s3", "services-gcs",
   "services-azblob", "services-b2", "services-gdrive", "services-onedrive",

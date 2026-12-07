@@ -1,0 +1,489 @@
+//! The steps of a revision's job graph, as plain async functions.
+//!
+//! Each step is idempotent and records its own outcome in D0 (revision state, job
+//! row, asset metadata), so the same function runs as a Temporal activity or under
+//! the in-process runner, and a retried step converges on one result.
+//!
+//! Errors split in two:
+//! - [`StepError::Retryable`]: infrastructure (database, provider, ffprobe did not
+//!   start). The engine retries; when retries run out it calls [`fail_revision`].
+//! - [`StepError::Fatal`]: retrying cannot help (source deleted, connection not
+//!   active). The step has already marked the revision failed.
+//!
+//! A source Tessera cannot process is not an error: the probe returns
+//! `accepted: false` with the rejection code, and the revision is failed with it.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tessera_connector::provider::{self, SealedConnection};
+use tessera_connector::{Connection, ConnectorError};
+use tessera_core::vault::KeyWrapper;
+use tessera_core::{ConnectionState, JobKind, JobState, RevisionState};
+use tessera_db::revisions::Transition;
+use tessera_db::{Db, Tx, assets, connections, jobs, revisions, tenants};
+use tessera_encode::probe::{MediaInfo, MediaKind, ProbeCommand, Rejection, analyze, run_ffprobe};
+use tessera_rangeproxy::{ProxyConfig, RangeProxy};
+use uuid::Uuid;
+
+/// What every step needs. One per worker process.
+pub struct Deps {
+    pub db: Db,
+    pub keys: KeyWrapper,
+    pub probe: ProbeCommand,
+    pub proxy: ProxyConfig,
+    /// Recorded on job rows.
+    pub worker_id: String,
+    pub media: crate::media::MediaConfig,
+}
+
+/// A revision with everything a step needs to work on it.
+pub struct Loaded {
+    pub rev: revisions::RevisionRow,
+    pub asset: assets::AssetRow,
+    pub conn: Arc<Connection>,
+    /// Tessera root prefix of the connection.
+    pub root: String,
+}
+
+impl Loaded {
+    /// `<root>/<asset_id>/<revision_id>` (spec: "Folder layout in customer storage").
+    pub fn revision_prefix(&self) -> String {
+        format!("{}/{}/{}", self.root, self.asset.id, self.rev.id)
+    }
+}
+
+/// Load the revision, its asset and its (active) connection, opened.
+pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> {
+    let t = job.tenant_id;
+    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+    let rev = revisions::get(&mut tx, t, job.revision_id)
+        .await
+        .map_err(retry)?
+        .ok_or_else(|| StepError::Fatal {
+            code: "revision.not_found".into(),
+            detail: "the revision no longer exists".into(),
+        })?;
+    let Some(asset) = assets::get(&mut tx, t, job.asset_id).await.map_err(retry)? else {
+        drop(tx);
+        return Err(fatal(deps, job, "asset.not_found", "the asset was deleted".into()).await);
+    };
+    let conn_row = connections::get(&mut tx, t, asset.connection_id)
+        .await
+        .map_err(retry)?
+        .filter(|c| c.state == ConnectionState::Active.as_str());
+    let Some(conn_row) = conn_row else {
+        drop(tx);
+        return Err(fatal(deps, job, "connection.not_active", "the asset's connection is not active".into()).await);
+    };
+    let dek = tenant_dek(deps, &mut tx, t).await?;
+    tx.commit().await.map_err(retry)?;
+    let opened = provider::open_sealed(
+        &SealedConnection {
+            id: conn_row.id,
+            tenant_id: t,
+            provider: &conn_row.provider,
+            options: &conn_row.options.0,
+            credentials: conn_row.credentials.as_deref(),
+            capabilities: conn_row.capabilities.as_ref().map(|c| &c.0),
+        },
+        &dek,
+        false,
+    );
+    drop(dek);
+    match opened {
+        Ok((c, _)) => Ok(Loaded {
+            rev,
+            asset,
+            conn: Arc::new(c),
+            root: conn_row.root,
+        }),
+        Err(e) => Err(fatal(deps, job, "connection.invalid", e.to_string()).await),
+    }
+}
+
+/// Identifies the revision a workflow works on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetJob {
+    pub tenant_id: Uuid,
+    pub asset_id: Uuid,
+    pub revision_id: Uuid,
+}
+
+impl AssetJob {
+    /// Workflow id: one workflow per revision.
+    pub fn workflow_id(&self) -> String {
+        format!("revision-{}", self.revision_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProbeOutcome {
+    pub accepted: bool,
+    pub rejection: Option<Rejection>,
+    pub kind: Option<MediaKind>,
+    pub duration_s: Option<f64>,
+    /// Bytes the range proxy read from the provider (E4: well under the file size).
+    pub origin_bytes: u64,
+    pub source_bytes: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StepError {
+    #[error("{0}")]
+    Retryable(String),
+    #[error("{code}: {detail}")]
+    Fatal { code: String, detail: String },
+}
+
+pub fn retry(e: impl std::fmt::Display) -> StepError {
+    StepError::Retryable(e.to_string())
+}
+
+/// Mark the revision failed with `code` and fail any job still running.
+pub async fn fail_revision(
+    deps: &Deps,
+    job: &AssetJob,
+    code: &str,
+    detail: &str,
+) -> Result<(), StepError> {
+    let t = job.tenant_id;
+    let err = json!({"code": code, "detail": detail});
+    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+    match revisions::transition(&mut tx, t, job.revision_id, RevisionState::Failed, Some(&err))
+        .await
+        .map_err(retry)?
+    {
+        Transition::Applied | Transition::AlreadyThere | Transition::NotFound => {}
+        // Committed or superseded: a late failure report must not undo it.
+        Transition::Refused(_) => {}
+    }
+    for j in jobs::list_for_revision(&mut tx, t, job.revision_id)
+        .await
+        .map_err(retry)?
+    {
+        if j.state == JobState::Running.as_str() {
+            jobs::finish(&mut tx, t, j.id, JobState::Failed, None, Some(&err))
+                .await
+                .map_err(retry)?;
+        }
+    }
+    tx.commit().await.map_err(retry)?;
+    Ok(())
+}
+
+/// Fail the revision with `code`, then return the matching fatal error.
+pub async fn fatal(deps: &Deps, job: &AssetJob, code: &str, detail: String) -> StepError {
+    if let Err(e) = fail_revision(deps, job, code, &detail).await {
+        // The engine's own failure path records it on the next attempt.
+        return e;
+    }
+    StepError::Fatal {
+        code: code.into(),
+        detail,
+    }
+}
+
+async fn tenant_dek(
+    deps: &Deps,
+    tx: &mut Tx,
+    tenant: Uuid,
+) -> Result<tessera_core::vault::DataKey, StepError> {
+    let row = tenants::get(tx, tenant)
+        .await
+        .map_err(retry)?
+        .ok_or_else(|| retry("tenant row missing"))?;
+    deps.keys
+        .unwrap(&row.dek_wrapper, tenant, &row.wrapped_dek)
+        .await
+        .map_err(retry)
+}
+
+/// Step 1: probe the source through the range proxy and store its metadata.
+pub async fn probe(
+    deps: &Deps,
+    job: &AssetJob,
+    workflow_id: Option<&str>,
+) -> Result<ProbeOutcome, StepError> {
+    let t = job.tenant_id;
+    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+    let Some(rev) = revisions::get(&mut tx, t, job.revision_id)
+        .await
+        .map_err(retry)?
+    else {
+        return Err(StepError::Fatal {
+            code: "revision.not_found".into(),
+            detail: "the revision no longer exists".into(),
+        });
+    };
+    let asset = assets::get(&mut tx, t, job.asset_id)
+        .await
+        .map_err(retry)?;
+    match rev.state() {
+        Some(RevisionState::Pending | RevisionState::Probing) => {}
+        // Replay after success, or after a failure already recorded.
+        _ => return Ok(stored_outcome(&rev, asset.as_ref())),
+    }
+    let Some(asset) = asset else {
+        drop(tx);
+        return Err(fatal(deps, job, "asset.not_found", "the asset was deleted".into()).await);
+    };
+    let conn_row = connections::get(&mut tx, t, asset.connection_id)
+        .await
+        .map_err(retry)?;
+    let Some(conn_row) = conn_row.filter(|c| c.state == ConnectionState::Active.as_str()) else {
+        drop(tx);
+        return Err(fatal(
+            deps,
+            job,
+            "connection.not_active",
+            "the asset's connection is not active; verify it and retry".into(),
+        )
+        .await);
+    };
+    revisions::transition(&mut tx, t, rev.id, RevisionState::Probing, None)
+        .await
+        .map_err(retry)?;
+    let job_row = jobs::start(&mut tx, t, rev.id, JobKind::Probe, 0, &deps.worker_id, workflow_id)
+        .await
+        .map_err(retry)?;
+    let dek = tenant_dek(deps, &mut tx, t).await?;
+    tx.commit().await.map_err(retry)?;
+
+    let opened = provider::open_sealed(
+        &SealedConnection {
+            id: conn_row.id,
+            tenant_id: t,
+            provider: &conn_row.provider,
+            options: &conn_row.options.0,
+            credentials: conn_row.credentials.as_deref(),
+            capabilities: conn_row.capabilities.as_ref().map(|c| &c.0),
+        },
+        &dek,
+        false,
+    );
+    drop(dek);
+    let conn = match opened {
+        Ok((c, _creds)) => Arc::new(c),
+        Err(e) => return Err(fatal(deps, job, "connection.invalid", e.to_string()).await),
+    };
+
+    let started = Instant::now();
+    let meta = match conn.stat(&asset.source_path).await {
+        Ok(m) => m,
+        Err(ConnectorError::NotFound(_)) => {
+            return Err(fatal(
+                deps,
+                job,
+                "asset.source_not_found",
+                format!("no object at {:?}", asset.source_path),
+            )
+            .await);
+        }
+        Err(ConnectorError::PermissionDenied(_)) => {
+            return Err(fatal(
+                deps,
+                job,
+                "connection.permission_denied",
+                "the connection's credentials cannot read the source".into(),
+            )
+            .await);
+        }
+        Err(e) => return Err(retry(e)),
+    };
+    let source_version = source_version(&conn, &asset.source_path, &meta).await?;
+    let size = meta.content_length();
+
+    let (analyzed, origin_bytes, requests) = if size == 0 {
+        (
+            Err(Rejection {
+                code: "media.empty".into(),
+                detail: "the source is an empty file".into(),
+            }),
+            0,
+            0,
+        )
+    } else {
+        let proxy = RangeProxy::start(conn.clone(), &asset.source_path, deps.proxy.clone(), 0)
+            .await
+            .map_err(retry)?;
+        let mut cmd = deps.probe.clone();
+        let mut opts = deps.proxy.ffmpeg_input_options();
+        opts.extend(cmd.input_options);
+        cmd.input_options = opts;
+        let ran = run_ffprobe(&cmd, &proxy.url()).await;
+        let stats = proxy.stats();
+        proxy.shutdown().await;
+        let analyzed = match ran.map_err(retry)? {
+            Ok(json) => analyze(&json),
+            Err(rejection) => Err(rejection),
+        };
+        (analyzed, stats.origin_bytes, stats.requests)
+    };
+
+    let detail = json!({
+        "source_bytes": size,
+        "origin_bytes": origin_bytes,
+        "proxy_requests": requests,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+    });
+    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+    let outcome = match &analyzed {
+        Ok(info) => {
+            let metadata = serde_json::to_value(info).map_err(retry)?;
+            assets::set_probe(&mut tx, t, asset.id, &source_version, &metadata)
+                .await
+                .map_err(retry)?;
+            revisions::set_source_version(&mut tx, t, rev.id, &source_version)
+                .await
+                .map_err(retry)?;
+            jobs::finish(&mut tx, t, job_row.id, JobState::Succeeded, Some(&detail), None)
+                .await
+                .map_err(retry)?;
+            accepted(info, origin_bytes, size)
+        }
+        Err(rej) => {
+            let err = json!({"code": rej.code, "detail": rej.detail});
+            assets::set_probe(&mut tx, t, asset.id, &source_version, &json!({"rejection": err}))
+                .await
+                .map_err(retry)?;
+            revisions::transition(&mut tx, t, rev.id, RevisionState::Failed, Some(&err))
+                .await
+                .map_err(retry)?;
+            jobs::finish(&mut tx, t, job_row.id, JobState::Failed, Some(&detail), Some(&err))
+                .await
+                .map_err(retry)?;
+            ProbeOutcome {
+                accepted: false,
+                rejection: Some(rej.clone()),
+                kind: None,
+                duration_s: None,
+                origin_bytes,
+                source_bytes: size,
+            }
+        }
+    };
+    tx.commit().await.map_err(retry)?;
+    tracing::info!(
+        tenant = %t,
+        revision = %rev.id,
+        accepted = outcome.accepted,
+        origin_bytes,
+        source_bytes = size,
+        "probe finished"
+    );
+    Ok(outcome)
+}
+
+fn accepted(info: &MediaInfo, origin_bytes: u64, size: u64) -> ProbeOutcome {
+    ProbeOutcome {
+        accepted: true,
+        rejection: None,
+        kind: Some(info.kind),
+        duration_s: Some(info.duration_s),
+        origin_bytes,
+        source_bytes: size,
+    }
+}
+
+/// The outcome of a probe that already ran (a replayed step).
+fn stored_outcome(rev: &revisions::RevisionRow, asset: Option<&assets::AssetRow>) -> ProbeOutcome {
+    let info = asset
+        .and_then(|a| a.metadata.as_ref())
+        .and_then(|m| serde_json::from_value::<MediaInfo>(m.0.clone()).ok());
+    match info {
+        Some(info) => accepted(&info, 0, info.size_bytes.unwrap_or(0)),
+        None => ProbeOutcome {
+            accepted: false,
+            rejection: rev.error.as_ref().map(|e| Rejection {
+                code: e.0["code"].as_str().unwrap_or("revision.failed").into(),
+                detail: e.0["detail"].as_str().unwrap_or_default().into(),
+            }),
+            kind: None,
+            duration_s: None,
+            origin_bytes: 0,
+            source_bytes: 0,
+        },
+    }
+}
+
+/// Version token of the source (spec: "Source change detection"), with its
+/// strength from the connection's verified capabilities. Weak tokens (mtime and
+/// size only) also get a sample hash for the "checksum probe before reprocessing".
+async fn source_version(
+    conn: &Connection,
+    path: &str,
+    meta: &tessera_connector::opendal::Metadata,
+) -> Result<Value, StepError> {
+    let strength = conn.capabilities().version_token;
+    let weak = !matches!(
+        strength,
+        Some(tessera_connector::VersionTokenStrength::Strong | tessera_connector::VersionTokenStrength::Content)
+    );
+    let sample = if weak && meta.content_length() > 0 {
+        Some(sample_hash(conn, path, meta.content_length()).await.map_err(retry)?)
+    } else {
+        None
+    };
+    Ok(json!({
+        "etag": meta.etag(),
+        "version": meta.version(),
+        "last_modified": meta.last_modified().map(|t| t.to_string()),
+        "size": meta.content_length(),
+        "strength": strength,
+        "sample_sha256": sample,
+    }))
+}
+
+/// SHA-256 over the size and the first and last MiB.
+pub async fn sample_hash(conn: &Connection, path: &str, size: u64) -> Result<String, ConnectorError> {
+    use sha2::{Digest, Sha256};
+    const N: u64 = 1 << 20;
+    let mut h = Sha256::new();
+    h.update(size.to_le_bytes());
+    h.update(conn.read_range(path, 0, N.min(size)).await?);
+    if size > N {
+        let start = size - N.min(size - N);
+        h.update(conn.read_range(path, start, size - start).await?);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Has the source changed since `stored` was recorded?
+pub async fn source_changed(conn: &Connection, path: &str, stored: &Value) -> Result<bool, StepError> {
+    let meta = match conn.stat(path).await {
+        Ok(m) => m,
+        Err(ConnectorError::NotFound(_)) => {
+            return Err(StepError::Fatal {
+                code: "asset.source_not_found".into(),
+                detail: format!("no object at {path:?}"),
+            });
+        }
+        Err(e) => return Err(retry(e)),
+    };
+    if stored.is_null() {
+        return Ok(true);
+    }
+    let str_of = |v: &Value, k: &str| v[k].as_str().map(str::to_string);
+    // Strongest evidence first: a provider version id, then the ETag.
+    if let (Some(a), Some(b)) = (str_of(stored, "version"), meta.version()) {
+        return Ok(a != b);
+    }
+    if stored["size"].as_u64() != Some(meta.content_length()) {
+        return Ok(true);
+    }
+    if let (Some(a), Some(b)) = (str_of(stored, "etag"), meta.etag()) {
+        return Ok(a != b);
+    }
+    let mtime = meta.last_modified().map(|t| t.to_string());
+    if str_of(stored, "last_modified") == mtime {
+        return Ok(false);
+    }
+    // Weak token moved: checksum probe before reprocessing.
+    let Some(old) = str_of(stored, "sample_sha256") else {
+        return Ok(true);
+    };
+    Ok(sample_hash(conn, path, meta.content_length()).await.map_err(retry)? != old)
+}

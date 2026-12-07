@@ -14,10 +14,16 @@ use sqlx::{PgPool, Postgres};
 use uuid::Uuid;
 
 pub mod api_keys;
+pub mod assets;
 pub mod bootstrap;
 pub mod connections;
 pub mod idempotency;
+pub mod jobs;
+pub mod playback;
+pub mod revisions;
 pub mod tenants;
+pub mod uploads;
+pub mod usage;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -67,6 +73,21 @@ impl Db {
     /// transaction-local, so it never leaks to the next user of the connection.
     pub async fn tenant_tx(&self, tenant: Uuid) -> Result<Tx, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT set_config('tessera.tenant_id', $1, true)")
+            .bind(tenant.to_string())
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
+    /// A read-only snapshot transaction for views that read several tables: every
+    /// statement sees the same committed state (no read skew between, say, a
+    /// revision and its jobs while a worker commits).
+    pub async fn tenant_read_tx(&self, tenant: Uuid) -> Result<Tx, sqlx::Error> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
         sqlx::query("SELECT set_config('tessera.tenant_id', $1, true)")
             .bind(tenant.to_string())
             .execute(&mut *tx)

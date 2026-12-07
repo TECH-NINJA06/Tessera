@@ -38,10 +38,11 @@ socket2 = "0.6"
 sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio", "tls-rustls-ring", "postgres", "uuid", "time", "json", "migrate", "macros",
 ] }
-uuid = { version = "1", features = ["v4", "v7", "serde"] }
+uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 time = { version = "0.3", features = ["serde-well-known", "formatting", "parsing", "macros"] }
 aes-gcm = "0.10"
 zeroize = "1"
 tower = { version = "0.5", features = ["util"] }
+url = "2"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }

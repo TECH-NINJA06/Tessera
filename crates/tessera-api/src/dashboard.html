@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tessera dashboard</title>
+<style>
+  :root { --fg:#1d2330; --muted:#667085; --line:#e4e7ec; --bg:#f8f9fb; --accent:#3559e0; --ok:#12805c; --warn:#b54708; --bad:#b42318; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:var(--fg); background:var(--bg); }
+  header { display:flex; gap:12px; align-items:center; padding:12px 20px; background:#fff; border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  input, select, button { font:inherit; padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  button { cursor:pointer; } button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  nav button.active { border-color:var(--accent); color:var(--accent); }
+  main { padding:20px; max-width:1200px; margin:0 auto; }
+  section { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
+  h2 { font-size:15px; margin:0 0 12px; }
+  table { width:100%; border-collapse:collapse; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12px; }
+  tr.click { cursor:pointer; } tr.click:hover { background:#f2f4f7; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; background:#eef2ff; }
+  .s-active,.s-committed,.s-succeeded { background:#e7f6ef; color:var(--ok); }
+  .s-verifying,.s-probing,.s-encoding,.s-pending,.s-running,.s-fast_start_ready { background:#fff4e5; color:var(--warn); }
+  .s-failed,.s-deleted { background:#fdecea; color:var(--bad); }
+  .muted { color:var(--muted); } .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:16px; }
+  video { width:100%; background:#000; border-radius:6px; }
+  #err { color:var(--bad); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tessera</h1>
+  <input id="key" type="password" size="44" placeholder="API key: ak_… id.secret">
+  <button class="primary" onclick="saveKey()">Use key</button>
+  <nav>
+    <button data-tab="assets" class="active">Assets</button>
+    <button data-tab="connections">Connections</button>
+    <button data-tab="usage">Usage</button>
+  </nav>
+  <span id="err"></span>
+</header>
+<main>
+  <div id="assets">
+    <section><h2>Assets</h2><table id="asset-table"></table></section>
+    <div id="asset-detail"></div>
+  </div>
+  <div id="connections" hidden><section><h2>Connections</h2><table id="conn-table"></table></section></div>
+  <div id="usage" hidden><section><h2>Usage, last 30 days</h2><table id="usage-table"></table></section></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pill = (s) => `<span class="pill s-${esc(s)}">${esc(s)}</span>`;
+let key = sessionStorage.getItem('tessera-key') || '';
+$('#key').value = key;
+function saveKey() { key = $('#key').value.trim(); sessionStorage.setItem('tessera-key', key); refresh(); }
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { authorization: 'Bearer ' + key, ...(opts.headers || {}) } });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || body.title || r.status);
+  return body;
+}
+function show(tab) {
+  for (const b of document.querySelectorAll('nav button')) b.classList.toggle('active', b.dataset.tab === tab);
+  for (const id of ['assets', 'connections', 'usage']) $('#' + id).hidden = id !== tab;
+  refresh();
+}
+for (const b of document.querySelectorAll('nav button')) b.onclick = () => show(b.dataset.tab);
+async function refresh() {
+  $('#err').textContent = '';
+  if (!key) { $('#err').textContent = 'Paste an API key to start.'; return; }
+  try {
+    if (!$('#assets').hidden) await loadAssets();
+    if (!$('#connections').hidden) await loadConnections();
+    if (!$('#usage').hidden) await loadUsage();
+  } catch (e) { $('#err').textContent = e.message; }
+}
+async function loadAssets() {
+  const { data } = await api('/v1/assets?limit=100');
+  $('#asset-table').innerHTML = '<tr><th>Asset</th><th>Path</th><th>State</th><th>Duration</th><th>Created</th></tr>' +
+    data.slice().reverse().map(a => `<tr class="click" onclick="loadAsset('${esc(a.id)}')"><td class="mono">${esc(a.id)}</td>
+      <td>${esc(a.path)}</td><td>${pill(a.state)}</td><td>${a.duration_s ? a.duration_s.toFixed(1) + ' s' : ''}</td>
+      <td class="muted">${esc(a.created_at)}</td></tr>`).join('');
+}
+async function loadAsset(id) {
+  const a = await api('/v1/assets/' + id);
+  const rev = a.revisions[0] || { jobs: [] };
+  const jobs = (rev.jobs || []).map(j => `<tr><td>${esc(j.kind)}</td><td>${pill(j.state)}</td><td>${esc(j.attempts)}</td>
+      <td class="muted">${esc(j.started_at)}</td><td class="mono">${esc(JSON.stringify(j.error || j.detail || {})).slice(0, 160)}</td></tr>`).join('');
+  const pids = (a.playback_ids || []).map(p => `<tr><td class="mono">${esc(p.id)}</td><td>${esc(p.policy)}</td>
+      <td>${p.policy === 'public' ? `<button onclick="play('${esc(p.hls_url)}')">Play</button>` : '<span class="muted">needs a signed token</span>'}</td></tr>`).join('');
+  $('#asset-detail').innerHTML = `<div class="grid">
+    <section><h2>${esc(a.path)} ${pill(a.state)}</h2>
+      <p class="muted">Revision <span class="mono">${esc(rev.id)}</span>, rungs: ${esc((rev.rungs_materialized || []).join(', '))}</p>
+      ${a.error ? `<p id="err">${esc(a.error.code)}: ${esc(a.error.detail)}</p>` : ''}
+      <h2>Job timeline</h2><table><tr><th>Step</th><th>State</th><th>Attempts</th><th>Started</th><th>Detail</th></tr>${jobs}</table>
+      <h2 style="margin-top:12px">Playback IDs</h2><table>${pids || '<tr><td class="muted">none</td></tr>'}</table>
+      <p><button onclick="newPlayback('${esc(a.id)}')">Create public playback ID</button>
+         <button onclick="removeAsset('${esc(a.id)}')">Delete asset</button></p></section>
+    <section><h2>Player</h2><video id="player" controls playsinline></video>
+      <p class="muted mono">${esc(JSON.stringify(a.metadata && a.metadata.video ? {codec: a.metadata.video.codec, size: a.metadata.video.width + 'x' + a.metadata.video.height, fps: a.metadata.video.fps} : {}))}</p></section></div>`;
+}
+function play(url) {
+  const v = $('#player');
+  if (v.canPlayType('application/vnd.apple.mpegurl')) { v.src = url; }
+  else if (window.Hls && Hls.isSupported()) { const h = new Hls(); h.loadSource(url); h.attachMedia(v); }
+  v.play().catch(() => {});
+}
+async function newPlayback(asset) {
+  await api('/v1/playback-ids', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ asset_id: asset, policy: 'public' }) });
+  loadAsset(asset);
+}
+async function removeAsset(asset) {
+  if (!confirm('Delete this asset and its Tessera folders? The source file is kept.')) return;
+  await api('/v1/assets/' + asset, { method: 'DELETE' });
+  $('#asset-detail').innerHTML = ''; loadAssets();
+}
+async function loadConnections() {
+  const { data } = await api('/v1/connections?limit=100');
+  $('#conn-table').innerHTML = '<tr><th>Name</th><th>Provider</th><th>Bucket</th><th>Root</th><th>State</th><th>Last error</th></tr>' +
+    data.map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.provider)}</td><td>${esc(c.bucket || c.path)}</td><td class="mono">${esc(c.root)}</td>
+      <td>${pill(c.state)}</td><td class="muted">${esc(c.last_error ? c.last_error.code : '')}</td></tr>`).join('');
+}
+async function loadUsage() {
+  const u = await api('/v1/usage');
+  const fmt = (k, q) => k.endsWith('bytes') || k.endsWith('written') ? (q / 1e6).toFixed(2) + ' MB' : (Math.round(q * 1000) / 1000).toString();
+  $('#usage-table').innerHTML = '<tr><th>Kind</th><th>Quantity</th><th>Events</th></tr>' +
+    u.usage.map(l => `<tr><td>${esc(l.kind)}</td><td>${fmt(l.kind, l.quantity)}</td><td>${esc(l.events)}</td></tr>`).join('');
+}
+refresh();
+setInterval(() => { if (!$('#assets').hidden && !$('#asset-detail').innerHTML) loadAssets().catch(() => {}); }, 5000);
+</script>
+</body>
+</html>

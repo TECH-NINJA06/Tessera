@@ -40,6 +40,7 @@ pub enum VaultError {
 }
 
 /// A tenant's data key. Wiped on drop.
+#[derive(Clone)]
 pub struct DataKey(Zeroizing<[u8; 32]>);
 
 impl DataKey {
@@ -61,6 +62,7 @@ impl std::fmt::Debug for DataKey {
 }
 
 /// The local wrapper's master key.
+#[derive(Clone)]
 pub struct MasterKey(DataKey);
 
 impl MasterKey {
@@ -91,7 +93,7 @@ impl std::fmt::Debug for MasterKey {
 }
 
 /// Wraps and unwraps tenant data keys.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum KeyWrapper {
     Local(MasterKey),
 }

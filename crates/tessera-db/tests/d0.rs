@@ -122,6 +122,7 @@ async fn row_level_security_isolates_tenants() {
         .await
         .is_err()
     );
+    drop(c);
 
     // Tenant A sees its own.
     let mut tx = t.db.tenant_tx(a).await.unwrap();
@@ -267,5 +268,54 @@ async fn idempotency_claims() {
     idempotency::release(&mut tx, a, "k2").await.unwrap();
     assert!(matches!(idempotency::claim(&mut tx, a, "k2", b"fp").await.unwrap(), Claim::Proceed));
     tx.commit().await.unwrap();
+    t.cleanup().await;
+}
+
+#[tokio::test]
+async fn asset_revision_and_job_lifecycle() {
+    use tessera_core::{JobKind, JobState, RevisionState};
+    use tessera_db::{assets, jobs, revisions};
+    use tessera_db::revisions::Transition;
+    let Some(t) = TestDb::create().await else { return };
+    let a = tenant(&t, "a").await;
+    let c = connection(&t, a, "main").await;
+    let (asset, rev) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut tx = t.db.tenant_tx(a).await.unwrap();
+    assets::insert(
+        &mut tx,
+        &assets::NewAsset { id: asset, tenant_id: a, connection_id: c, source_path: "in/clip.mp4", storage_policy: "eager", ladder: None },
+    )
+    .await
+    .unwrap();
+    revisions::insert(&mut tx, rev, a, asset, &json!({"rungs": ["360p"]})).await.unwrap();
+    assets::set_current_revision(&mut tx, a, asset, rev).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mut tx = t.db.tenant_tx(a).await.unwrap();
+    // Guarded transitions.
+    assert_eq!(revisions::transition(&mut tx, a, rev, RevisionState::Committed, None).await.unwrap(), Transition::Refused("pending".into()));
+    assert_eq!(revisions::transition(&mut tx, a, rev, RevisionState::Probing, None).await.unwrap(), Transition::Applied);
+    assert_eq!(revisions::transition(&mut tx, a, rev, RevisionState::Probing, None).await.unwrap(), Transition::AlreadyThere);
+    assert_eq!(revisions::transition(&mut tx, a, Uuid::now_v7(), RevisionState::Probing, None).await.unwrap(), Transition::NotFound);
+
+    // Retried steps reuse their job row.
+    let j1 = jobs::start(&mut tx, a, rev, JobKind::Probe, 0, "w1", Some("wf")).await.unwrap();
+    let j2 = jobs::start(&mut tx, a, rev, JobKind::Probe, 0, "w2", None).await.unwrap();
+    assert_eq!(j1.id, j2.id);
+    assert_eq!((j2.attempts, j2.worker.as_deref(), j2.workflow_id.as_deref()), (2, Some("w2"), Some("wf")));
+    jobs::finish(&mut tx, a, j2.id, JobState::Succeeded, Some(&json!({"bytes": 1})), None).await.unwrap();
+    let list = jobs::list_for_revision(&mut tx, a, rev).await.unwrap();
+    assert_eq!((list.len(), list[0].state.as_str()), (1, "succeeded"));
+
+    assets::set_probe(&mut tx, a, asset, &json!({"etag": "x"}), &json!({"duration_s": 2.0})).await.unwrap();
+    let row = assets::get(&mut tx, a, asset).await.unwrap().unwrap();
+    assert_eq!(row.current_revision_id, Some(rev));
+    assert_eq!(row.metadata.unwrap().0["duration_s"], 2.0);
+    tx.commit().await.unwrap();
+
+    // The connection cannot be deleted from under its asset.
+    let mut tx = t.db.tenant_tx(a).await.unwrap();
+    assert_eq!(tessera_db::connections::count_assets(&mut tx, a, c).await.unwrap(), 1);
+    drop(tx);
     t.cleanup().await;
 }

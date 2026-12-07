@@ -132,6 +132,8 @@ pub const REQUIRED_CHECKS: &[&str] = &[
 struct Ctx<'a> {
     conn: &'a Connection,
     profile: KitProfile,
+    race_rounds: usize,
+    race_writers: usize,
     op: Operator,
     base: String,
     written: Vec<String>,
@@ -211,7 +213,9 @@ macro_rules! check {
             Ok(o) => o,
             Err(e) => fail(format!("error: {e:#}")),
         };
-        tracing::info!(id = $id, outcome = ?out.0, "{}", out.1);
+        // Debug only: provider error contexts can include URIs (and, for a failed
+        // presign check, a signed URL). The report carries the detail.
+        tracing::debug!(id = $id, outcome = ?out.0, "{}", out.1);
         $ctx.checks.push(CheckResult {
             id: $id,
             title: $title,
@@ -235,6 +239,8 @@ pub async fn run_kit(conn: &Connection, opts: &KitOptions) -> Report {
     let mut ctx = Ctx {
         conn,
         profile: opts.profile,
+        race_rounds: opts.race_rounds.max(1),
+        race_writers: opts.race_writers.max(2),
         op: conn.operator().clone(),
         base: format!("{}/{}", opts.prefix.trim_matches('/'), run_id),
         written: vec![],
@@ -675,8 +681,8 @@ async fn cond_race(ctx: &mut Ctx<'_>) -> anyhow::Result<CheckOut> {
             "create-only write not declared by OpenDAL for this service",
         ));
     }
-    let rounds = 5;
-    let writers = 8;
+    let rounds = ctx.race_rounds;
+    let writers = ctx.race_writers;
     let mut per_round = vec![];
     for round in 0..rounds {
         let p = ctx.path(&format!("cond/race-{round}.json"));

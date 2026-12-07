@@ -66,8 +66,11 @@ impl TestDb {
     /// Drop the database. Call at the end of each test (a panicking test leaks its
     /// database; they are named `tessera_test_*`).
     pub async fn cleanup(self) {
-        self.db.pool().close().await;
-        self.owner.close().await;
+        // `close` waits for checked-out connections; a test still holding one must
+        // not hang here. DROP ... WITH (FORCE) disconnects stragglers anyway.
+        let grace = std::time::Duration::from_secs(2);
+        let _ = tokio::time::timeout(grace, self.db.pool().close()).await;
+        let _ = tokio::time::timeout(grace, self.owner.close()).await;
         if let Ok(mut conn) = PgConnection::connect_with(&self.admin).await {
             let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP DATABASE IF EXISTS {} WITH (FORCE)",

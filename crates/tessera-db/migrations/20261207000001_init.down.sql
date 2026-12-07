@@ -1,0 +1,12 @@
+DROP FUNCTION IF EXISTS tessera_connections_to_verify();
+DROP FUNCTION IF EXISTS tessera_auth_lookup(text);
+DROP TABLE IF EXISTS idempotency_keys;
+DROP TABLE IF EXISTS playback_ids;
+DROP TABLE IF EXISTS jobs;
+ALTER TABLE IF EXISTS assets DROP CONSTRAINT IF EXISTS assets_current_revision_id_tenant_id_fkey;
+DROP TABLE IF EXISTS revisions;
+DROP TABLE IF EXISTS assets;
+DROP TABLE IF EXISTS connections;
+DROP TABLE IF EXISTS api_keys;
+DROP TABLE IF EXISTS tenants;
+DROP FUNCTION IF EXISTS tessera_current_tenant();

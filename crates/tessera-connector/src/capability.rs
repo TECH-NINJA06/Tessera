@@ -6,11 +6,11 @@
 //! turned off (EC-S07: a provider that claims conditional writes but does not enforce
 //! them loses the capability and commits fall back to read-back verification).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Tier;
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Verified {
     Untested,
@@ -19,7 +19,7 @@ pub enum Verified {
     Skipped { reason: String },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cap {
     pub declared: bool,
     pub verified: Verified,
@@ -47,7 +47,7 @@ impl Cap {
 
 /// How much a source's version token can be trusted to detect changes
 /// (spec: "Source change detection"). Ordered weakest to strongest.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum VersionTokenStrength {
     /// mtime + size only; a change needs a checksum probe before reprocessing.
@@ -60,7 +60,7 @@ pub enum VersionTokenStrength {
 
 /// Change feed the provider offers (spec: "Change feeds"); normalized later into one
 /// event stream.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeFeed {
     S3EventNotifications,
@@ -92,7 +92,7 @@ impl ChangeFeed {
 
 /// Checksum algorithms. `provider_native` lists what the provider computes server
 /// side; `exposed` is what actually reaches Tessera through OpenDAL's metadata.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChecksumKind {
     Md5,
@@ -105,7 +105,7 @@ pub enum ChecksumKind {
     DropboxContentHash,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ExposedChecksum {
     /// `Metadata::content_md5()` is populated.
@@ -114,7 +114,7 @@ pub enum ExposedChecksum {
     EtagIsMd5,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChecksumSupport {
     pub provider_native: Vec<ChecksumKind>,
     /// Filled by the conformance kit.
@@ -144,7 +144,7 @@ impl ChecksumSupport {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CapabilityDescriptor {
     pub scheme: String,
     pub tier: Tier,

@@ -1,0 +1,127 @@
+//! Shared application state.
+
+use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tessera_connector::Connection;
+use tessera_core::vault::{DataKey, KeyWrapper};
+use tessera_db::{Db, Tx, tenants};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+use crate::problem::Problem;
+
+#[derive(Debug, Clone)]
+pub struct ApiConfig {
+    /// Development mode. Allows what a hosted service must refuse:
+    /// - `fs` connections (a directory on the API host);
+    /// - `http://` and private-address endpoints (local MinIO/RustFS);
+    /// - credentials that can write outside the Tessera root (a warning, not a
+    ///   failure: local S3 emulators usually run with root credentials).
+    pub dev_mode: bool,
+    /// Upper bound on one conformance run.
+    pub verify_timeout: Duration,
+    /// Conformance runs allowed at once (each one does real provider I/O).
+    pub max_concurrent_verifications: usize,
+    /// HMAC key for the edge's derived segment tokens.
+    pub edge_key: Vec<u8>,
+    /// Public base URL of the playback edge (for URLs in API responses).
+    pub edge_base_url: Option<String>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        ApiConfig {
+            dev_mode: false,
+            verify_timeout: Duration::from_secs(300),
+            max_concurrent_verifications: 4,
+            edge_key: tessera_core::ids::random_token(32).into_bytes(),
+            edge_base_url: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AppState(Arc<Inner>);
+
+pub struct Inner {
+    pub db: Db,
+    pub keys: KeyWrapper,
+    pub config: ApiConfig,
+    /// Starts revision job graphs; `None` disables asset processing.
+    pub orchestrator: Option<tessera_workflow::Orchestrator>,
+    pub(crate) verify_slots: Semaphore,
+    /// Opened, verified connections: (tenant, connection) -> connection. Keeps quota
+    /// budgets and I/O counters alive between calls.
+    pub(crate) connections: Mutex<HashMap<(Uuid, Uuid), Arc<Connection>>>,
+    /// When each API key's `last_used_at` was last written.
+    pub(crate) key_touched: Mutex<HashMap<String, Instant>>,
+    /// Open tus uploads (multipart writers) in this process.
+    pub(crate) upload_sessions: crate::uploads::Sessions,
+    /// Delivery usage not yet written: (tenant, asset) -> (bytes, requests).
+    delivery: Mutex<HashMap<(Uuid, Uuid), (f64, f64)>>,
+}
+
+impl Deref for AppState {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.0
+    }
+}
+
+impl AppState {
+    pub fn new(
+        db: Db,
+        keys: KeyWrapper,
+        config: ApiConfig,
+        orchestrator: Option<tessera_workflow::Orchestrator>,
+    ) -> Self {
+        AppState(Arc::new(Inner {
+            db,
+            keys,
+            orchestrator,
+            verify_slots: Semaphore::new(config.max_concurrent_verifications.max(1)),
+            config,
+            connections: Mutex::new(HashMap::new()),
+            key_touched: Mutex::new(HashMap::new()),
+            upload_sessions: Mutex::new(HashMap::new()),
+            delivery: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// The tenant's data key, unwrapped. Callers keep it only for one operation.
+    pub async fn tenant_dek(&self, tx: &mut Tx, tenant: Uuid) -> Result<DataKey, Problem> {
+        let row = tenants::get(tx, tenant)
+            .await?
+            .ok_or_else(|| Problem::internal("authenticated tenant has no row"))?;
+        Ok(self
+            .keys
+            .unwrap(&row.dek_wrapper, tenant, &row.wrapped_dek)
+            .await?)
+    }
+
+    pub(crate) fn cached_connection(&self, tenant: Uuid, id: Uuid) -> Option<Arc<Connection>> {
+        self.connections.lock().unwrap().get(&(tenant, id)).cloned()
+    }
+
+    pub(crate) fn cache_connection(&self, tenant: Uuid, id: Uuid, conn: Arc<Connection>) {
+        self.connections.lock().unwrap().insert((tenant, id), conn);
+    }
+
+    pub(crate) fn meter_delivery(&self, tenant: Uuid, asset: Uuid, bytes: usize) {
+        let mut m = self.delivery.lock().unwrap();
+        let e = m.entry((tenant, asset)).or_default();
+        e.0 += bytes as f64;
+        e.1 += 1.0;
+    }
+
+    pub(crate) fn take_delivery_usage(&self) -> HashMap<(Uuid, Uuid), (f64, f64)> {
+        std::mem::take(&mut *self.delivery.lock().unwrap())
+    }
+
+    pub(crate) fn forget_connection(&self, tenant: Uuid, id: Uuid) {
+        self.connections.lock().unwrap().remove(&(tenant, id));
+    }
+}

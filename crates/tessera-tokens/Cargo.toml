@@ -1,0 +1,18 @@
+[package]
+name = "tessera-tokens"
+description = "Playback tokens: Ed25519 JWS for viewers, HMAC-derived tokens for segment URLs."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek = "2.2"
+hmac = "0.12"
+sha2.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rand.workspace = true
+uuid.workspace = true

@@ -15,6 +15,7 @@ pub struct TenantRow {
     pub dek_wrapper: String,
     pub created_at: OffsetDateTime,
     pub disabled_at: Option<OffsetDateTime>,
+    pub superseded_grace_days: i32,
 }
 
 pub struct NewTenant<'a> {
@@ -43,4 +44,13 @@ pub async fn get(conn: &mut PgConnection, id: Uuid) -> Result<Option<TenantRow>,
         .bind(id)
         .fetch_optional(conn)
         .await
+}
+
+pub async fn set_grace_days(conn: &mut PgConnection, id: Uuid, days: i32) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE tenants SET superseded_grace_days = $2 WHERE id = $1")
+        .bind(id)
+        .bind(days)
+        .execute(conn)
+        .await
+        .map(|_| ())
 }

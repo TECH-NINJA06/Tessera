@@ -567,5 +567,7 @@ async fn main() -> anyhow::Result<()> {
             .recursive(true)
             .await;
     }
+    // CI runs this as the crash-injection suite: any violation fails the build.
+    anyhow::ensure!(v.is_empty(), "{} readers saw a partial revision", v.len());
     Ok(())
 }
