@@ -1,0 +1,167 @@
+# Tessera connections. Copy to connections.local.toml (gitignored).
+#
+# Option keys go verbatim to Apache OpenDAL 0.59 for the given scheme. "${NAME}"
+# values come from environment variables, or from secrets.local.env next to this
+# file (copy secrets.example.env). A connection whose secrets are not filled in yet
+# is skipped, not an error, so every provider can stay listed here.
+#
+# Setup steps for each account: docs/credentials-setup.md
+#
+# outside_probe: the same credentials rooted at the bucket root (or another bucket).
+# The conformance kit writes there and expects "permission denied", which proves the
+# key can only write under the Tessera prefix.
+
+# --- Local (no account needed) -------------------------------------------------
+
+[connections.local-fs]
+scheme = "fs"
+tier = "A"   # object-store stand-in for local experiments
+[connections.local-fs.options]
+root = "D:/tessera-media/conformance-fs"
+
+[connections.memory]
+scheme = "memory"
+tier = "A"
+
+# RustFS (S3-compatible) in Docker: exercises the s3 code path for free. The
+# minio/minio image is no longer published. Use a Docker volume, not a Windows bind
+# mount (RustFS fails CompleteMultipartUpload on bind mounts).
+#   docker run -d --name tessera-rustfs-vol -p 127.0.0.1:9102:9000 \
+#     -e RUSTFS_ACCESS_KEY=tessera -e RUSTFS_SECRET_KEY=tessera-dev-secret \
+#     -v tessera-rustfs-vol:/data rustfs/rustfs:latest
+#   aws --endpoint-url http://127.0.0.1:9102 s3 mb s3://tessera
+[connections.rustfs]
+scheme = "s3"
+tier = "A"
+[connections.rustfs.options]
+bucket = "tessera"
+endpoint = "http://127.0.0.1:9102"
+region = "us-east-1"
+access_key_id = "tessera"
+secret_access_key = "tessera-dev-secret"
+root = "/tessera"
+
+# --- Tier A: object stores -----------------------------------------------------
+
+[connections.s3]
+scheme = "s3"
+[connections.s3.options]
+bucket = "${S3_BUCKET}"
+region = "${S3_REGION}"
+access_key_id = "${S3_ACCESS_KEY_ID}"
+secret_access_key = "${S3_SECRET_ACCESS_KEY}"
+root = "/tessera"
+[connections.s3.outside_probe]
+path = "outside-tessera-prefix/probe.txt"
+[connections.s3.outside_probe.options]
+bucket = "${S3_BUCKET}"
+region = "${S3_REGION}"
+access_key_id = "${S3_ACCESS_KEY_ID}"
+secret_access_key = "${S3_SECRET_ACCESS_KEY}"
+root = "/"
+
+# R2 API tokens are scoped per bucket, not per prefix, so the probe targets a second
+# bucket (R2_OTHER_BUCKET) that the token must not be able to write.
+[connections.r2]
+scheme = "s3"
+[connections.r2.options]
+bucket = "${R2_BUCKET}"
+endpoint = "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+region = "auto"
+access_key_id = "${R2_ACCESS_KEY_ID}"
+secret_access_key = "${R2_SECRET_ACCESS_KEY}"
+root = "/tessera"
+[connections.r2.outside_probe]
+path = "probe.txt"
+[connections.r2.outside_probe.options]
+bucket = "${R2_OTHER_BUCKET}"
+endpoint = "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+region = "auto"
+access_key_id = "${R2_ACCESS_KEY_ID}"
+secret_access_key = "${R2_SECRET_ACCESS_KEY}"
+root = "/"
+
+[connections.gcs]
+scheme = "gcs"
+[connections.gcs.options]
+bucket = "${GCS_BUCKET}"
+credential_path = "${GCS_CREDENTIAL_PATH}"
+root = "/tessera"
+[connections.gcs.outside_probe]
+path = "outside-tessera-prefix/probe.txt"
+[connections.gcs.outside_probe.options]
+bucket = "${GCS_BUCKET}"
+credential_path = "${GCS_CREDENTIAL_PATH}"
+root = "/"
+
+# Account keys grant the whole storage account, so there is no outside_probe here:
+# least privilege on Azure needs SAS tokens or Entra roles (Phase 1).
+[connections.azure]
+scheme = "azblob"
+[connections.azure.options]
+container = "tessera"
+endpoint = "https://${AZURE_ACCOUNT}.blob.core.windows.net"
+account_name = "${AZURE_ACCOUNT}"
+account_key = "${AZURE_ACCOUNT_KEY}"
+root = "/tessera"
+
+[connections.b2]
+scheme = "b2"
+[connections.b2.options]
+bucket = "${B2_BUCKET}"
+bucket_id = "${B2_BUCKET_ID}"
+application_key_id = "${B2_KEY_ID}"
+application_key = "${B2_APP_KEY}"
+root = "/tessera"
+[connections.b2.outside_probe]
+path = "outside-tessera-prefix/probe.txt"
+[connections.b2.outside_probe.options]
+bucket = "${B2_BUCKET}"
+bucket_id = "${B2_BUCKET_ID}"
+application_key_id = "${B2_KEY_ID}"
+application_key = "${B2_APP_KEY}"
+root = "/"
+
+# B2 through its S3-compatible API, using the same application key. Recommended over
+# the native b2 service: it gives strong version IDs, and the native service exposes
+# no change token for large objects (E8).
+[connections.b2-s3]
+scheme = "s3"
+[connections.b2-s3.options]
+bucket = "${B2_BUCKET}"
+endpoint = "${B2_S3_ENDPOINT}"
+region = "${B2_S3_REGION}"
+access_key_id = "${B2_KEY_ID}"
+secret_access_key = "${B2_APP_KEY}"
+root = "/tessera"
+[connections.b2-s3.outside_probe]
+path = "outside-tessera-prefix/probe.txt"
+[connections.b2-s3.outside_probe.options]
+bucket = "${B2_BUCKET}"
+endpoint = "${B2_S3_ENDPOINT}"
+region = "${B2_S3_REGION}"
+access_key_id = "${B2_KEY_ID}"
+secret_access_key = "${B2_APP_KEY}"
+root = "/"
+
+# --- Tier B: cloud drives ------------------------------------------------------
+# Refresh tokens are written by: cargo run -p tessera-devtools --bin tessera-oauth -- google|microsoft
+
+[connections.gdrive]
+scheme = "gdrive"
+[connections.gdrive.options]
+root = "/tessera"
+client_id = "${GDRIVE_CLIENT_ID}"
+client_secret = "${GDRIVE_CLIENT_SECRET}"
+refresh_token = "${GDRIVE_REFRESH_TOKEN}"
+
+[connections.onedrive]
+scheme = "onedrive"
+[connections.onedrive.options]
+root = "/tessera"
+client_id = "${ONEDRIVE_CLIENT_ID}"
+client_secret = "${ONEDRIVE_CLIENT_SECRET}"
+refresh_token = "${ONEDRIVE_REFRESH_TOKEN}"
+
+# sftp is unix-only in OpenDAL (it uses the openssh crate); run that part of E8
+# from WSL or Linux.

@@ -1,0 +1,30 @@
+[package]
+name = "tessera-connector"
+description = "Tessera's layer above Apache OpenDAL: capability descriptors, quota budgets, commit verification."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+opendal = { workspace = true, features = [
+  "services-fs", "services-memory", "services-s3", "services-gcs",
+  "services-azblob", "services-b2", "services-gdrive", "services-onedrive",
+] }
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+sha2.workspace = true
+md-5.workspace = true
+hex.workspace = true
+base64.workspace = true
+toml.workspace = true
+futures.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

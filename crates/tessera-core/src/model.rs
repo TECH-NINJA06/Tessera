@@ -1,0 +1,234 @@
+//! States and enums stored in D0 (spec: "Entities (D0)", "Revision states").
+//!
+//! Each enum is stored as text in Postgres; `as_str` / `FromStr` are the mapping and
+//! the migrations' CHECK constraints list the same strings.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown {kind} {value:?}")]
+pub struct UnknownVariant {
+    pub kind: &'static str,
+    pub value: String,
+}
+
+macro_rules! str_enum {
+    ($(#[$m:meta])* $name:ident, $kind:literal { $($(#[$vm:meta])* $v:ident = $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum $name {
+            $($(#[$vm])* #[serde(rename = $s)] $v),+
+        }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$v),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$v => $s),+ }
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = UnknownVariant;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $($s => Ok($name::$v),)+
+                    _ => Err(UnknownVariant { kind: $kind, value: s.to_string() }),
+                }
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+    };
+}
+
+str_enum!(
+    /// Storage tier (spec: "Storage tiers").
+    Tier, "tier" {
+        /// Object stores: in-place reads, one object per CMAF segment.
+        A = "A",
+        /// Cloud drives: read-once ingest, 60 s fMP4 chunks.
+        B = "B",
+        /// Local disks and NAS through the agent.
+        C = "C",
+    }
+);
+
+str_enum!(
+    /// Storage provider of a connection. Several providers share OpenDAL's `s3`
+    /// service; they differ in endpoint and defaults.
+    Provider, "provider" {
+        S3 = "s3",
+        R2 = "r2",
+        Gcs = "gcs",
+        /// Backblaze B2 through its S3-compatible API (spec amendment proposal: the
+        /// native service exposes no change token for large objects).
+        B2 = "b2",
+        /// Any other S3-compatible store (MinIO, RustFS, Ceph, Wasabi...).
+        S3Compatible = "s3_compatible",
+        /// Local directory on the API host. Development only.
+        Fs = "fs",
+    }
+);
+
+impl Provider {
+    /// The OpenDAL service behind this provider.
+    pub fn scheme(self) -> &'static str {
+        match self {
+            Provider::S3 | Provider::R2 | Provider::B2 | Provider::S3Compatible => "s3",
+            Provider::Gcs => "gcs",
+            Provider::Fs => "fs",
+        }
+    }
+
+    pub fn tier(self) -> Tier {
+        match self {
+            Provider::Fs => Tier::C,
+            _ => Tier::A,
+        }
+    }
+}
+
+str_enum!(
+    ConnectionState, "connection state" {
+        /// Created; the conformance check has not finished.
+        Verifying = "verifying",
+        /// Passed every required conformance check.
+        Active = "active",
+        /// A required check failed; see `last_error`.
+        Failed = "failed",
+        Deleted = "deleted",
+    }
+);
+
+str_enum!(
+    /// Asset storage policy (spec: "Storage policies").
+    StoragePolicy, "storage policy" {
+        Eager = "eager",
+        Lazy = "lazy",
+        Archive = "archive",
+    }
+);
+
+str_enum!(
+    /// Revision lifecycle: pending -> probing -> fast_start_ready -> encoding ->
+    /// committed, with failed and superseded as exits.
+    RevisionState, "revision state" {
+        Pending = "pending",
+        Probing = "probing",
+        FastStartReady = "fast_start_ready",
+        Encoding = "encoding",
+        Committed = "committed",
+        Failed = "failed",
+        Superseded = "superseded",
+    }
+);
+
+impl RevisionState {
+    /// No further transitions except `committed -> superseded`.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, RevisionState::Failed | RevisionState::Superseded)
+    }
+
+    /// Whether a player can be served from this revision.
+    pub fn is_playable(self) -> bool {
+        matches!(
+            self,
+            RevisionState::FastStartReady | RevisionState::Encoding | RevisionState::Committed
+        )
+    }
+
+    /// The transitions the job graph may make.
+    pub fn can_transition(self, to: RevisionState) -> bool {
+        use RevisionState::*;
+        match (self, to) {
+            (Pending, Probing)
+            | (Probing, FastStartReady)
+            // Fast start is skipped for short sources: the full ladder is as quick.
+            | (Probing, Encoding)
+            | (FastStartReady, Encoding)
+            | (Encoding, Committed) => true,
+            // A newer revision committed: this one stops serving.
+            (Probing | FastStartReady | Encoding | Committed, Superseded) => true,
+            (Pending | Probing | FastStartReady | Encoding, Failed) => true,
+            _ => false,
+        }
+    }
+}
+
+str_enum!(
+    JobState, "job state" {
+        Queued = "queued",
+        Running = "running",
+        Succeeded = "succeeded",
+        Failed = "failed",
+        Cancelled = "cancelled",
+    }
+);
+
+str_enum!(
+    /// Steps of the job graph: probe -> fast-start -> chunk encodes -> package -> commit.
+    JobKind, "job kind" {
+        Probe = "probe",
+        FastStart = "fast_start",
+        EncodeChunk = "encode_chunk",
+        Package = "package",
+        Commit = "commit",
+    }
+);
+
+str_enum!(
+    PlaybackPolicy, "playback policy" {
+        Public = "public",
+        Signed = "signed",
+    }
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    #[test]
+    fn strings_round_trip() {
+        for s in RevisionState::ALL {
+            assert_eq!(RevisionState::from_str(s.as_str()).unwrap(), *s);
+            assert_eq!(serde_json::to_string(s).unwrap(), format!("\"{s}\""));
+        }
+        for p in Provider::ALL {
+            assert_eq!(Provider::from_str(p.as_str()).unwrap(), *p);
+        }
+        assert!(Provider::from_str("dropbox").is_err());
+    }
+
+    #[test]
+    fn happy_path_is_allowed() {
+        use RevisionState::*;
+        let path = [Pending, Probing, FastStartReady, Encoding, Committed, Superseded];
+        for w in path.windows(2) {
+            assert!(w[0].can_transition(w[1]), "{} -> {}", w[0], w[1]);
+        }
+    }
+
+    #[test]
+    fn exits_are_final() {
+        for from in [RevisionState::Failed, RevisionState::Superseded] {
+            for to in RevisionState::ALL {
+                assert!(!from.can_transition(*to), "{from} -> {to}");
+            }
+        }
+        // A committed revision never goes back to work or fails.
+        for to in [
+            RevisionState::Pending,
+            RevisionState::Probing,
+            RevisionState::Encoding,
+            RevisionState::Failed,
+        ] {
+            assert!(!RevisionState::Committed.can_transition(to));
+        }
+    }
+}

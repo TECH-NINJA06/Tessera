@@ -1,0 +1,9 @@
+/target
+/.cargo/config.toml
+/media
+*.local.toml
+.env
+experiments/**/results/raw/
+/connections.local.toml
+/secrets.local.env
+/secrets/

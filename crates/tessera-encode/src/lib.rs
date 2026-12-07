@@ -1,0 +1,12 @@
+//! Encode planning for the processing plane (spec: "Processing plane").
+//!
+//! - [`ladder`]: the default H.264 ladder and output-size rules (rungs never exceed
+//!   the source).
+//! - [`plan`]: frame-exact chunk plans: 2 s closed GOPs, 4 s segments, 60 s chunks,
+//!   and warm-up frames that are encoded then dropped.
+//! - [`ffmpeg`]: the ffmpeg/x264 command for one chunk: one decode, every rung,
+//!   keyframes forced onto the absolute GOP grid so all rungs align for ABR.
+
+pub mod ffmpeg;
+pub mod ladder;
+pub mod plan;

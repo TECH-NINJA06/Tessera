@@ -1,0 +1,27 @@
+[package]
+name = "tessera-encode"
+description = "Encode ladder, chunk planning and ffmpeg/x264 command building (seed of the worker); E1 harness."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tessera-e1"
+path = "src/bin/tessera-e1.rs"
+
+[[bin]]
+name = "tessera-e3"
+path = "src/bin/tessera-e3.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+futures.workspace = true
+jiff.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading", "Win32_Foundation"] }
