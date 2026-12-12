@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_core::{ConnectionState, JobKind, RevisionState, StoragePolicy, Tier, ids};
+use tessera_core::{ConnectionState, JobKind, Provider, RevisionState, StoragePolicy, Tier, ids};
 use tessera_db::assets::{self, AssetRow, NewAsset};
 use tessera_db::revisions::{self, RevisionRow};
 use tessera_db::{Tx, connections, jobs};
@@ -31,7 +31,11 @@ use crate::ts;
 pub struct CreateAsset {
     pub connection_id: Uuid,
     /// Source object path inside the connection's bucket.
-    pub path: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Google Drive: the id of a file the user picked (Google Picker).
+    #[serde(default)]
+    pub drive_file_id: Option<String>,
     #[serde(default)]
     pub storage_policy: Option<StoragePolicy>,
     /// Rung names; default: the five default rungs.
@@ -180,10 +184,21 @@ pub async fn create(
     let tenant = auth.tenant_id;
     engine(&state)?;
     let mut errs = vec![];
-    let path = normalize_source_path(&req.path).unwrap_or_else(|m| {
-        errs.push(FieldError::new("path", m));
-        String::new()
-    });
+    let path = match (&req.path, &req.drive_file_id) {
+        (Some(p), None) => normalize_source_path(p).unwrap_or_else(|m| {
+            errs.push(FieldError::new("path", m));
+            String::new()
+        }),
+        (None, Some(id)) if tessera_connector::drive::valid_file_id(id) => format!("{}{id}", tessera_connector::drive::ID_PREFIX),
+        (None, Some(_)) => {
+            errs.push(FieldError::new("drive_file_id", "not a Drive file id"));
+            String::new()
+        }
+        _ => {
+            errs.push(FieldError::new("path", "pass exactly one of path and drive_file_id"));
+            String::new()
+        }
+    };
     if let Some(d) = req.demote_after_days {
         if !(1..=3650).contains(&d) {
             errs.push(FieldError::new("demote_after_days", "must be 1-3650"));
@@ -262,6 +277,18 @@ pub async fn register(
         )));
     }
     let tier: Tier = conn.tier.parse().unwrap_or(Tier::A);
+    let invalid = |field: &str, msg: &str| Problem::invalid("asset.invalid", vec![FieldError::new(field, msg)]);
+    let by_id = path.starts_with(tessera_connector::drive::ID_PREFIX);
+    if conn.provider == Provider::Gdrive.as_str() && !by_id {
+        return Err(invalid("path", "Drive sources are chosen with the Picker: pass drive_file_id"));
+    }
+    if conn.provider != Provider::Gdrive.as_str() && by_id {
+        return Err(invalid("drive_file_id", "only for gdrive connections"));
+    }
+    // A Tier B source is read once: every rung is made from that one read.
+    if tier == Tier::B && policy.is_some_and(|p| p != StoragePolicy::Eager) {
+        return Err(invalid("storage_policy", "a Tier B (drive) source is read once, so its rungs are all made at ingest: only eager"));
+    }
     let policy = policy.unwrap_or_else(|| StoragePolicy::default_for(tier));
     let (asset_id, revision_id) = (ids::new_id(), ids::new_id());
     let mut asset = assets::insert(
@@ -401,6 +428,13 @@ pub async fn add_rungs(
             Problem::new(StatusCode::CONFLICT, "asset.not_ready", "Asset not ready")
                 .detail("rungs can be added once the asset's revision is committed")
         })?;
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let conn = connections::get(&mut tx, tenant, asset.connection_id).await?;
+    tx.commit().await?;
+    if conn.is_some_and(|c| c.tier == Tier::B.as_str()) {
+        return Err(Problem::new(StatusCode::CONFLICT, "rungs.read_once", "Source is read once")
+            .detail("a Tier B (drive) source is read once at ingest; its rungs cannot be added later. Re-register the file to change the ladder"));
+    }
     // Rungs that would upscale the source are refused, not silently skipped.
     let info: Option<tessera_encode::probe::MediaInfo> =
         asset.metadata.as_ref().and_then(|m| serde_json::from_value(m.0.clone()).ok());

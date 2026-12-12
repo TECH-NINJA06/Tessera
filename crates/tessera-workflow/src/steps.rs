@@ -156,6 +156,9 @@ pub struct ProbeOutcome {
     /// Bytes the range proxy read from the provider (E4: well under the file size).
     pub origin_bytes: u64,
     pub source_bytes: u64,
+    /// Temporal, Tier B: the task queue of the worker holding the D1 copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_queue: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -164,7 +167,16 @@ pub enum StepError {
     Retryable(String),
     #[error("{code}: {detail}")]
     Fatal { code: String, detail: String },
+    /// Not a failure: the provider asked Tessera to wait (quota exhausted, a per-file
+    /// download lockout). The engine runs the step again after `retry_after`
+    /// without counting an attempt (spec: "quota-budget exhaustion pauses jobs
+    /// instead of failing them").
+    #[error("paused for {retry_after:?}: {code}: {detail}")]
+    Paused { code: String, detail: String, retry_after: std::time::Duration },
 }
+
+/// A pause longer than this in total fails the job instead.
+pub const MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(48 * 3600);
 
 pub fn retry(e: impl std::fmt::Display) -> StepError {
     StepError::Retryable(e.to_string())
@@ -178,6 +190,7 @@ pub async fn fail_revision(
     detail: &str,
 ) -> Result<(), StepError> {
     let t = job.tenant_id;
+    crate::d1::release(deps, job.revision_id);
     let err = json!({"code": code, "detail": detail});
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
     match revisions::transition(&mut tx, t, job.revision_id, RevisionState::Failed, Some(&err))
@@ -334,7 +347,9 @@ pub async fn probe(
             0,
         )
     } else {
-        let proxy = RangeProxy::start(conn.clone(), &asset.source_path, deps.proxy.clone(), 0)
+        // Tier B: the one full read happens here, into D1; the probe reads the copy.
+        let (src_conn, src_path) = crate::d1::source(deps, t, rev.id, &conn, &asset.source_path, workflow_id).await?;
+        let proxy = RangeProxy::start(src_conn, &src_path, deps.proxy.clone(), 0)
             .await
             .map_err(retry)?;
         let mut cmd = deps.probe.clone();
@@ -390,6 +405,7 @@ pub async fn probe(
                 duration_s: None,
                 origin_bytes,
                 source_bytes: size,
+                worker_queue: None,
             }
         }
     };
@@ -413,6 +429,7 @@ fn accepted(info: &MediaInfo, origin_bytes: u64, size: u64) -> ProbeOutcome {
         duration_s: Some(info.duration_s),
         origin_bytes,
         source_bytes: size,
+        worker_queue: None,
     }
 }
 
@@ -433,6 +450,7 @@ fn stored_outcome(rev: &revisions::RevisionRow, asset: Option<&assets::AssetRow>
             duration_s: None,
             origin_bytes: 0,
             source_bytes: 0,
+            worker_queue: None,
         },
     }
 }
@@ -445,7 +463,13 @@ async fn source_version(
     path: &str,
     meta: &tessera_connector::opendal::Metadata,
 ) -> Result<Value, StepError> {
-    let strength = conn.capabilities().version_token;
+    // A provider version id (Drive's headRevisionId) is a strong token whatever the
+    // connection declares; it also spares Drive the sample reads.
+    let strength = if meta.version().is_some() {
+        Some(tessera_connector::VersionTokenStrength::Strong)
+    } else {
+        conn.capabilities().version_token
+    };
     let weak = !matches!(
         strength,
         Some(tessera_connector::VersionTokenStrength::Strong | tessera_connector::VersionTokenStrength::Content)

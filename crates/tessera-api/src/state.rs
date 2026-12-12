@@ -31,6 +31,38 @@ pub struct ApiConfig {
     pub edge_base_url: Option<String>,
     /// CDN in front of one bucket (Phase 1 direct-origin delivery).
     pub cdn: Option<CdnConfig>,
+    /// Tessera's own Google OAuth client: Drive's default mode (`drive.file` plus
+    /// the Google Picker).
+    pub google: Option<GoogleConfig>,
+}
+
+/// Tessera's Google OAuth client and Picker settings.
+#[derive(Debug, Clone)]
+pub struct GoogleConfig {
+    pub client_id: String,
+    pub client_secret: tessera_core::SecretString,
+    /// Browser API key for the Google Picker (`TESSERA_GOOGLE_PICKER_API_KEY`).
+    pub picker_api_key: Option<String>,
+    /// The Cloud project number: the Picker grants `drive.file` access to it.
+    pub app_id: Option<String>,
+    /// Public base URL of this API; the OAuth redirect is `<it>/oauth/google/callback`.
+    pub public_url: String,
+    pub auth_url: String,
+    pub token_url: String,
+}
+
+impl GoogleConfig {
+    pub fn new(client_id: String, client_secret: tessera_core::SecretString, public_url: String) -> Self {
+        GoogleConfig {
+            client_id,
+            client_secret,
+            picker_api_key: None,
+            app_id: None,
+            public_url,
+            auth_url: "https://accounts.google.com/o/oauth2/v2/auth".into(),
+            token_url: "https://oauth2.googleapis.com/token".into(),
+        }
+    }
 }
 
 /// A CloudFront distribution in front of `bucket` (deploy/cdn): media objects of
@@ -52,6 +84,7 @@ impl Default for ApiConfig {
             edge_key: tessera_core::ids::random_token(32).into_bytes(),
             edge_base_url: None,
             cdn: None,
+            google: None,
         }
     }
 }
@@ -76,6 +109,8 @@ pub struct Inner {
     /// Delivery usage not yet written: (tenant, asset) -> (bytes, requests).
     delivery: Mutex<HashMap<(Uuid, Uuid), (f64, f64)>>,
     pub(crate) edge_cache: crate::edge::EdgeCache,
+    /// Google connect flows waiting for their callback: state nonce -> pending.
+    pub(crate) google_pending: Mutex<HashMap<String, crate::oauth::Pending>>,
 }
 
 impl Deref for AppState {
@@ -103,6 +138,7 @@ impl AppState {
             upload_sessions: Mutex::new(HashMap::new()),
             delivery: Mutex::new(HashMap::new()),
             edge_cache: Default::default(),
+            google_pending: Mutex::new(HashMap::new()),
         }))
     }
 

@@ -5,7 +5,9 @@
 //! ```text
 //! <revision>/hls/master.m3u8            committed rungs only
 //! <revision>/hls/<rendition>/media.m3u8
-//! <revision>/cmaf/<rendition>/init.mp4, seg_00001.m4s ...
+//! <revision>/cmaf/<rendition>/init.mp4, seg_00001.m4s ...   Tier A: one object per segment
+//! <revision>/cmaf/<rendition>/chunk_00001.mp4 ...           Tier B/C: one file per 60 s
+//!                                                             chunk, byte-range addressed
 //! <revision>/dash/manifest.mpd
 //! <revision>/index.json                 segment table with SHA-256 per object
 //! ```
@@ -20,6 +22,13 @@ pub fn init_path(rendition: &str) -> String {
 
 pub fn segment_path(rendition: &str, number: u32) -> String {
     format!("cmaf/{rendition}/seg_{number:05}.m4s")
+}
+
+/// Tier B/C: one fMP4 file per chunk holding its segments back to back (spec:
+/// "cmaf/<rung>/chunk_001.mp4 Tier B/C: one 60 s fMP4 per chunk, byte-range
+/// addressed"); segments are `(offset, size)` ranges of it.
+pub fn chunk_path(rendition: &str, number: u32) -> String {
+    format!("cmaf/{rendition}/chunk_{number:05}.mp4")
 }
 
 pub fn media_playlist_path(rendition: &str) -> String {
@@ -157,7 +166,11 @@ pub fn media_playlist(r: &Rendition) -> String {
     out.push_str("#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n");
     out.push_str(&format!("#EXT-X-MAP:URI=\"../../{}\"\n", r.init.path));
     for s in &r.segments {
-        out.push_str(&format!("#EXTINF:{:.6},\n../../{}\n", r.seg_seconds(s), s.path));
+        out.push_str(&format!("#EXTINF:{:.6},\n", r.seg_seconds(s)));
+        if let Some(off) = s.offset {
+            out.push_str(&format!("#EXT-X-BYTERANGE:{}@{off}\n", s.size));
+        }
+        out.push_str(&format!("../../{}\n", s.path));
     }
     out.push_str("#EXT-X-ENDLIST\n");
     out
@@ -309,12 +322,31 @@ fn representation(r: &Rendition) -> String {
             r.track.channels
         ));
     }
-    out.push_str(&format!(
-        "        <SegmentTemplate timescale=\"{}\" initialization=\"../cmaf/{id}/init.mp4\" media=\"../cmaf/{id}/seg_$Number%05d$.m4s\" startNumber=\"{first}\">\n          <SegmentTimeline>{}</SegmentTimeline>\n        </SegmentTemplate>\n",
-        r.track.timescale,
-        timeline(r),
-        id = xml_escape(&r.id),
-    ));
+    if r.segments.iter().any(|s| s.offset.is_some()) {
+        // Byte ranges of chunk files: an explicit segment list.
+        out.push_str(&format!(
+            "        <SegmentList timescale=\"{}\">\n          <Initialization sourceURL=\"../{}\"/>\n          <SegmentTimeline>{}</SegmentTimeline>\n",
+            r.track.timescale,
+            xml_escape(&r.init.path),
+            timeline(r),
+        ));
+        for s in &r.segments {
+            let off = s.offset.unwrap_or(0);
+            out.push_str(&format!(
+                "          <SegmentURL media=\"../{}\" mediaRange=\"{off}-{}\"/>\n",
+                xml_escape(&s.path),
+                off + s.size.saturating_sub(1)
+            ));
+        }
+        out.push_str("        </SegmentList>\n");
+    } else {
+        out.push_str(&format!(
+            "        <SegmentTemplate timescale=\"{}\" initialization=\"../cmaf/{id}/init.mp4\" media=\"../cmaf/{id}/seg_$Number%05d$.m4s\" startNumber=\"{first}\">\n          <SegmentTimeline>{}</SegmentTimeline>\n        </SegmentTemplate>\n",
+            r.track.timescale,
+            timeline(r),
+            id = xml_escape(&r.id),
+        ));
+    }
     out.push_str("      </Representation>\n");
     out
 }
@@ -467,6 +499,23 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn chunk_files_are_byte_range_addressed() {
+        let mut v = rendition("360p", TrackKind::Video, &[(0, 360_000), (360_000, 360_000), (720_000, 90_000)]);
+        // Two segments in chunk 1, one in chunk 2.
+        for (s, (chunk, off)) in v.segments.iter_mut().zip([(1, 0), (1, 100_000), (2, 0)]) {
+            s.path = chunk_path("360p", chunk);
+            s.offset = Some(off);
+        }
+        let media = media_playlist(&v);
+        assert!(media.contains("#EXTINF:4.000000,\n#EXT-X-BYTERANGE:100000@100000\n../../cmaf/360p/chunk_00001.mp4\n"), "{media}");
+        assert!(media.contains("#EXT-X-BYTERANGE:100000@0\n../../cmaf/360p/chunk_00002.mp4\n"), "{media}");
+        let mpd = dash_manifest(&[v], &[]);
+        assert!(mpd.contains("<Initialization sourceURL=\"../cmaf/360p/init.mp4\"/>"), "{mpd}");
+        assert!(mpd.contains("<SegmentURL media=\"../cmaf/360p/chunk_00001.mp4\" mediaRange=\"100000-199999\"/>"), "{mpd}");
+        assert!(!mpd.contains("SegmentTemplate"));
     }
 
     #[test]

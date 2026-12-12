@@ -4821,6 +4821,7 @@ name = "tessera-connector"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.22.1",
  "bytes",
  "futures",
@@ -4828,6 +4829,7 @@ dependencies = [
  "md-5 0.10.6",
  "opendal",
  "rand 0.9.5",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4996,6 +4998,7 @@ dependencies = [
  "clap",
  "futures",
  "hex",
+ "md-5 0.10.6",
  "serde",
  "serde_json",
  "sha2 0.10.9",

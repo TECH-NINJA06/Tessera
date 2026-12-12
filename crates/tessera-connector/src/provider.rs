@@ -33,6 +33,21 @@ pub struct ConnectionOptions {
     /// Directory on the API host (`fs`, development only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Development only (`fs`): behave like a Tier B drive (read-once ingest into
+    /// D1, one file per chunk), so drive behavior is testable without a cloud drive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emulate_drive: Option<bool>,
+}
+
+impl ConnectionOptions {
+    /// The tier a connection with these options runs as.
+    pub fn tier(&self, provider: Provider) -> tessera_core::Tier {
+        if provider == Provider::Fs && self.emulate_drive == Some(true) {
+            tessera_core::Tier::B
+        } else {
+            provider.tier()
+        }
+    }
 }
 
 /// Secret connection options. Sealed with the tenant's data key at rest.
@@ -46,6 +61,15 @@ pub struct Credentials {
     /// GCS service-account key: the JSON document, as an object or a string.
     #[serde(default, deserialize_with = "secret_json")]
     pub service_account_json: Option<SecretString>,
+    /// Google Drive: the OAuth refresh token (from the connect flow).
+    #[serde(default)]
+    pub refresh_token: Option<SecretString>,
+    /// Google Drive: the OAuth client the token belongs to. The API fills in
+    /// Tessera's own client unless the customer brings theirs.
+    #[serde(default)]
+    pub client_id: Option<SecretString>,
+    #[serde(default)]
+    pub client_secret: Option<SecretString>,
 }
 
 fn secret_json<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SecretString>, D::Error> {
@@ -60,6 +84,8 @@ impl Credentials {
     pub fn kind(&self) -> &'static str {
         if self.service_account_json.is_some() {
             "service_account"
+        } else if self.refresh_token.is_some() {
+            "oauth"
         } else if self.access_key_id.is_some() {
             "access_keys"
         } else {
@@ -74,6 +100,9 @@ impl Credentials {
             ("access_key_id", &self.access_key_id),
             ("secret_access_key", &self.secret_access_key),
             ("service_account_json", &self.service_account_json),
+            ("refresh_token", &self.refresh_token),
+            ("client_id", &self.client_id),
+            ("client_secret", &self.client_secret),
         ] {
             if let Some(v) = v {
                 m.insert(k.into(), Value::String(v.expose().to_string()));
@@ -88,7 +117,7 @@ impl Credentials {
 
     /// Values to scrub from provider error messages.
     pub fn redaction_list(&self) -> Vec<&str> {
-        [&self.access_key_id, &self.secret_access_key]
+        [&self.access_key_id, &self.secret_access_key, &self.refresh_token, &self.client_secret]
             .into_iter()
             .flatten()
             .map(|s| s.expose())
@@ -144,9 +173,14 @@ pub fn validate(
         provider,
         Provider::S3 | Provider::R2 | Provider::B2 | Provider::S3Compatible
     );
-    if provider != Provider::Fs {
+    if !matches!(provider, Provider::Fs | Provider::Gdrive) {
         need(o.bucket.as_deref().is_some_and(valid_bucket), "bucket", &mut errs);
         forbid(o.path.is_some(), "path", &mut errs);
+    }
+    if provider != Provider::Gdrive {
+        forbid(c.refresh_token.is_some(), "credentials.refresh_token", &mut errs);
+        forbid(c.client_id.is_some(), "credentials.client_id", &mut errs);
+        forbid(c.client_secret.is_some(), "credentials.client_secret", &mut errs);
     }
     if s3_family {
         need(c.access_key_id.as_ref().is_some_and(|s| !s.is_empty()), "credentials.access_key_id", &mut errs);
@@ -195,6 +229,22 @@ pub fn validate(
             forbid(o.endpoint.is_some(), "endpoint", &mut errs);
             forbid(o.account_id.is_some(), "account_id", &mut errs);
         }
+        Provider::Gdrive => {
+            need(c.refresh_token.as_ref().is_some_and(|s| !s.is_empty()), "credentials.refresh_token", &mut errs);
+            need(c.client_id.as_ref().is_some_and(|s| !s.is_empty()), "credentials.client_id", &mut errs);
+            need(c.client_secret.as_ref().is_some_and(|s| !s.is_empty()), "credentials.client_secret", &mut errs);
+            for (present, field) in [
+                (o.bucket.is_some(), "bucket"),
+                (o.path.is_some(), "path"),
+                (o.endpoint.is_some(), "endpoint"),
+                (o.region.is_some(), "region"),
+                (o.account_id.is_some(), "account_id"),
+            ] {
+                forbid(present, field, &mut errs);
+            }
+            forbid(c.access_key_id.is_some(), "credentials.access_key_id", &mut errs);
+            forbid(c.service_account_json.is_some(), "credentials.service_account_json", &mut errs);
+        }
         Provider::Fs => {
             if !dev_mode {
                 errs.push(FieldError::new("provider", "fs connections are only allowed in development mode"));
@@ -203,6 +253,9 @@ pub fn validate(
             forbid(o.bucket.is_some(), "bucket", &mut errs);
             forbid(c.kind() != "none", "credentials", &mut errs);
         }
+    }
+    if o.emulate_drive.is_some() && provider != Provider::Fs {
+        errs.push(FieldError::new("emulate_drive", "only for fs connections in development mode"));
     }
     if let Some(e) = &o.endpoint
         && let Err(msg) = check_endpoint(e, dev_mode)
@@ -358,6 +411,15 @@ pub fn opendal_options(
             set("disable_config_load", "true");
             set("disable_vm_metadata", "true");
         }
+        Provider::Gdrive => {
+            // My Drive; Tessera writes only under the connection's root folder.
+            set("root", "/");
+            for (k, v) in [("refresh_token", &c.refresh_token), ("client_id", &c.client_id), ("client_secret", &c.client_secret)] {
+                if let Some(v) = v {
+                    set(k, v.expose());
+                }
+            }
+        }
         Provider::Fs => {
             let root = o.path.as_deref().unwrap_or_default();
             set("root", root);
@@ -422,13 +484,15 @@ pub fn open_sealed(
     let creds = Credentials::from_sealable(&plain)
         .map_err(|e| OpenError::Corrupt(format!("credentials: {e}")))?;
     let map = opendal_options(provider, &options, &creds);
-    let outside_probe = (with_scope_probe && provider != Provider::Fs).then(|| {
+    // drive.file cannot be narrowed to one folder (it reaches what the app created or
+    // the user picked), so Drive has no scope probe.
+    let outside_probe = (with_scope_probe && !matches!(provider, Provider::Fs | Provider::Gdrive)).then(|| {
         crate::config::OutsideProbe {
             options: map.clone(),
             path: scope_probe_path(),
         }
     });
-    let tier = match provider.tier() {
+    let tier = match options.tier(provider) {
         tessera_core::Tier::A => crate::Tier::A,
         tessera_core::Tier::B => crate::Tier::B,
         tessera_core::Tier::C => crate::Tier::C,
@@ -446,6 +510,17 @@ pub fn open_sealed(
             &creds.redaction_list(),
         ))
     })?;
+    let conn = match (&creds.client_id, &creds.client_secret, &creds.refresh_token) {
+        (Some(id), Some(secret), Some(refresh)) if provider == Provider::Gdrive => {
+            conn.with_budgets(crate::quota::drive_project_buckets(id.expose(), &s.tenant_id.to_string()))
+                .with_drive(crate::drive::DriveClient::new(crate::drive::DriveCredentials {
+                client_id: id.expose().to_string(),
+                client_secret: secret.clone(),
+                refresh_token: refresh.clone(),
+            }))
+        }
+        _ => conn,
+    };
     if let Some(caps) = s.capabilities
         && let Ok(caps) = serde_json::from_value::<crate::CapabilityDescriptor>(caps.clone())
     {
@@ -462,7 +537,7 @@ mod tests {
         Credentials {
             access_key_id: Some(SecretString::new("AKIAEXAMPLE")),
             secret_access_key: Some(SecretString::new("secretsecret")),
-            service_account_json: None,
+            ..Default::default()
         }
     }
 
@@ -527,6 +602,24 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(validate(Provider::Gcs, &o, &not_sa, false).len(), 1);
+    }
+
+    #[test]
+    fn gdrive_needs_a_token_and_client_only() {
+        let c = Credentials {
+            refresh_token: Some(SecretString::new("1//refresh")),
+            client_id: Some(SecretString::new("client.apps.googleusercontent.com")),
+            client_secret: Some(SecretString::new("shh")),
+            ..Default::default()
+        };
+        assert!(validate(Provider::Gdrive, &ConnectionOptions::default(), &c, false).is_empty());
+        let m = opendal_options(Provider::Gdrive, &ConnectionOptions::default(), &c);
+        assert_eq!((m["root"].as_str(), m["refresh_token"].as_str()), ("/", "1//refresh"));
+        assert!(validate(Provider::Gdrive, &opts("bucket-x"), &c, false).iter().any(|e| e.field == "bucket"));
+        assert!(validate(Provider::S3, &opts("my-bucket"), &c, false).iter().any(|e| e.field == "credentials.refresh_token"));
+        assert_eq!(c.redaction_list(), ["1//refresh", "shh"]);
+        let back = Credentials::from_sealable(&c.to_sealable()).unwrap();
+        assert_eq!(back.client_id.unwrap().expose(), "client.apps.googleusercontent.com");
     }
 
     #[test]

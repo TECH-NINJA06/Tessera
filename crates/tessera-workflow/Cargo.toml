@@ -19,6 +19,7 @@ path = "src/bin/tessera-worker.rs"
 required-features = ["temporal"]
 
 [dependencies]
+md-5.workspace = true
 tessera-core.workspace = true
 tessera-db.workspace = true
 tessera-connector.workspace = true

@@ -261,6 +261,7 @@ fn respond(body: Vec<u8>, path: &str, immutable: bool, cors: Option<HeaderValue>
     let mut r = Response::new(Body::from(body));
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type(path)));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     h.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if immutable {
@@ -287,13 +288,50 @@ async fn read(t: &Target, revision: Uuid, path: &str) -> Result<Vec<u8>, Problem
     }
 }
 
+/// A `Range` request on a media object: 206 with `Content-Range`, or 416.
+async fn read_range(
+    state: &AppState,
+    t: &Target,
+    revision: Uuid,
+    path: &str,
+    range: &str,
+    cors: Option<HeaderValue>,
+) -> Result<Response, Problem> {
+    let full = format!("{}/{}/{}/{}", t.root, t.asset, revision, path);
+    let origin = |e: ConnectorError| match e {
+        ConnectorError::NotFound(_) => Problem::not_found("object"),
+        e => Problem::new(StatusCode::BAD_GATEWAY, e.type_code(), "Origin error"),
+    };
+    let size = t.conn.stat(&full).await.map_err(origin)?.content_length();
+    let (a, b) = match tessera_rangeproxy::parse_range(range, size) {
+        tessera_rangeproxy::RangeSpec::Partial(a, b) => (a, b),
+        tessera_rangeproxy::RangeSpec::Full => (0, size.saturating_sub(1)),
+        tessera_rangeproxy::RangeSpec::Unsatisfiable => {
+            let mut r = Response::new(Body::empty());
+            *r.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                r.headers_mut().insert(header::CONTENT_RANGE, v);
+            }
+            return Ok(r);
+        }
+    };
+    let body = t.conn.read_range(&full, a, b - a + 1).await.map_err(origin)?;
+    state.meter_delivery(t.tenant, t.asset, body.len());
+    let mut r = respond(body.to_vec(), path, true, cors);
+    *r.status_mut() = StatusCode::PARTIAL_CONTENT;
+    if let Ok(v) = HeaderValue::from_str(&format!("bytes {a}-{b}/{size}")) {
+        r.headers_mut().insert(header::CONTENT_RANGE, v);
+    }
+    Ok(r)
+}
+
 /// Rewrite the relative URIs of a DASH MPD: segment templates
 /// (`initialization`/`media` attributes) and `<BaseURL>` elements (captions).
 fn rewrite_mpd(text: &str, prefix: &str, token: &str) -> String {
     let mut out = String::with_capacity(text.len() + 512);
     let mut rest = text;
     loop {
-        let next = [("initialization=\"", "\""), ("media=\"", "\""), ("<BaseURL>", "</BaseURL>")]
+        let next = [("initialization=\"", "\""), ("media=\"", "\""), ("sourceURL=\"", "\""), ("<BaseURL>", "</BaseURL>")]
             .iter()
             .filter_map(|(open, close)| rest.find(open).map(|i| (i, open.len(), *close)))
             .min_by_key(|(i, ..)| *i);
@@ -393,11 +431,17 @@ async fn object(
         }
         state.edge_cache.put_revision(&pid, rev);
     }
-    let body = read(&t, rev, &path).await?;
     if let Some(rung) = crate::demand::rung_of(&path) {
         let pending = t.pending.clone().filter(|p| p.revision == rev);
         crate::demand::on_rung_played(&state, t.tenant, rev, rung, pending);
     }
+    // Tier B/C chunk files are byte-range addressed: serve ranges.
+    if !path.ends_with(".m3u8")
+        && let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+    {
+        return read_range(&state, &t, rev, &path, range, cors).await;
+    }
+    let body = read(&t, rev, &path).await?;
     if path.ends_with(".m3u8") {
         let text = String::from_utf8_lossy(&body).into_owned();
         // Media and subtitle playlists list media objects: CDN or edge.
@@ -420,6 +464,9 @@ mod tests {
         let out = rewrite_mpd(mpd, "/p/X", "TOK");
         assert!(out.contains(r#"initialization="/p/X/cmaf/720p/init.mp4?t=TOK""#), "{out}");
         assert!(out.contains(r#"media="/p/X/cmaf/720p/seg_$Number%05d$.m4s?t=TOK""#), "{out}");
+        let list = rewrite_mpd(r#"<Initialization sourceURL="../cmaf/360p/init.mp4"/><SegmentURL media="../cmaf/360p/chunk_00001.mp4" mediaRange="0-99"/>"#, "/p/X", "TOK");
+        assert!(list.contains(r#"sourceURL="/p/X/cmaf/360p/init.mp4?t=TOK""#), "{list}");
+        assert!(list.contains(r#"media="/p/X/cmaf/360p/chunk_00001.mp4?t=TOK" mediaRange="0-99""#), "{list}");
         let cc = rewrite_mpd("<BaseURL>../captions/cc_fra_3.vtt</BaseURL>", "/p/X", "TOK");
         assert_eq!(cc, "<BaseURL>/p/X/captions/cc_fra_3.vtt?t=TOK</BaseURL>");
     }

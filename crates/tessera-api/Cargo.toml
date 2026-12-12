@@ -38,6 +38,7 @@ thiserror.workspace = true
 bytes.workspace = true
 zeroize.workspace = true
 url.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
 tessera-connector.workspace = true

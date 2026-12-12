@@ -77,6 +77,12 @@ pub fn document() -> Value {
                 "get": with_id(op("Get a connection (state, capabilities, conformance report)", "connections", None, ok("200", "The connection", "Connection"), &[("404", "resource.not_found")], false)),
                 "delete": with_id(op("Delete a connection (its sealed credentials are destroyed)", "connections", None, ok("200", "Deleted", "Connection"), &[("404", "resource.not_found"), ("409", "connection.in_use")], true)),
             },
+            "/v1/connections/google/authorize": {
+                "post": op("Start the Google Drive connect flow (Tessera's OAuth client, drive.file scope, PKCE): returns the consent URL; Google redirects to /oauth/google/callback, which creates the gdrive connection", "connections", Some("GoogleAuthorize"), json!({"200": {"description": "`{authorize_url, redirect_uri, scope, expires_in}`"}}), &[("422", "connection.invalid_options"), ("503", "google.not_configured")], true),
+            },
+            "/v1/connections/{id}/picker": {
+                "get": with_id(op("Google Picker settings for a Drive connection: a short-lived access token, the API key and the project number (each picked file becomes readable by Tessera)", "connections", None, json!({"200": {"description": "`{access_token, developer_key, app_id, client_id, scope}`"}}), &[("404", "resource.not_found"), ("409", "connection.not_active"), ("503", "google.picker_not_configured")], false)),
+            },
             "/v1/connections/{id}/verify": {
                 "post": with_id(op("Re-run the conformance check (`{\"profile\": \"full\"}` for every check)", "connections", None, ok("202", "Verification started", "Connection"), &[("404", "resource.not_found")], true)),
             },
@@ -163,13 +169,17 @@ pub fn document() -> Value {
                 }},
                 "CreateConnection": {"type": "object", "required": ["name", "provider"], "additionalProperties": false, "properties": {
                     "name": {"type": "string"},
-                    "provider": {"enum": ["s3", "r2", "gcs", "b2", "s3_compatible", "fs"]},
+                    "provider": {"enum": ["s3", "r2", "gcs", "b2", "s3_compatible", "fs", "gdrive"], "description": "gdrive is Tier B: sources are picked by file id and read once; usually created by the connect flow (/v1/connections/google/authorize)."},
                     "root": {"type": "string", "default": "tessera", "description": "Prefix Tessera writes under; credentials should be limited to it."},
                     "bucket": {"type": "string"}, "region": {"type": "string"}, "endpoint": {"type": "string", "format": "uri"},
                     "account_id": {"type": "string", "description": "R2"}, "path": {"type": "string", "description": "fs (development only)"},
+                    "emulate_drive": {"type": "boolean", "description": "fs (development only): behave like a Tier B drive"},
                     "credentials": {"type": "object", "properties": {
                         "access_key_id": {"type": "string"}, "secret_access_key": {"type": "string", "writeOnly": true},
-                        "service_account_json": {"description": "GCS key, object or string", "writeOnly": true}
+                        "service_account_json": {"description": "GCS key, object or string", "writeOnly": true},
+                        "refresh_token": {"type": "string", "writeOnly": true, "description": "gdrive"},
+                        "client_id": {"type": "string", "description": "gdrive: the customer's own OAuth client (default: Tessera's)"},
+                        "client_secret": {"type": "string", "writeOnly": true}
                     }}
                 }},
                 "Connection": {"type": "object", "properties": {
@@ -177,14 +187,22 @@ pub fn document() -> Value {
                     "tier": {"enum": ["A", "B", "C"]}, "root": {"type": "string"},
                     "state": {"enum": ["verifying", "active", "failed", "deleted"]},
                     "capabilities": {"type": ["object", "null"]}, "conformance": {"type": ["object", "null"]},
-                    "last_error": {"type": ["object", "null"]}, "created_at": {"type": "string", "format": "date-time"}
+                    "last_error": {"type": ["object", "null"]}, "health": {"type": ["object", "null"], "description": "OAuth connections: last daily token check"},
+                    "created_at": {"type": "string", "format": "date-time"}
+                }},
+                "GoogleAuthorize": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
+                    "name": {"type": "string"}, "root": {"type": "string", "default": "tessera", "description": "Drive folder for Tessera's archive copy of renditions"}
                 }},
                 "ConnectionHealth": {"type": "object", "properties": {
                     "state": {"type": "string"}, "credentials": {"type": "object"}, "quota": {"type": ["array", "null"]},
-                    "io": {"type": ["object", "null"]}, "last_error": {"type": ["object", "null"]}
+                    "io": {"type": ["object", "null"]}, "last_error": {"type": ["object", "null"]},
+                    "token": {"type": ["object", "null"], "description": "OAuth: `{ok, code?}`; `oauth.invalid_grant` means reconnect"},
+                    "token_checked_at": {"type": ["string", "null"]}
                 }},
-                "CreateAsset": {"type": "object", "required": ["connection_id", "path"], "additionalProperties": false, "properties": {
-                    "connection_id": {"type": "string", "format": "uuid"}, "path": {"type": "string"},
+                "CreateAsset": {"type": "object", "required": ["connection_id"], "additionalProperties": false, "properties": {
+                    "connection_id": {"type": "string", "format": "uuid"},
+                    "path": {"type": "string", "description": "Source object path (object stores, fs)"},
+                    "drive_file_id": {"type": "string", "description": "gdrive: the id of a file picked with the Google Picker. Exactly one of path and drive_file_id."},
                     "storage_policy": {"enum": ["eager", "lazy", "archive"], "description": "Default: lazy on object stores (Tier A), eager on Tiers B and C. Lazy writes the 360p and 720p anchors at ingest and builds the rest on demand; archive writes 360p and builds the rest on first play."},
                     "rungs": {"type": "array", "items": {"enum": ["240p", "360p", "480p", "720p", "1080p", "1440p", "2160p"]}},
                     "demote_after_days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "Lazy and archive: delete rungs built on demand after this many days without plays."}

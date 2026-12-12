@@ -41,6 +41,9 @@ pub struct CreateConnection {
     pub account_id: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
+    /// Development only: an `fs` connection that behaves like a Tier B drive.
+    #[serde(default)]
+    pub emulate_drive: Option<bool>,
     #[serde(default)]
     pub credentials: Credentials,
 }
@@ -56,6 +59,7 @@ pub fn view(row: &ConnectionRow) -> Value {
         "capabilities": row.capabilities.as_ref().map(|c| &c.0),
         "conformance": row.conformance.as_ref().map(|c| &c.0),
         "last_error": row.last_error.as_ref().map(|c| &c.0),
+        "health": row.health.as_ref().map(|h| &h.0),
         "created_at": ts(row.created_at),
         "updated_at": ts(row.updated_at),
         "verified_at": row.verified_at.map(ts),
@@ -81,8 +85,26 @@ pub async fn create(
     auth: AuthContext,
     ApiJson(req): ApiJson<CreateConnection>,
 ) -> Result<impl IntoResponse, Problem> {
-    let tenant = auth.tenant_id;
+    let row = create_connection(&state, auth.tenant_id, req).await?;
+    Ok((StatusCode::CREATED, location(row.id), Json(view(&row))))
+}
+
+/// Validate, seal and store a connection, and start its conformance check.
+pub async fn create_connection(state: &AppState, tenant: Uuid, mut req: CreateConnection) -> Result<ConnectionRow, Problem> {
     let mut errs = vec![];
+    // Drive without the customer's own OAuth client: Tessera's client (default mode).
+    if req.provider == Provider::Gdrive && req.credentials.client_id.is_none() && req.credentials.client_secret.is_none() {
+        match &state.config.google {
+            Some(g) => {
+                req.credentials.client_id = Some(tessera_core::SecretString::new(g.client_id.clone()));
+                req.credentials.client_secret = Some(g.client_secret.clone());
+            }
+            None => errs.push(FieldError::new(
+                "credentials.client_id",
+                "this Tessera has no Google OAuth client configured: pass your own client_id and client_secret",
+            )),
+        }
+    }
     let name = req.name.trim().to_string();
     if name.is_empty() || name.len() > 200 {
         errs.push(FieldError::new("name", "must be 1-200 characters"));
@@ -100,6 +122,7 @@ pub async fn create(
         endpoint: req.endpoint,
         account_id: req.account_id,
         path: req.path,
+        emulate_drive: req.emulate_drive.filter(|e| *e),
     };
     errs.extend(providers::validate(
         req.provider,
@@ -135,7 +158,7 @@ pub async fn create(
             tenant_id: tenant,
             name: &name,
             provider: req.provider.as_str(),
-            tier: req.provider.tier().as_str(),
+            tier: options.tier(req.provider).as_str(),
             root: &root,
             options: &options_json,
             credentials: &sealed,
@@ -157,7 +180,7 @@ pub async fn create(
     })?;
     tx.commit().await?;
     verify::spawn(state.clone(), tenant, id, verification_id, KitProfile::Connect);
-    Ok((StatusCode::CREATED, location(id), Json(view(&row))))
+    Ok(row)
 }
 
 pub async fn list(
@@ -295,6 +318,10 @@ pub async fn health(
             },
             "checked_at": row.verified_at.map(ts),
         },
+        // OAuth (Drive): the daily refresh; `ok: false` with `oauth.invalid_grant`
+        // means access was revoked or expired and the connection must be reconnected.
+        "token": row.health.as_ref().map(|h| &h.0),
+        "token_checked_at": row.health_checked_at.map(ts),
         "quota": live.as_ref().map(|c| c.budgets().snapshots()),
         "io": live.as_ref().map(|c| c.io_stats()),
         "last_error": row.last_error.as_ref().map(|e| &e.0),

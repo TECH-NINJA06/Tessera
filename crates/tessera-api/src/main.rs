@@ -148,6 +148,20 @@ fn main() -> anyhow::Result<()> {
         .block_on(run(cli))
 }
 
+/// Tessera's Google OAuth client (`TESSERA_GOOGLE_*`). Development falls back to
+/// the Phase 0 test client (`GDRIVE_CLIENT_ID` / `GDRIVE_CLIENT_SECRET`).
+fn google_config(dev: bool, listen: SocketAddr) -> Option<tessera_api::GoogleConfig> {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let dev_secrets = || dev.then(|| Secrets::load(SECRETS_FILE).ok()).flatten();
+    let id = var("TESSERA_GOOGLE_CLIENT_ID").or_else(|| dev_secrets()?.get("GDRIVE_CLIENT_ID"))?;
+    let secret = var("TESSERA_GOOGLE_CLIENT_SECRET").or_else(|| dev_secrets()?.get("GDRIVE_CLIENT_SECRET"))?;
+    let public = var("TESSERA_PUBLIC_URL").unwrap_or_else(|| format!("http://{listen}"));
+    let mut g = tessera_api::GoogleConfig::new(id, tessera_core::SecretString::new(secret), public);
+    g.picker_api_key = var("TESSERA_GOOGLE_PICKER_API_KEY");
+    g.app_id = var("TESSERA_GOOGLE_APP_ID");
+    Some(g)
+}
+
 /// Copy `TESSERA_*` keys from secrets.local.env into the environment (the
 /// environment wins). Runs before any thread starts.
 fn load_secrets_file() -> anyhow::Result<()> {
@@ -161,6 +175,11 @@ fn load_secrets_file() -> anyhow::Result<()> {
         "TESSERA_CDN_URL",
         "TESSERA_CDN_KEY",
         "TESSERA_CDN_BUCKET",
+        "TESSERA_GOOGLE_CLIENT_ID",
+        "TESSERA_GOOGLE_CLIENT_SECRET",
+        "TESSERA_GOOGLE_PICKER_API_KEY",
+        "TESSERA_GOOGLE_APP_ID",
+        "TESSERA_PUBLIC_URL",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -274,11 +293,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
                 _ => None,
             };
+            let google = google_config(dev, listen);
+            if let Some(g) = &google {
+                tracing::info!(picker = g.picker_api_key.is_some(), "Google Drive connect flow enabled");
+            }
             let config = ApiConfig {
                 dev_mode: dev,
                 edge_key: edge_key()?,
                 edge_base_url: edge_base,
                 cdn,
+                google,
                 ..Default::default()
             };
             if dev {

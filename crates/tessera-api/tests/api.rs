@@ -78,6 +78,15 @@ impl Env {
         mode: Mode,
         media: MediaConfig,
     ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
+        Self::build_full(dev_mode, mode, media, None).await
+    }
+
+    async fn build_full(
+        dev_mode: bool,
+        mode: Mode,
+        media: MediaConfig,
+        google: Option<tessera_api::GoogleConfig>,
+    ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
         let t = TestDb::create().await?;
         let keys_b64 = MasterKey::generate_base64();
         let keys = KeyWrapper::Local(MasterKey::from_base64(&keys_b64).unwrap());
@@ -106,8 +115,9 @@ impl Env {
             keys,
             ApiConfig {
                 dev_mode,
-                verify_timeout: Duration::from_secs(60),
+                verify_timeout: Duration::from_secs(300),
                 max_concurrent_verifications: 4,
+                google,
                 ..Default::default()
             },
             orchestrator,
@@ -163,9 +173,9 @@ impl Env {
         (status, headers, v)
     }
 
-    /// Poll a connection until it leaves `verifying`.
+    /// Poll a connection until it leaves `verifying` (real cloud drives take minutes).
     async fn settled(&self, t: &Tenant, id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(60);
+        let deadline = Instant::now() + Duration::from_secs(330);
         loop {
             let (s, _, v) = self
                 .call(Some(t), Method::GET, &format!("/v1/connections/{id}"), None, None)
@@ -1670,6 +1680,71 @@ async fn temporal_rung_chunks_fan_out_across_workers() {
     env.t.cleanup().await;
 }
 
+/// Week 19 on Temporal: a Tier B revision's steps run on the worker that holds its D1
+/// copy. Two workers with separate scratch disks; if fast-start or the ladder ran
+/// on the other one, it would copy the source again (a second ingest attempt).
+#[cfg(feature = "temporal")]
+#[tokio::test]
+async fn temporal_tier_b_steps_stay_with_the_d1_copy() {
+    use tessera_workflow::temporal;
+    let url: url::Url = std::env::var("TESSERA_TEST_TEMPORAL_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:7233".into())
+        .parse()
+        .unwrap();
+    let queue = format!("tessera-test-{}", tessera_core::ids::random_hex(6));
+    let starter = match temporal::Starter::connect(url.clone(), "default", &queue).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIPPED: no Temporal server at {url} ({e})");
+            return;
+        }
+    };
+    let Some((env, _, deps)) = Env::build(true, Mode::Temporal(starter)).await else { return };
+    let scratch = tempfile::tempdir().unwrap();
+    for name in ["w1", "w2"] {
+        let mut media = test_media();
+        media.scratch_dir = scratch.path().join(name);
+        let d = Arc::new(Deps {
+            db: deps.db.clone(),
+            keys: deps.keys.clone(),
+            probe: ProbeCommand::default(),
+            proxy: ProxyConfig::default(),
+            worker_id: name.into(),
+            media,
+        });
+        let (url, queue) = (url.clone(), queue.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let _ = rt.block_on(temporal::run_worker(d, url, "default", &queue));
+        });
+    }
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/b.mp4"), "854x480", 16).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let mut body = fs_body("drive", dir.path());
+    body["emulate_drive"] = json!(true);
+    let (_, _, c) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body), None).await;
+    let conn = c["id"].as_str().unwrap().to_string();
+    assert_eq!(env.settled(&t, &conn).await["state"], "active");
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/b.mp4"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &id, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let jobs = v["revisions"][0]["jobs"].as_array().unwrap();
+    let ingest: Vec<&Value> = jobs.iter().filter(|j| j["kind"] == "ingest").collect();
+    assert_eq!(ingest.len(), 1);
+    assert_eq!(ingest[0]["attempts"], 1, "one copy: every step ran where it was: {jobs:#?}");
+    let rev = v["revisions"][0]["id"].as_str().unwrap();
+    for w in ["w1", "w2"] {
+        assert!(!scratch.path().join(w).join("d1").join(rev).exists(), "D1 released on {w}");
+    }
+    env.t.cleanup().await;
+}
+
 async fn ffmpeg_ok(args: &[&str]) -> bool {
     tokio::process::Command::new("ffmpeg")
         .args(["-v", "error", "-y"])
@@ -2206,4 +2281,295 @@ async fn e2_measure(env: &Env, setup: &E2Setup, workers: usize, mode: &str) {
     let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
     std::fs::write(out.join(format!("e2-{stamp}.json")), serde_json::to_vec_pretty(&report).unwrap()).unwrap();
     eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
+}
+
+/// Phase 2 week 19 through drive emulation (a dev `fs` connection that behaves as
+/// Tier B): the source is read once into D1, every step reads that copy, outputs are
+/// one file per chunk with byte-range playlists, and the edge serves ranges.
+#[tokio::test]
+async fn drive_emulation_reads_once_and_writes_chunk_files() {
+    let Some((env, _, deps)) = Env::build(true, Mode::Inline).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/drive.mp4"), "1280x720", 20).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let source_size = std::fs::metadata(dir.path().join("in/drive.mp4")).unwrap().len();
+    let mut body = fs_body("drive", dir.path());
+    body["emulate_drive"] = json!(true);
+    let (s, _, c) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    assert_eq!(c["tier"], "B");
+    let conn = c["id"].as_str().unwrap().to_string();
+    assert_eq!(env.settled(&t, &conn).await["state"], "active");
+
+    // Tier B is read once: no lazy or archive, no Drive ids on a non-Drive connection.
+    let (s, _, e) = env
+        .call(Some(&t), Method::POST, "/v1/assets",
+              Some(json!({"connection_id": conn, "path": "in/drive.mp4", "storage_policy": "lazy"})), None)
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    let (s, _, e) = env
+        .call(Some(&t), Method::POST, "/v1/assets",
+              Some(json!({"connection_id": conn, "drive_file_id": "1bazFXxYRkDZt7T5Vk1Cz5Twyk2sRSfDF"})), None)
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    let (s, _, v) = env
+        .call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/drive.mp4"})), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["storage_policy"], "eager", "Tier B defaults to eager");
+    let id = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &id, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let rev = v["revisions"][0]["id"].as_str().unwrap().to_string();
+
+    // One read of the whole source, before the probe; then D1 is released.
+    let jobs = v["revisions"][0]["jobs"].as_array().unwrap();
+    let ingest: Vec<&Value> = jobs.iter().filter(|j| j["kind"] == "ingest").collect();
+    assert_eq!(ingest.len(), 1, "{jobs:#?}");
+    assert_eq!(ingest[0]["state"], "succeeded");
+    assert_eq!(ingest[0]["attempts"], 1);
+    assert_eq!(ingest[0]["detail"]["provider_bytes_read"].as_u64(), Some(source_size), "{:#}", ingest[0]);
+    assert!(!deps.media.scratch_dir.join("d1").join(&rev).exists(), "D1 copy released");
+
+    // One file per chunk (2 segments of 4 s here), byte-range addressed.
+    let folder = dir.path().join("tessera").join(&id).join(&rev);
+    let names: Vec<String> = std::fs::read_dir(folder.join("cmaf/720p")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert!(names.contains(&"chunk_00001.mp4".to_string()) && !names.iter().any(|n| n.starts_with("seg_")), "{names:?}");
+    assert_eq!(names.iter().filter(|n| n.starts_with("chunk_")).count(), 3, "20 s in 8 s chunks: {names:?}");
+    let media = std::fs::read_to_string(folder.join("hls/720p/media.m3u8")).unwrap();
+    assert!(media.contains("#EXT-X-BYTERANGE:"), "{media}");
+    for rung in ["240p", "360p", "720p"] {
+        let p = folder.join(format!("hls/{rung}/media.m3u8"));
+        assert_eq!(ffprobe_frames(p.to_str().unwrap()), 500, "{rung} plays from byte ranges");
+    }
+
+    // Through the edge: ranges of chunk files, and the whole thing plays.
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"}))
+        , None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let base = serve_edge(&env).await;
+    let (_, master) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    let line = master.lines().find(|l| l.contains("/hls/720p/media.m3u8")).unwrap().to_string();
+    let (_, playlist) = http_text(&format!("{base}{line}")).await;
+    let chunk = playlist.lines().find(|l| l.contains("chunk_00001.mp4")).unwrap().to_string();
+    let r = reqwest::Client::new().get(format!("{base}{chunk}")).header("range", "bytes=0-99").send().await.unwrap();
+    assert_eq!(r.status(), 206);
+    assert!(r.headers()["content-range"].to_str().unwrap().starts_with("bytes 0-99/"));
+    assert_eq!(r.bytes().await.unwrap().len(), 100);
+    let url = format!("{base}/{pid}.m3u8");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 500);
+    let mpd = std::fs::read_to_string(folder.join("dash/manifest.mpd")).unwrap();
+    assert!(mpd.contains("mediaRange="), "{mpd}");
+
+    // The source was read once: rungs cannot be added later.
+    let (s, _, e) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{id}/rungs"), Some(json!({"rungs": ["480p"]})), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("rungs.read_once")), "{e}");
+    env.t.cleanup().await;
+}
+
+/// Week 19 acceptance on real Google Drive: "A 10 GB Drive file processes with
+/// exactly one full read, verified in provider logs". Needs `GDRIVE_*` in
+/// secrets.local.env (a dedicated test account) and the file's id:
+///
+/// ```text
+/// TESSERA_DRIVE_FILE_ID=<id> cargo test --release -p tessera-api --test api drive_real_read_once -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "acceptance: real Google Drive, ~1-2 h for 10 GB"]
+async fn drive_real_read_once() {
+    let Ok(file_id) = std::env::var("TESSERA_DRIVE_FILE_ID") else {
+        eprintln!("SKIPPED: set TESSERA_DRIVE_FILE_ID");
+        return;
+    };
+    let secrets = tessera_connector::config::Secrets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../secrets.local.env"),
+    )
+    .unwrap();
+    let (Some(id), Some(secret), Some(refresh)) =
+        (secrets.get("GDRIVE_CLIENT_ID"), secrets.get("GDRIVE_CLIENT_SECRET"), secrets.get("GDRIVE_REFRESH_TOKEN"))
+    else {
+        eprintln!("SKIPPED: GDRIVE_* secrets not set");
+        return;
+    };
+    let rungs: Vec<String> = std::env::var("TESSERA_DRIVE_RUNGS")
+        .unwrap_or_else(|_| "360p,720p".into())
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    let mut media = MediaConfig::default();
+    media.scratch_dir = std::path::PathBuf::from(std::env::var("TESSERA_DRIVE_SCRATCH").unwrap_or_else(|_| "D:/tessera-media/drive-scratch".into()));
+    let Some((env, _, _)) = Env::build_with(true, Mode::Inline, media).await else { return };
+    let t = env.tenant("drive").await;
+    let started = Instant::now();
+    let (s, _, c) = env
+        .call(Some(&t), Method::POST, "/v1/connections", Some(json!({
+            "name": "drive", "provider": "gdrive", "root": "tessera-out",
+            "credentials": {"refresh_token": refresh, "client_id": id, "client_secret": secret},
+        })), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let conn = c["id"].as_str().unwrap().to_string();
+    let c = env.settled(&t, &conn).await;
+    assert_eq!(c["state"], "active", "{c:#}");
+    let (s, _, v) = env
+        .call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "drive_file_id": file_id, "rungs": rungs})), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let asset = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &asset, &["committed"], 6 * 3600).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let size = v["metadata"]["size_bytes"].as_u64();
+    let jobs = v["revisions"][0]["jobs"].as_array().unwrap().clone();
+    let ingest = jobs.iter().find(|j| j["kind"] == "ingest").unwrap().clone();
+    eprintln!("{}", serde_json::to_string_pretty(&json!({"ingest": ingest, "jobs": jobs.iter().map(|j| json!({"kind": j["kind"], "state": j["state"], "attempts": j["attempts"]})).collect::<Vec<_>>()})).unwrap());
+    let d = &ingest["detail"];
+    let source = d["source_bytes"].as_u64().unwrap();
+    assert_eq!(ingest["attempts"], 1, "one ingest attempt");
+    assert_eq!(d["provider_bytes_read"].as_u64(), Some(source), "every byte read exactly once");
+    assert_eq!(d["provider_read_requests"].as_u64(), Some(source.div_ceil(tessera_workflow::d1::PART)), "one request per part");
+    assert_eq!(d["md5_verified"], true, "the copy matches Drive's md5Checksum");
+    assert_eq!(jobs.iter().filter(|j| j["kind"] == "ingest").count(), 1);
+    let report = json!({
+        "file_id": file_id,
+        "source_bytes": source,
+        "probe_size_bytes": size,
+        "rungs": v["rungs_materialized"],
+        "elapsed_s": started.elapsed().as_secs_f64(),
+        "ingest": ingest,
+        "jobs": jobs,
+    });
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../experiments/E7-drive-lock/results");
+    std::fs::create_dir_all(&out).unwrap();
+    let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
+    std::fs::write(out.join(format!("week19-read-once-{stamp}.json")), serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    env.t.cleanup().await;
+}
+
+
+/// A fake Google: the OAuth token endpoint (code exchange and refresh).
+#[derive(Default)]
+struct FakeGoogle {
+    verifiers: std::sync::Mutex<Vec<String>>,
+}
+
+async fn fake_google_token(
+    axum::extract::State(g): axum::extract::State<Arc<FakeGoogle>>,
+    axum::Form(f): axum::Form<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let bad = |e: &str| (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e}))).into_response();
+    match f.get("grant_type").map(String::as_str) {
+        Some("authorization_code") => {
+            if f.get("code").map(String::as_str) != Some("good-code") {
+                return bad("invalid_grant");
+            }
+            g.verifiers.lock().unwrap().push(f.get("code_verifier").cloned().unwrap_or_default());
+            axum::Json(json!({"access_token": "at", "refresh_token": "1//fake-refresh", "expires_in": 3599})).into_response()
+        }
+        Some("refresh_token") if f.get("refresh_token").map(String::as_str) == Some("revoked") => bad("invalid_grant"),
+        Some("refresh_token") => axum::Json(json!({"access_token": "at2", "expires_in": 3599})).into_response(),
+        _ => bad("unsupported_grant_type"),
+    }
+}
+
+/// Week 19: the Drive connect flow (consent URL with PKCE, callback, one use per
+/// state) and the daily token health job (invalid_grant marks the connection).
+#[tokio::test]
+async fn google_connect_flow_and_token_health() {
+    let g = Arc::new(FakeGoogle::default());
+    let app = axum::Router::new()
+        .route("/token", axum::routing::post(fake_google_token))
+        .with_state(g.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let mut google = tessera_api::GoogleConfig::new(
+        "tessera-client.apps.googleusercontent.com".into(),
+        tessera_core::SecretString::new("client-secret"),
+        "https://tessera.example".into(),
+    );
+    google.token_url = format!("{fake}/token");
+    google.picker_api_key = Some("picker-key".into());
+    google.app_id = Some("123456789".into());
+    let Some((env, _, _)) = Env::build_full(true, Mode::None, test_media(), Some(google)).await else { return };
+    let t = env.tenant("a").await;
+
+    let (s, _, a) = env.call(Some(&t), Method::POST, "/v1/connections/google/authorize", Some(json!({"name": "My Drive"})), None).await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    let url = url::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+    let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(q["client_id"], "tessera-client.apps.googleusercontent.com");
+    assert_eq!(q["redirect_uri"], "https://tessera.example/oauth/google/callback");
+    assert_eq!(q["scope"], "https://www.googleapis.com/auth/drive.file", "drive.file only: no CASA");
+    assert_eq!((q["access_type"].as_str(), q["code_challenge_method"].as_str()), ("offline", "S256"));
+    let state = q["state"].clone();
+
+    // Google sends the browser back; the code becomes a gdrive connection.
+    let callback = |query: String| {
+        let app = env.app.clone();
+        async move {
+            let r = app
+                .oneshot(axum::http::Request::get(format!("/oauth/google/callback?{query}")).body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = r.status();
+            let body = String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+            (status, body)
+        }
+    };
+    let (s, html) = callback(format!("code=good-code&state={state}")).await;
+    assert_eq!(s, StatusCode::OK, "{html}");
+    assert!(html.contains("Google Drive connected"), "{html}");
+    // PKCE: the verifier sent to Google hashes to the challenge in the consent URL.
+    let verifier = g.verifiers.lock().unwrap()[0].clone();
+    use sha2::Digest;
+    let challenge = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, sha2::Sha256::digest(verifier.as_bytes()));
+    assert_eq!(challenge, q["code_challenge"]);
+    // A state works once; unknown states and refusals are pages, not connections.
+    assert_eq!(callback(format!("code=good-code&state={state}")).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(callback("code=good-code&state=nope".into()).await.0, StatusCode::BAD_REQUEST);
+    let (_, _, a2) = env.call(Some(&t), Method::POST, "/v1/connections/google/authorize", Some(json!({"name": "Other"})), None).await;
+    let state2 = url::Url::parse(a2["authorize_url"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    let (s, html) = callback(format!("error=access_denied&state={state2}")).await;
+    assert!(s == StatusCode::BAD_REQUEST && html.contains("access_denied"), "{html}");
+
+    let (_, _, list) = env.call(Some(&t), Method::GET, "/v1/connections", None, None).await;
+    let drives: Vec<&Value> = list["data"].as_array().unwrap().iter().filter(|c| c["provider"] == "gdrive").collect();
+    assert_eq!(drives.len(), 1, "{list:#}");
+    assert_eq!((drives[0]["name"].as_str(), drives[0]["tier"].as_str()), (Some("My Drive"), Some("B")));
+    let id = drives[0]["id"].as_str().unwrap().to_string();
+    env.settled(&t, &id).await; // the conformance run cannot reach Drive with a fake token
+    let (s, _, e) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{id}/picker"), None, None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("connection.not_active")), "{e}");
+
+    // Token health: refresh against the fake Google; a revoked token is flagged.
+    // SAFETY: test-only override, set before any Drive client in this test is built.
+    unsafe { std::env::set_var("TESSERA_GOOGLE_TOKEN_URL", format!("{fake}/token")) };
+    let (_, _, revoked) = env
+        .call(Some(&t), Method::POST, "/v1/connections", Some(json!({
+            "name": "revoked", "provider": "gdrive",
+            "credentials": {"refresh_token": "revoked"},
+        })), None)
+        .await;
+    let revoked = revoked["id"].as_str().unwrap().to_string();
+    env.settled(&t, &revoked).await;
+    tessera_db::sqlx::query("UPDATE connections SET state = 'active', last_error = NULL, verified_at = now() WHERE provider = 'gdrive'")
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let r = tessera_api::janitor::run_once(&env.state).await.unwrap();
+    assert_eq!((r.tokens_checked, r.tokens_unhealthy), (2, 1), "{r:?}");
+    let (_, _, h) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{revoked}/health"), None, None).await;
+    assert_eq!((h["token"]["ok"].as_bool(), h["token"]["code"].as_str()), (Some(false), Some("oauth.invalid_grant")), "{h:#}");
+    let (_, _, h) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{id}/health"), None, None).await;
+    assert_eq!(h["token"]["ok"], true, "{h:#}");
+    // Daily: a second pass the same day checks nothing.
+    assert_eq!(tessera_api::janitor::run_once(&env.state).await.unwrap().tokens_checked, 0);
+    // The Picker gets a fresh access token for an active Drive connection.
+    let (s, _, p) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{id}/picker"), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{p}");
+    assert_eq!((p["access_token"].as_str(), p["developer_key"].as_str(), p["app_id"].as_str()), (Some("at2"), Some("picker-key"), Some("123456789")));
+    env.t.cleanup().await;
 }

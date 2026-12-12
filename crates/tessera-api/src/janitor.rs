@@ -111,6 +111,8 @@ pub struct JanitorReport {
     pub expired_uploads: usize,
     pub demotions_started: usize,
     pub demoted_rungs_deleted: usize,
+    pub tokens_checked: usize,
+    pub tokens_unhealthy: usize,
     pub errors: usize,
 }
 
@@ -156,7 +158,52 @@ pub async fn run_once(state: &AppState) -> Result<JanitorReport, Problem> {
         report.expired_uploads += 1;
     }
     demote_idle_rungs(state, &mut report).await?;
+    token_health(state, &mut report).await?;
     Ok(report)
+}
+
+/// Spec: "a daily job refreshes each Drive connection's token and alerts the tenant
+/// on invalid_grant, so idle archives do not silently break". The result is on the
+/// connection (`health`, `GET /v1/connections/{id}/health`); the webhook
+/// (`connection.unhealthy`) arrives with webhooks in week 22.
+async fn token_health(state: &AppState, report: &mut JanitorReport) -> Result<(), Problem> {
+    let mut c = state.db.pool().acquire().await?;
+    let due = connections::token_health_due(&mut c).await?;
+    drop(c);
+    for (tenant, id) in due {
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        let Some(row) = connections::get(&mut tx, tenant, id).await? else { continue };
+        let dek = state.tenant_dek(&mut tx, tenant).await?;
+        tx.commit().await?;
+        let opened = crate::verify::open_row(&row, &dek, false);
+        drop(dek);
+        let health = match opened {
+            Err(p) => json!({"ok": false, "code": "connection.invalid", "detail": p.detail}),
+            Ok((conn, _)) => match conn.drive() {
+                None => json!({"ok": false, "code": "connection.invalid", "detail": "no OAuth token"}),
+                Some(d) => match d.refresh().await {
+                    Ok(_) => json!({"ok": true}),
+                    Err(e) if e.to_string().contains(tessera_connector::drive::INVALID_GRANT) => json!({
+                        "ok": false,
+                        "code": "oauth.invalid_grant",
+                        "detail": "Google refused the refresh token (access revoked, password changed, or a 7-day token from an app in Testing): reconnect the drive",
+                    }),
+                    // Not the token's fault (network, Google outage): check again tomorrow.
+                    Err(e) => json!({"ok": true, "warning": e.to_string()}),
+                },
+            },
+        };
+        let ok = health["ok"] == true;
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        connections::set_health(&mut tx, tenant, id, &health).await?;
+        tx.commit().await?;
+        report.tokens_checked += 1;
+        if !ok {
+            report.tokens_unhealthy += 1;
+            tracing::warn!(tenant = %tenant, connection = %id, code = %health["code"], "connection.unhealthy");
+        }
+    }
+    Ok(())
 }
 
 /// Start demote jobs for idle on-demand rungs, and delete the objects of rungs

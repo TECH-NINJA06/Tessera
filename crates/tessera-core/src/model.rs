@@ -72,6 +72,9 @@ str_enum!(
         S3Compatible = "s3_compatible",
         /// Local directory on the API host. Development only.
         Fs = "fs",
+        /// Google Drive (Tier B): sources picked by file id and read once; the
+        /// connection's folder receives an archive copy of the renditions.
+        Gdrive = "gdrive",
     }
 );
 
@@ -82,12 +85,14 @@ impl Provider {
             Provider::S3 | Provider::R2 | Provider::B2 | Provider::S3Compatible => "s3",
             Provider::Gcs => "gcs",
             Provider::Fs => "fs",
+            Provider::Gdrive => "gdrive",
         }
     }
 
     pub fn tier(self) -> Tier {
         match self {
             Provider::Fs => Tier::C,
+            Provider::Gdrive => Tier::B,
             _ => Tier::A,
         }
     }
@@ -212,6 +217,8 @@ str_enum!(
 str_enum!(
     /// Steps of the job graph: probe -> fast-start -> chunk encodes -> package -> commit.
     JobKind, "job kind" {
+        /// Tier B: the source's one full read, into worker scratch (D1).
+        Ingest = "ingest",
         Probe = "probe",
         FastStart = "fast_start",
         EncodeChunk = "encode_chunk",

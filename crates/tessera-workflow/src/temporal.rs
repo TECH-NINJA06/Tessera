@@ -56,10 +56,29 @@ pub struct FailInput {
 
 pub struct Activities {
     pub deps: Arc<Deps>,
+    /// This worker's own task queue (Tier B steps after the D1 copy run there).
+    pub own_queue: Option<String>,
+}
+
+/// Marks a paused step in its failure message; the workflow waits and runs it again.
+const PAUSE_MARK: &str = "tessera-paused retry_after_s=";
+
+/// How long a failed activity asked to wait, if it paused rather than failed.
+fn paused_for(e: &temporalio_sdk::ActivityExecutionError) -> Option<Duration> {
+    let s = format!("{e:?}");
+    let at = s.find(PAUSE_MARK)? + PAUSE_MARK.len();
+    let secs: String = s[at..].chars().take_while(char::is_ascii_digit).collect();
+    secs.parse().ok().map(Duration::from_secs)
 }
 
 fn to_activity_error(e: StepError) -> ActivityError {
     match e {
+        StepError::Paused { code, detail, retry_after } => ActivityError::application(
+            ApplicationFailure::builder(anyhow::anyhow!("{PAUSE_MARK}{}; {code}: {detail}", retry_after.as_secs().max(1)))
+                .type_name("paused".to_string())
+                .non_retryable(true)
+                .build(),
+        ),
         StepError::Retryable(m) => ActivityError::from(anyhow::anyhow!(m)),
         StepError::Fatal { code, detail } => ActivityError::application(
             ApplicationFailure::builder(anyhow::anyhow!(detail))
@@ -97,9 +116,14 @@ impl Activities {
         ctx: ActivityContext,
         job: AssetJob,
     ) -> Result<ProbeOutcome, ActivityError> {
-        heartbeating(&ctx, steps::probe(&self.deps, &job, Some(&job.workflow_id())))
+        let mut outcome = heartbeating(&ctx, steps::probe(&self.deps, &job, Some(&job.workflow_id())))
             .await
-            .map_err(to_activity_error)
+            .map_err(to_activity_error)?;
+        // Tier B: the source now lives in this worker's D1; later steps come here.
+        if crate::d1::dir(&self.deps, job.revision_id).join("source.done").exists() {
+            outcome.worker_queue = self.own_queue.clone();
+        }
+        Ok(outcome)
     }
 
     #[activity]
@@ -181,6 +205,30 @@ impl Activities {
     }
 }
 
+/// Run an activity; a pause (quota exhausted, a download lockout) waits on a durable
+/// timer and runs it again, without spending a retry attempt, up to `MAX_PAUSE`.
+macro_rules! step {
+    ($ctx:expr, $activity:expr, $input:expr, $opts:expr) => {{
+        let mut paused = Duration::ZERO;
+        loop {
+            match $ctx.execute_activity($activity, $input.clone(), $opts.clone()).await {
+                Err(e) => match paused_for(&e) {
+                    Some(d) if paused + d <= steps::MAX_PAUSE => {
+                        paused += d;
+                        let _ = $ctx.timer(d).await;
+                    }
+                    _ => break Err(e),
+                },
+                ok => break ok,
+            }
+        }
+    }};
+}
+
+/// How long a step waits for the worker that holds the revision's D1 copy before
+/// running anywhere (and reading the source again: AM-6 allows one re-read).
+const AFFINITY_WAIT: Duration = Duration::from_secs(300);
+
 fn step_options(timeout: Duration) -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(timeout)
         .heartbeat_timeout(Duration::from_secs(60))
@@ -204,9 +252,8 @@ impl AssetWorkflow {
     /// idempotent; a retried or replayed step converges on one result.
     #[run]
     pub async fn run(ctx: &mut WorkflowContext<Self>, job: AssetJob) -> WorkflowResult<String> {
-        let probed = ctx
-            .execute_activity(Activities::probe, job.clone(), step_options(Duration::from_secs(600)))
-            .await;
+        // Tier B probes include the one full read of the source (minutes to hours).
+        let probed = step!(ctx, Activities::probe, job, step_options(Duration::from_secs(6 * 3600)));
         let outcome = match probed {
             Ok(o) => o,
             Err(e) => return Self::failed(ctx, job, e).await,
@@ -217,17 +264,34 @@ impl AssetWorkflow {
                 outcome.rejection.map(|r| r.code).unwrap_or_default()
             ));
         }
-        // Encodes run up to several times real time: generous start-to-close.
-        if let Err(e) = ctx
-            .execute_activity(Activities::fast_start, job.clone(), step_options(Duration::from_secs(4 * 3600)))
-            .await
-        {
+        // Encodes run up to several times real time: generous start-to-close. Tier B:
+        // on the worker holding the D1 copy, falling back to any worker.
+        let pinned = |timeout: Duration| {
+            let mut o = step_options(timeout);
+            if let Some(q) = &outcome.worker_queue {
+                o.task_queue = Some(q.clone());
+                o.schedule_to_start_timeout = Some(AFFINITY_WAIT);
+            }
+            o
+        };
+        let fast = step!(ctx, Activities::fast_start, job, pinned(Duration::from_secs(4 * 3600)));
+        let fast = match fast {
+            Err(e) if e.as_timeout().is_some() && outcome.worker_queue.is_some() => {
+                step!(ctx, Activities::fast_start, job, step_options(Duration::from_secs(4 * 3600)))
+            }
+            other => other,
+        };
+        if let Err(e) = fast {
             return Self::failed(ctx, job, e).await;
         }
-        match ctx
-            .execute_activity(Activities::encode_ladder, job.clone(), step_options(Duration::from_secs(12 * 3600)))
-            .await
-        {
+        let ladder = step!(ctx, Activities::encode_ladder, job, pinned(Duration::from_secs(12 * 3600)));
+        let ladder = match ladder {
+            Err(e) if e.as_timeout().is_some() && outcome.worker_queue.is_some() => {
+                step!(ctx, Activities::encode_ladder, job, step_options(Duration::from_secs(12 * 3600)))
+            }
+            other => other,
+        };
+        match ladder {
             Ok(o) => Ok(o.state),
             Err(e) => Self::failed(ctx, job, e).await,
         }
@@ -285,9 +349,7 @@ impl RungWorkflow {
         ctx: &mut WorkflowContext<Self>,
         job: &RungJob,
     ) -> Result<StageOutcome, temporalio_sdk::ActivityExecutionError> {
-        let plan = ctx
-            .execute_activity(Activities::rung_plan, job.clone(), step_options(Duration::from_secs(600)))
-            .await?;
+        let plan = step!(ctx, Activities::rung_plan, job, step_options(Duration::from_secs(600)))?;
         let chunks = match plan {
             None => None,
             Some(plan) => {
@@ -307,12 +369,8 @@ impl RungWorkflow {
                 Some(done.into_iter().collect::<Result<Vec<_>, _>>()?)
             }
         };
-        ctx.execute_activity(
-            Activities::rung_job,
-            RungCommitInput { job: job.clone(), chunks },
-            step_options(Duration::from_secs(12 * 3600)),
-        )
-        .await
+        let input = RungCommitInput { job: job.clone(), chunks };
+        step!(ctx, Activities::rung_job, input, step_options(Duration::from_secs(12 * 3600)))
     }
 }
 
@@ -336,6 +394,8 @@ pub async fn run_worker(
 ) -> anyhow::Result<()> {
     let runtime = Runtime::from_current_tokio(Default::default())?;
     let client = client(&target, namespace, &deps.worker_id).await?;
+    let deps_worker_id = deps.worker_id.clone();
+    let own_deps = deps.clone();
     // Chunk encodes: as many at once as this machine runs (each ffmpeg uses every core).
     let slots = deps.media.chunk_parallelism.max(1);
     let chunk_options = WorkerOptions::new(format!("{task_queue}{CHUNK_QUEUE_SUFFIX}"))
@@ -347,16 +407,30 @@ pub async fn run_worker(
                 .nexus_task_slot_supplier(FixedSizeSlotSupplier::new(1))
                 .build(),
         )
-        .register_activities(Activities { deps: deps.clone() })
+        .register_activities(Activities { deps: deps.clone(), own_queue: Some(format!("{task_queue}-w-{}", deps.worker_id)) })
         .build();
     let options = WorkerOptions::new(task_queue)
         .register_workflow::<AssetWorkflow>()?
         .register_workflow::<RungWorkflow>()?
-        .register_activities(Activities { deps })
+        .register_activities(Activities { own_queue: Some(format!("{task_queue}-w-{}", deps.worker_id)), deps })
+        .build();
+    // This worker's own queue: Tier B steps that need its D1 copy.
+    let own = format!("{task_queue}-w-{}", deps_worker_id);
+    let own_options = WorkerOptions::new(own.clone())
+        .tuner(
+            TunerHolder::builder()
+                .workflow_task_slot_supplier(FixedSizeSlotSupplier::new(1))
+                .activity_task_slot_supplier(FixedSizeSlotSupplier::new(4))
+                .local_activity_task_slot_supplier(FixedSizeSlotSupplier::new(1))
+                .nexus_task_slot_supplier(FixedSizeSlotSupplier::new(1))
+                .build(),
+        )
+        .register_activities(Activities { deps: own_deps, own_queue: Some(own.clone()) })
         .build();
     let mut main = Worker::new(&runtime, client.clone(), options)?;
-    let mut chunks = Worker::new(&runtime, client, chunk_options)?;
-    tokio::try_join!(main.run(), chunks.run())?;
+    let mut chunks = Worker::new(&runtime, client.clone(), chunk_options)?;
+    let mut mine = Worker::new(&runtime, client, own_options)?;
+    tokio::try_join!(main.run(), chunks.run(), mine.run())?;
     Ok(())
 }
 

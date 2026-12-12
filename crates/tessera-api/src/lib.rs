@@ -27,6 +27,7 @@ pub mod edge;
 pub mod extract;
 pub mod idempotency;
 pub mod janitor;
+pub mod oauth;
 pub mod openapi;
 pub mod playback;
 pub mod problem;
@@ -34,7 +35,7 @@ pub mod state;
 pub mod uploads;
 pub mod verify;
 
-pub use state::{ApiConfig, AppState, CdnConfig};
+pub use state::{ApiConfig, AppState, CdnConfig, GoogleConfig};
 
 use problem::Problem;
 
@@ -50,6 +51,8 @@ pub fn router(state: AppState) -> Router {
             "/connections/{id}",
             get(connections::get).delete(connections::delete),
         )
+        .route("/connections/google/authorize", post(oauth::authorize))
+        .route("/connections/{id}/picker", get(oauth::picker))
         .route("/connections/{id}/verify", post(connections::verify))
         .route("/connections/{id}/health", get(connections::health))
         .route("/assets", post(assets::create).get(assets::list))
@@ -82,6 +85,9 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1/tus", uploads::tus_router())
         .route("/healthz", get(|| async { "ok" }))
         .route("/dashboard", get(dashboard))
+        // Google's redirect lands here (a browser, no API key): the state nonce is the capability.
+        .route("/oauth/google/callback", get(oauth::callback))
+        .route("/drive/picker", get(oauth::picker_page))
         .route("/openapi.json", get(|| async { axum::Json(openapi::document()) }))
         .route("/readyz", get(readyz))
         .fallback(|| async { Problem::not_found("route") })

@@ -6,6 +6,7 @@
 //! - [`verify`]: commit verifier (size + checksum per written object).
 //! - [`commit`]: the revision commit protocol (tessera.json written last).
 //! - [`connection`]: the budgeted, counted I/O surface everything else uses.
+//! - [`drive`]: Google Drive sources by file id (Picker, `drive.file`).
 //!
 //! Change feeds are not implemented yet (Phase 1+).
 
@@ -13,6 +14,7 @@ pub mod capability;
 pub mod commit;
 pub mod config;
 pub mod connection;
+pub mod drive;
 pub mod provider;
 pub mod quota;
 pub mod verify;

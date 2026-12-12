@@ -26,6 +26,29 @@ pub struct ConnectionRow {
     pub updated_at: OffsetDateTime,
     pub verified_at: Option<OffsetDateTime>,
     pub deleted_at: Option<OffsetDateTime>,
+    /// OAuth connections: the last token health check (`{"ok": bool, ...}`).
+    pub health: Option<Json<Value>>,
+    pub health_checked_at: Option<OffsetDateTime>,
+}
+
+/// Active Drive connections due for their daily token check, across tenants.
+pub async fn token_health_due(conn: &mut PgConnection) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as("SELECT tenant_id, id FROM tessera_token_health_due()")
+        .fetch_all(conn)
+        .await
+}
+
+pub async fn set_health(conn: &mut PgConnection, tenant: Uuid, id: Uuid, health: &Value) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE connections SET health = $3, health_checked_at = now(), updated_at = now()
+         WHERE tenant_id = $1 AND id = $2",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(Json(health))
+    .execute(conn)
+    .await
+    .map(|_| ())
 }
 
 pub struct NewConnection<'a> {

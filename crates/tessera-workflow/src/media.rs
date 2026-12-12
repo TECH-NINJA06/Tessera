@@ -159,6 +159,58 @@ fn source_for(proxy: &RangeProxy, deps: &Deps, info: &MediaInfo) -> Source {
     }
 }
 
+/// How segments are stored (spec: "Folder layout in customer storage").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Tier A: one object per segment.
+    Segments,
+    /// Tier B/C: one file per chunk of this many segments, byte-range addressed.
+    Chunks(u32),
+}
+
+impl Layout {
+    pub fn for_connection(deps: &Deps, conn: &Connection) -> Layout {
+        if conn.tier() == tessera_connector::Tier::B {
+            Layout::Chunks(deps.media.plan.segments_per_chunk.max(1) as u32)
+        } else {
+            Layout::Segments
+        }
+    }
+}
+
+/// Segment refs and the files that hold them.
+fn pack(id: &str, segments: Vec<Segment>, layout: Layout) -> (Vec<SegmentRef>, Vec<(String, Bytes)>) {
+    let mut refs = vec![];
+    let mut files: Vec<(String, Vec<u8>)> = vec![];
+    for s in segments {
+        let (path, offset) = match layout {
+            Layout::Segments => (segment_path(id, s.number), None),
+            Layout::Chunks(per) => {
+                let path = manifest::chunk_path(id, (s.number.max(1) - 1) / per + 1);
+                if files.last().is_none_or(|(p, _)| *p != path) {
+                    files.push((path.clone(), vec![]));
+                }
+                (path, Some(files.last().unwrap().1.len() as u64))
+            }
+        };
+        refs.push(SegmentRef {
+            n: s.number,
+            path: path.clone(),
+            t: s.start,
+            d: s.duration,
+            size: s.bytes.len() as u64,
+            sha256: sha256_hex(&s.bytes),
+            offset,
+        });
+        match layout {
+            Layout::Segments => files.push((path, s.bytes)),
+            Layout::Chunks(_) => files.last_mut().unwrap().1.extend_from_slice(&s.bytes),
+        }
+    }
+    (refs, files.into_iter().map(|(p, b)| (p, Bytes::from(b))).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn rendition_from(
     id: &str,
     fmp4: &Fmp4,
@@ -167,22 +219,11 @@ fn rendition_from(
     audio_group: Option<String>,
     language: Option<String>,
     default_track: bool,
+    layout: Layout,
 ) -> (Rendition, Vec<(String, Bytes)>) {
+    let (refs, seg_files) = pack(id, segments.to_vec(), layout);
     let mut files = vec![(init_path(id), Bytes::from(fmp4.init.to_vec()))];
-    let mut refs = vec![];
-    for s in segments {
-        let path = segment_path(id, s.number);
-        refs.push(SegmentRef {
-            n: s.number,
-            path: path.clone(),
-            t: s.start,
-            d: s.duration,
-            size: s.bytes.len() as u64,
-            sha256: sha256_hex(&s.bytes),
-            offset: None,
-        });
-        files.push((path, Bytes::from(s.bytes.clone())));
-    }
+    files.extend(seg_files);
     let r = Rendition {
         id: id.into(),
         track: fmp4.track.clone(),
@@ -444,7 +485,8 @@ pub async fn fast_start(
         }
     });
 
-    let proxy = RangeProxy::start(l.conn.clone(), &l.asset.source_path, deps.proxy.clone(), 0)
+    let (src_conn, src_path) = crate::d1::source(deps, t, l.rev.id, &l.conn, &l.asset.source_path, workflow_id).await?;
+    let proxy = RangeProxy::start(src_conn, &src_path, deps.proxy.clone(), 0)
         .await
         .map_err(retry)?;
     let src = source_for(&proxy, deps, &info);
@@ -513,6 +555,7 @@ pub async fn fast_start(
             group,
             None,
             false,
+            Layout::for_connection(deps, &l.conn),
         );
         renditions.push(r);
         files.extend(fl);
@@ -520,7 +563,7 @@ pub async fn fast_start(
     for (id, o, language, is_default) in &audio_outs {
         let f = Fmp4::parse(Bytes::from(std::fs::read(&o.path).map_err(retry)?)).map_err(retry)?;
         let segs = cut_audio(&f).map_err(retry)?;
-        let (r, fl) = rendition_from(id, &f, &segs, None, None, language.clone(), *is_default);
+        let (r, fl) = rendition_from(id, &f, &segs, None, None, language.clone(), *is_default, Layout::for_connection(deps, &l.conn));
         renditions.push(r);
         files.extend(fl);
     }
@@ -878,24 +921,12 @@ fn chunk_timeout(deps: &Deps) -> Duration {
 }
 
 /// Upload a chunk's segments and describe them.
-async fn upload_chunk(conn: &Connection, prefix: &str, index: u64, out: ChunkOut) -> Result<ChunkResult, StepError> {
+async fn upload_chunk(conn: &Connection, prefix: &str, index: u64, out: ChunkOut, layout: Layout) -> Result<ChunkResult, StepError> {
     let mut files = vec![];
     let mut rungs = vec![];
     for (id, init, track, segs) in out.rungs {
-        let mut refs = vec![];
-        for s in segs {
-            let path = segment_path(&id, s.number);
-            refs.push(SegmentRef {
-                n: s.number,
-                path: path.clone(),
-                t: s.start,
-                d: s.duration,
-                size: s.bytes.len() as u64,
-                sha256: sha256_hex(&s.bytes),
-                offset: None,
-            });
-            files.push((path, Bytes::from(s.bytes)));
-        }
+        let (refs, fl) = pack(&id, segs, layout);
+        files.extend(fl);
         rungs.push(ChunkRung { id, init: init.to_vec(), track, segments: refs });
     }
     let records = upload(conn, prefix, files).await?;
@@ -985,7 +1016,9 @@ async fn add_rungs(
             }
             None => {
                 let scratch = Scratch::new(&deps.media.scratch_dir, &format!("ladder-{}", l.rev.id))?;
-                let proxy = RangeProxy::start(l.conn.clone(), &l.asset.source_path, deps.proxy.clone(), 0)
+                let (src_conn, src_path) =
+                    crate::d1::source(deps, t, l.rev.id, &l.conn, &l.asset.source_path, workflow_id).await?;
+                let proxy = RangeProxy::start(src_conn, &src_path, deps.proxy.clone(), 0)
                     .await
                     .map_err(retry)?;
                 let env = Arc::new(ChunkEnv {
@@ -1001,6 +1034,7 @@ async fn add_rungs(
                     last_index: chunk_plan.chunks.last().map(|c| c.index).unwrap_or(0),
                 });
                 let conn = l.conn.clone();
+                let layout = Layout::for_connection(deps, &l.conn);
                 let rev_id = l.rev.id;
                 let worker = deps.worker_id.clone();
                 let db = deps.db.clone();
@@ -1016,7 +1050,7 @@ async fn add_rungs(
                             (conn.clone(), prefix_c.clone(), db.clone(), worker.clone(), wf.clone());
                         async move {
                             let encode_s = out.encode_s;
-                            let r = upload_chunk(&conn, &prefix, c.index, out).await?;
+                            let r = upload_chunk(&conn, &prefix, c.index, out, layout).await?;
                             if chunk_rows {
                                 // Job row per chunk: the job timeline shows the ladder's progress.
                                 let mut tx = db.tenant_tx(t).await.map_err(retry)?;
@@ -1260,6 +1294,8 @@ pub async fn encode_ladder(
     .await
     .map_err(retry)?;
     tx.commit().await.map_err(retry)?;
+    // The ladder was the last step to read the source: free the D1 copy.
+    crate::d1::release(deps, l.rev.id);
     tracing::info!(revision = %l.rev.id, chunks = layered.chunks, encode_s, "ladder committed");
     Ok(StageOutcome {
         state: RevisionState::Committed.as_str().into(),
@@ -1411,7 +1447,9 @@ pub async fn rung_chunk(deps: &Deps, task: &ChunkTask) -> Result<ChunkDone, Step
     }
     let (grid, frame_duration) = grid_for(&info, &deps.media.plan);
     let scratch = Scratch::new(&deps.media.scratch_dir, &format!("chunk-{}-{}", task.job.job_id, task.chunk.index))?;
-    let proxy = RangeProxy::start(l.conn.clone(), &l.asset.source_path, deps.proxy.clone(), 0)
+    let (src_conn, src_path) =
+        crate::d1::source(deps, task.job.tenant_id, l.rev.id, &l.conn, &l.asset.source_path, None).await?;
+    let proxy = RangeProxy::start(src_conn, &src_path, deps.proxy.clone(), 0)
         .await
         .map_err(retry)?;
     let env = Arc::new(ChunkEnv {
@@ -1428,7 +1466,7 @@ pub async fn rung_chunk(deps: &Deps, task: &ChunkTask) -> Result<ChunkDone, Step
     });
     let out = encode_chunk(env, task.chunk, 0).await;
     proxy.shutdown().await;
-    let result = upload_chunk(&l.conn, &prefix, task.chunk.index, out?).await?;
+    let result = upload_chunk(&l.conn, &prefix, task.chunk.index, out?, Layout::for_connection(deps, &l.conn)).await?;
     let bytes = Bytes::from(serde_json::to_vec(&result).expect("chunk result serializes"));
     let sha256 = sha256_hex(&bytes);
     l.conn.write(&format!("{prefix}/{path}"), bytes).await.map_err(retry)?;

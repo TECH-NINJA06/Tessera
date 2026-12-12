@@ -85,6 +85,8 @@ impl QuotaConfig {
         let buckets = match scheme {
             // Drive: 1,000,000 units/min/project and 325,000/user (spec, Dec 2026).
             // One connection is one user; keep well under the per-user share.
+            // Per connection (one connection is one user). The project-wide limits
+            // are shared buckets: see [`drive_project_buckets`].
             "gdrive" => vec![
                 b("gdrive.requests", Meter::Requests, 50.0, 100.0),
                 b(
@@ -92,13 +94,6 @@ impl QuotaConfig {
                     Meter::QuotaUnits,
                     325_000.0 / 60.0 * 0.5,
                     20_000.0,
-                ),
-                // 1 TiB/day project egress, budgeted as if enforced.
-                b(
-                    "gdrive.egress_bytes",
-                    Meter::Bytes,
-                    (1u64 << 40) as f64 / 86_400.0,
-                    4.0 * (1u64 << 30) as f64,
                 ),
             ],
             "onedrive" | "dropbox" => vec![b(
@@ -123,6 +118,45 @@ impl QuotaConfig {
         };
         QuotaConfig { buckets }
     }
+}
+
+/// Buckets shared by every connection in this process that names them: Drive's
+/// per-OAuth-project and per-tenant budgets (spec: "Token buckets per provider, per
+/// OAuth project, per tenant and per file"). Process-wide: each worker spends its
+/// share; a cluster-wide total needs a shared counter (later, with more workers).
+pub fn shared(name: &str, make: impl FnOnce() -> BucketConfig) -> Arc<QuotaBudget> {
+    static SHARED: Mutex<Option<std::collections::HashMap<String, Arc<QuotaBudget>>>> = Mutex::new(None);
+    let mut m = SHARED.lock().unwrap();
+    m.get_or_insert_with(Default::default)
+        .entry(name.to_string())
+        .or_insert_with(|| Arc::new(QuotaBudget::new(make())))
+        .clone()
+}
+
+/// Drive's project-wide budgets for an OAuth client, and the tenant's share of it.
+/// Projects get 1,000,000 units per minute (spend up to 80%) and are budgeted 1 TiB
+/// of egress per day as if Google enforced it; one tenant may use a quarter.
+pub fn drive_project_buckets(client_id: &str, tenant: &str) -> Vec<Arc<QuotaBudget>> {
+    use sha2::Digest;
+    let project = hex::encode(&sha2::Sha256::digest(client_id.as_bytes())[..6]);
+    let units = 1_000_000.0 / 60.0;
+    let cfg = |name: String, meter, rate: f64, burst: f64| BucketConfig { name, meter, rate_per_sec: rate, burst };
+    vec![
+        shared(&format!("gdrive.project:{project}.units"), || {
+            cfg(format!("gdrive.project:{project}.units"), Meter::QuotaUnits, units * 0.8, 100_000.0)
+        }),
+        shared(&format!("gdrive.project:{project}.egress_bytes"), || {
+            cfg(
+                format!("gdrive.project:{project}.egress_bytes"),
+                Meter::Bytes,
+                (1u64 << 40) as f64 / 86_400.0,
+                8.0 * (1u64 << 30) as f64,
+            )
+        }),
+        shared(&format!("gdrive.project:{project}.tenant:{tenant}"), || {
+            cfg(format!("gdrive.project:{project}.tenant:{tenant}"), Meter::QuotaUnits, units * 0.25, 50_000.0)
+        }),
+    ]
 }
 
 #[derive(Debug)]
@@ -383,6 +417,19 @@ mod tests {
             b.on_throttled();
         }
         assert_eq!(b.snapshot().current_rate, 5.0);
+    }
+
+    #[test]
+    fn drive_project_buckets_are_shared() {
+        let a = drive_project_buckets("client-a", "t1");
+        let b = drive_project_buckets("client-a", "t2");
+        let c = drive_project_buckets("client-b", "t1");
+        assert!(Arc::ptr_eq(&a[0], &b[0]), "one project bucket for every tenant of a client");
+        assert!(!Arc::ptr_eq(&a[2], &b[2]), "each tenant has its own share");
+        assert!(!Arc::ptr_eq(&a[0], &c[0]), "another client is another project");
+        let set = BudgetSet::new(vec![]).with(a[0].clone());
+        set.try_spend(&Spend::request().with_quota_units(10.0)).unwrap();
+        assert!(b[0].snapshot().spent >= 10.0);
     }
 
     #[test]

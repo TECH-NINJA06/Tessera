@@ -31,6 +31,10 @@ pub enum ConnectorError {
     ConditionFailed(opendal::Error),
     #[error("unsupported by this provider: {0}")]
     Unsupported(opendal::Error),
+    /// Drive's per-file download lockout (403 `downloadQuotaExceeded`): a hard stop
+    /// for that file for 24 h, never retried sooner (spec: "Google Drive policy").
+    #[error("downloads of this file are locked by the provider for up to 24 h: {0}")]
+    DownloadLocked(opendal::Error),
     #[error("storage error: {0}")]
     Storage(opendal::Error),
 }
@@ -44,6 +48,7 @@ impl ConnectorError {
             ConnectorError::PermissionDenied(_) => "connection.permission_denied",
             ConnectorError::ConditionFailed(_) => "storage.condition_failed",
             ConnectorError::Unsupported(_) => "connection.unsupported",
+            ConnectorError::DownloadLocked(_) => "storage.download_locked",
             ConnectorError::Storage(_) => "storage.error",
         }
     }
@@ -56,6 +61,7 @@ impl ConnectorError {
             | ConnectorError::PermissionDenied(e)
             | ConnectorError::ConditionFailed(e)
             | ConnectorError::Unsupported(e)
+            | ConnectorError::DownloadLocked(e)
             | ConnectorError::Storage(e) => Some(e),
         }
     }
@@ -73,17 +79,19 @@ fn is_throttle(e: &opendal::Error) -> bool {
         return [
             "rateLimitExceeded",
             "userRateLimitExceeded",
-            "quotaExceeded",
-            "downloadQuotaExceeded",
             "SlowDown",
         ]
         .iter()
-        .any(|needle| msg.contains(needle));
+        .any(|needle| msg.contains(needle))
+            || msg.contains("quotaExceeded") && !msg.contains(crate::drive::DOWNLOAD_LOCKED);
     }
     false
 }
 
 fn classify(e: opendal::Error) -> ConnectorError {
+    if e.kind() == ErrorKind::PermissionDenied && e.to_string().contains(crate::drive::DOWNLOAD_LOCKED) {
+        return ConnectorError::DownloadLocked(e);
+    }
     if is_throttle(&e) {
         return ConnectorError::Throttled(e);
     }
@@ -185,6 +193,8 @@ pub struct Connection {
     /// How long a call may wait for budget before failing with QuotaExhausted.
     pub max_budget_wait: Duration,
     pub retry: RetryPolicy,
+    /// `gdrive`: sources addressed `drive:<file id>` are read through the Drive API.
+    drive: Option<Arc<crate::drive::DriveClient>>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -219,7 +229,31 @@ impl Connection {
             retry: RetryPolicy::default(),
             config,
             op,
+            drive: None,
         }
+    }
+
+    /// Also spend from shared buckets (per OAuth project, per tenant).
+    pub fn with_budgets(mut self, extra: Vec<Arc<crate::quota::QuotaBudget>>) -> Self {
+        for b in extra {
+            self.budgets = self.budgets.with(b);
+        }
+        self
+    }
+
+    /// Serve `drive:<file id>` paths through this Drive API client.
+    pub fn with_drive(mut self, drive: crate::drive::DriveClient) -> Self {
+        self.drive = Some(Arc::new(drive));
+        self
+    }
+
+    pub fn drive(&self) -> Option<&crate::drive::DriveClient> {
+        self.drive.as_deref()
+    }
+
+    /// The Drive client and file id when `path` is a Drive source.
+    fn drive_source<'a>(&self, path: &'a str) -> Option<(&crate::drive::DriveClient, &'a str)> {
+        Some((self.drive.as_deref()?, crate::drive::file_id(path)?))
     }
 
     /// An in-memory connection, for tests and local experiments.
@@ -340,6 +374,9 @@ impl Connection {
     pub async fn stat(&self, path: &str) -> Result<Metadata, ConnectorError> {
         self.stats.stats.fetch_add(1, Ordering::Relaxed);
         let spend = Spend::request().with_quota_units(self.read_quota_units());
+        if let Some((drive, id)) = self.drive_source(path) {
+            return self.attempt(spend, true, || drive.stat(id)).await;
+        }
         self.attempt(spend, true, || {
             self.op.stat_options(path, StatOptions::default())
         })
@@ -356,6 +393,12 @@ impl Connection {
         let spend = Spend::request()
             .with_bytes(len)
             .with_quota_units(self.read_quota_units());
+        if let Some((drive, id)) = self.drive_source(path) {
+            let bytes = self.attempt(spend, true, || drive.read_range(id, offset, len)).await?;
+            self.stats.reads.fetch_add(1, Ordering::Relaxed);
+            self.stats.read_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            return Ok(bytes);
+        }
         let buf = self
             .attempt(spend, true, || {
                 let opts = ReadOptions {
@@ -374,6 +417,10 @@ impl Connection {
     }
 
     pub async fn read_all(&self, path: &str) -> Result<Bytes, ConnectorError> {
+        if self.drive_source(path).is_some() {
+            let size = self.stat(path).await?.content_length();
+            return self.read_range(path, 0, size).await;
+        }
         let spend = Spend::request().with_quota_units(self.read_quota_units());
         let bytes = self
             .attempt(spend, true, || self.op.read(path))
@@ -568,5 +615,9 @@ mod tests {
             "403 Forbidden: insufficient scope",
         );
         assert!(matches!(classify(e), ConnectorError::PermissionDenied(_)));
+        // A per-file download lockout is not a throttle: it is a 24 h stop.
+        let e = opendal::Error::new(ErrorKind::PermissionDenied, "drive: downloadQuotaExceeded");
+        assert!(!is_retryable(&e));
+        assert!(matches!(classify(e), ConnectorError::DownloadLocked(_)));
     }
 }

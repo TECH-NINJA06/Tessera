@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tessera: pick Google Drive videos</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 46em; margin: 2em auto; padding: 0 1em; color: #1d1d1f; }
+  h1 { font-size: 1.4em; } h2 { font-size: 1.1em; margin-top: 1.6em; }
+  input, select, button { font: inherit; padding: .35em .6em; }
+  button { cursor: pointer; }
+  code { background: #f2f2f4; padding: 0 .3em; border-radius: 3px; }
+  .muted { color: #6e6e73; } .err { color: #b3261e; } .ok { color: #1b6e3a; }
+  li { margin: .3em 0; }
+</style>
+</head>
+<body>
+<h1>Google Drive videos</h1>
+<p class="muted">Tessera reads each picked file once, processes it and writes an archive
+copy of the renditions to the connection's folder. Access is limited to the files you
+pick (<code>drive.file</code>).</p>
+
+<h2>1. API key</h2>
+<p><input id="key" type="password" size="44" placeholder="ak_….secret">
+<button onclick="saveKey()">Use</button> <span class="muted">Kept in this tab only.</span></p>
+
+<h2>2. Connection</h2>
+<p><select id="conn"></select> <button onclick="refresh()">Refresh</button></p>
+<p>New connection: <input id="name" placeholder="My Drive" value="My Drive">
+<button onclick="connect()">Connect Google Drive</button></p>
+
+<h2>3. Pick videos</h2>
+<p><button onclick="pick()">Open the Google Picker</button></p>
+<ul id="out"></ul>
+<p id="msg"></p>
+
+<script>
+const $ = (s) => document.querySelector(s);
+let key = sessionStorage.getItem('tessera-key') || '';
+$('#key').value = key;
+function saveKey() { key = $('#key').value.trim(); sessionStorage.setItem('tessera-key', key); refresh(); }
+function say(text, cls) { $('#msg').textContent = text; $('#msg').className = cls || ''; }
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json', ...(opts.headers || {}) } });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || body.title || ('HTTP ' + r.status));
+  return body;
+}
+async function refresh() {
+  if (!key) return;
+  try {
+    const list = await api('/v1/connections?limit=100');
+    const drives = list.data.filter((c) => c.provider === 'gdrive');
+    const want = new URLSearchParams(location.search).get('connection');
+    $('#conn').innerHTML = drives.map((c) =>
+      `<option value="${c.id}" ${c.id === want ? 'selected' : ''}>${c.name} (${c.state})</option>`).join('');
+    say(drives.length ? '' : 'No Drive connection yet: connect one.');
+  } catch (e) { say(e.message, 'err'); }
+}
+async function connect() {
+  try {
+    const r = await api('/v1/connections/google/authorize', { method: 'POST', body: JSON.stringify({ name: $('#name').value.trim() }) });
+    location.href = r.authorize_url;
+  } catch (e) { say(e.message, 'err'); }
+}
+function loadPicker() {
+  return new Promise((ok, fail) => {
+    if (window.google && google.picker) return ok();
+    const s = document.createElement('script');
+    s.src = 'https://apis.google.com/js/api.js';
+    s.onload = () => gapi.load('picker', { callback: ok, onerror: fail });
+    s.onerror = fail;
+    document.head.appendChild(s);
+  });
+}
+async function pick() {
+  const conn = $('#conn').value;
+  if (!conn) return say('Choose a connection first.', 'err');
+  try {
+    const cfg = await api(`/v1/connections/${conn}/picker`);
+    await loadPicker();
+    const view = new google.picker.DocsView(google.picker.ViewId.DOCS_VIDEOS).setIncludeFolders(true);
+    new google.picker.PickerBuilder()
+      .addView(view)
+      .enableFeature(google.picker.Feature.MULTISELECT_ENABLED)
+      .setOAuthToken(cfg.access_token)
+      .setDeveloperKey(cfg.developer_key)
+      .setAppId(cfg.app_id)
+      .setCallback((d) => picked(conn, d))
+      .build()
+      .setVisible(true);
+  } catch (e) { say(e.message, 'err'); }
+}
+async function picked(conn, data) {
+  if (data.action !== google.picker.Action.PICKED) return;
+  for (const doc of data.docs) {
+    const li = document.createElement('li');
+    li.textContent = doc.name + ': registering…';
+    $('#out').appendChild(li);
+    try {
+      const a = await api('/v1/assets', { method: 'POST', body: JSON.stringify({ connection_id: conn, drive_file_id: doc.id }) });
+      li.innerHTML = `${doc.name}: asset <code>${a.id}</code> <span class="ok">${a.state}</span>`;
+    } catch (e) {
+      li.innerHTML = `${doc.name}: <span class="err">${e.message}</span>`;
+    }
+  }
+}
+refresh();
+</script>
+</body>
+</html>

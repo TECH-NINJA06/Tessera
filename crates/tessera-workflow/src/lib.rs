@@ -12,6 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+pub mod d1;
 pub mod media;
 pub mod recovery;
 pub mod steps;
@@ -91,10 +92,21 @@ const INLINE_ATTEMPTS: u32 = 3;
 macro_rules! retrying {
     ($deps:expr, $job:expr, $name:literal, $call:expr) => {{
         let mut attempt = 0;
+        let mut paused = Duration::ZERO;
         loop {
             attempt += 1;
             match $call.await {
                 Ok(v) => break Some(v),
+                Err(StepError::Paused { code, detail, retry_after }) if paused + retry_after <= steps::MAX_PAUSE => {
+                    tracing::info!(revision = %$job.revision_id, step = $name, %code, %detail, ?retry_after, "step paused");
+                    paused += retry_after;
+                    attempt -= 1;
+                    tokio::time::sleep(retry_after).await;
+                }
+                Err(StepError::Paused { code, detail, .. }) => {
+                    let _ = steps::fail_revision($deps, $job, &code, &format!("paused too long: {detail}")).await;
+                    break None;
+                }
                 Err(StepError::Fatal { code, detail }) => {
                     tracing::warn!(revision = %$job.revision_id, step = $name, %code, %detail, "step failed");
                     break None;
@@ -138,6 +150,14 @@ pub async fn run_rungs_inline(deps: Arc<Deps>, job: RungJob) {
         attempt += 1;
         match media::rung_job(&deps, &job, None, None).await {
             Ok(_) => return,
+            Err(StepError::Paused { retry_after, .. }) if retry_after <= steps::MAX_PAUSE => {
+                attempt -= 1;
+                tokio::time::sleep(retry_after).await;
+            }
+            Err(StepError::Paused { code, detail, .. }) => {
+                let _ = media::fail_rung_job(&deps, &job, &code, &detail).await;
+                return;
+            }
             Err(StepError::Fatal { code, detail }) => {
                 tracing::warn!(job = %job.job_id, %code, %detail, "rung job failed");
                 let _ = media::fail_rung_job(&deps, &job, &code, &detail).await;
