@@ -24,3 +24,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 tessera-db = { path = ".", features = ["testing"] }
+futures.workspace = true

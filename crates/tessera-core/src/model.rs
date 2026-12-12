@@ -108,11 +108,50 @@ str_enum!(
 str_enum!(
     /// Asset storage policy (spec: "Storage policies").
     StoragePolicy, "storage policy" {
+        /// Every rung at ingest.
         Eager = "eager",
+        /// The 360p and 720p anchors at ingest; other rungs on demand.
         Lazy = "lazy",
+        /// 360p at ingest; anchors and rungs on first play.
         Archive = "archive",
     }
 );
+
+impl StoragePolicy {
+    /// Spec default: lazy on object stores (Tier A), eager where the source is read
+    /// once (Tiers B and C).
+    pub fn default_for(tier: Tier) -> StoragePolicy {
+        match tier {
+            Tier::A => StoragePolicy::Lazy,
+            Tier::B | Tier::C => StoragePolicy::Eager,
+        }
+    }
+
+    /// The rungs written at ingest; `None` means every requested rung.
+    pub fn ingest_rungs(self) -> Option<&'static [&'static str]> {
+        match self {
+            StoragePolicy::Eager => None,
+            StoragePolicy::Lazy => Some(&["360p", "720p"]),
+            StoragePolicy::Archive => Some(&["360p"]),
+        }
+    }
+
+    /// Whether `rung` is written at ingest under this policy.
+    pub fn ingests(self, rung: &str) -> bool {
+        self.ingest_rungs().is_none_or(|r| r.contains(&rung))
+    }
+
+    /// Sessions within 24 h that make every pending rung worth building (spec:
+    /// "first session that requests a rung above 720p, or 3 sessions in 24 h";
+    /// archive: "on first play"). `None` for eager: nothing is ever pending.
+    pub fn session_threshold(self) -> Option<i64> {
+        match self {
+            StoragePolicy::Eager => None,
+            StoragePolicy::Lazy => Some(3),
+            StoragePolicy::Archive => Some(1),
+        }
+    }
+}
 
 str_enum!(
     /// Revision lifecycle: pending -> probing -> fast_start_ready -> encoding ->
@@ -178,6 +217,10 @@ str_enum!(
         EncodeChunk = "encode_chunk",
         Package = "package",
         Commit = "commit",
+        /// Add rungs to a committed revision (lazy and archive policies).
+        Materialize = "materialize",
+        /// Remove idle on-demand rungs from a committed revision.
+        Demote = "demote",
     }
 );
 
@@ -203,6 +246,16 @@ mod tests {
             assert_eq!(Provider::from_str(p.as_str()).unwrap(), *p);
         }
         assert!(Provider::from_str("dropbox").is_err());
+    }
+
+    #[test]
+    fn policies() {
+        assert_eq!(StoragePolicy::default_for(Tier::A), StoragePolicy::Lazy);
+        assert_eq!(StoragePolicy::default_for(Tier::C), StoragePolicy::Eager);
+        assert!(StoragePolicy::Eager.ingests("1080p"));
+        assert!(StoragePolicy::Lazy.ingests("720p") && !StoragePolicy::Lazy.ingests("1080p"));
+        assert!(StoragePolicy::Archive.ingests("360p") && !StoragePolicy::Archive.ingests("720p"));
+        assert_eq!(StoragePolicy::Archive.session_threshold(), Some(1));
     }
 
     #[test]

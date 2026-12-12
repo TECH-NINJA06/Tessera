@@ -19,7 +19,7 @@ pub mod steps;
 pub mod temporal;
 
 pub use media::MediaConfig;
-pub use steps::{AssetJob, Deps, ProbeOutcome, StepError};
+pub use steps::{AssetJob, Deps, ProbeOutcome, RungJob, StepError};
 
 /// How the API starts a revision's job graph.
 #[derive(Clone)]
@@ -49,16 +49,36 @@ impl Orchestrator {
             }
         }
     }
+
+    /// Start a rung job (materialize or demote) claimed in D0; returns the workflow id.
+    pub async fn start_rungs(&self, job: RungJob) -> anyhow::Result<String> {
+        match self {
+            #[cfg(feature = "temporal")]
+            Orchestrator::Temporal(s) => s.start_rungs(&job).await,
+            Orchestrator::Inline(deps) => {
+                let id = job.workflow_id();
+                tokio::spawn(run_rungs_inline(deps.clone(), job));
+                Ok(id)
+            }
+            Orchestrator::Queue(_) => anyhow::bail!("the queue orchestrator runs revision graphs only"),
+        }
+    }
 }
 
 /// Restart the job graphs of revisions left in flight by a crash. Temporal resumes
 /// its own workflows; starting one that is still running is refused, harmlessly.
 pub async fn resume_in_flight(o: &Orchestrator, db: &tessera_db::Db) -> anyhow::Result<usize> {
     let jobs = recovery::in_flight(db).await?;
-    let n = jobs.len();
+    let rung_jobs = recovery::rung_jobs_in_flight(db).await?;
+    let n = jobs.len() + rung_jobs.len();
     for job in jobs {
         if let Err(e) = o.start(job.clone()).await {
             tracing::debug!(revision = %job.revision_id, error = %e, "not resumed");
+        }
+    }
+    for job in rung_jobs {
+        if let Err(e) = o.start_rungs(job.clone()).await {
+            tracing::debug!(job = %job.job_id, error = %e, "rung job not resumed");
         }
     }
     Ok(n)
@@ -108,4 +128,30 @@ pub async fn run_inline(deps: Arc<Deps>, job: AssetJob) {
         return;
     }
     let _ = retrying!(d, j, "ladder", media::encode_ladder(d, j, None));
+}
+
+/// A rung job without an engine: bounded retries, then the job row is failed. The
+/// revision is never touched by a failure: it keeps playing what it has.
+pub async fn run_rungs_inline(deps: Arc<Deps>, job: RungJob) {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match media::rung_job(&deps, &job, None, None).await {
+            Ok(_) => return,
+            Err(StepError::Fatal { code, detail }) => {
+                tracing::warn!(job = %job.job_id, %code, %detail, "rung job failed");
+                let _ = media::fail_rung_job(&deps, &job, &code, &detail).await;
+                return;
+            }
+            Err(StepError::Retryable(e)) if attempt >= INLINE_ATTEMPTS => {
+                tracing::warn!(job = %job.job_id, error = %e, "rung job failed; giving up");
+                let _ = media::fail_rung_job(&deps, &job, "job.failed", &e).await;
+                return;
+            }
+            Err(StepError::Retryable(e)) => {
+                tracing::info!(job = %job.job_id, error = %e, attempt, "rung job failed; retrying");
+                tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+            }
+        }
+    }
 }

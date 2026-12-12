@@ -29,7 +29,7 @@ use axum::routing::any;
 use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_core::{ConnectionState, StoragePolicy, ids};
+use tessera_core::{ConnectionState, ids};
 use tessera_db::{connections, uploads};
 use uuid::Uuid;
 
@@ -367,7 +367,7 @@ async fn patch(
     let asset = if row.create_asset {
         let source = row.path.clone();
         let spec = crate::assets::default_ladder_spec();
-        match crate::assets::register(state, tenant, row.connection_id, &source, StoragePolicy::Eager, &spec).await {
+        match crate::assets::register(state, tenant, row.connection_id, &source, None, None, &spec).await {
             Ok((a, _)) => Some(a.id),
             Err(p) => {
                 tracing::warn!(upload = %id, error = %p.title, "upload complete; asset registration failed");
@@ -382,6 +382,17 @@ async fn patch(
     tessera_db::usage::record(&mut tx, tenant, tessera_db::usage::UPLOAD_BYTES, size as f64, asset, None, None).await?;
     tx.commit().await?;
     Ok(tus_status(StatusCode::NO_CONTENT, Some(offset), None))
+}
+
+/// Abort an upload's writer, if this process holds one (expiry, termination).
+pub async fn abort_session(state: &AppState, id: Uuid) {
+    let slot = state.upload_sessions.lock().unwrap().remove(&id);
+    if let Some(slot) = slot
+        && let Some(s) = slot.lock().await.take()
+    {
+        let mut w = s.writer;
+        let _ = w.abort().await;
+    }
 }
 
 async fn persist_offset(state: &AppState, tenant: Uuid, id: Uuid, offset: i64) {

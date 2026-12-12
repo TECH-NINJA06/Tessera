@@ -319,3 +319,62 @@ async fn asset_revision_and_job_lifecycle() {
     drop(tx);
     t.cleanup().await;
 }
+
+/// Week 18: demand counters count every concurrent session (record-then-count is
+/// serialized per revision), and one rung job at a time per revision.
+#[tokio::test]
+async fn demand_counts_concurrent_sessions_and_claims_once() {
+    use tessera_core::JobKind;
+    use tessera_db::demand::{self, Claim};
+    use tessera_db::{assets, revisions};
+    let Some(t) = TestDb::create().await else { return };
+    let a = tenant(&t, "a").await;
+    let c = connection(&t, a, "main").await;
+    let (asset, rev) = (Uuid::now_v7(), Uuid::now_v7());
+    let mut tx = t.db.tenant_tx(a).await.unwrap();
+    assets::insert(
+        &mut tx,
+        &assets::NewAsset { id: asset, tenant_id: a, connection_id: c, source_path: "in/clip.mp4", storage_policy: "lazy", ladder: None },
+    )
+    .await
+    .unwrap();
+    revisions::insert(&mut tx, rev, a, asset, &json!({"rungs": ["360p", "720p", "1080p"]})).await.unwrap();
+    tx.commit().await.unwrap();
+
+    // Ten sessions at once: the last to count sees all ten.
+    let counts = futures::future::join_all((0..10).map(|_| {
+        let db = t.db.clone();
+        async move {
+            let mut tx = db.tenant_tx(a).await.unwrap();
+            demand::record(&mut tx, a, rev, demand::SESSION, None).await.unwrap();
+            // Hold the transaction a moment, as a busy edge would.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let n = demand::sessions_24h(&mut tx, a, rev).await.unwrap();
+            tx.commit().await.unwrap();
+            n
+        }
+    }))
+    .await;
+    let mut sorted = counts.clone();
+    sorted.sort_unstable();
+    assert_eq!(sorted, (1..=10).collect::<Vec<i64>>(), "every session counted once, in order: {counts:?}");
+
+    // One rung job per revision: a second claim sees the first.
+    let rungs = vec!["1080p".to_string()];
+    let mut tx = t.db.tenant_tx(a).await.unwrap();
+    let Claim::Claimed(first) = demand::claim(&mut tx, a, rev, JobKind::Materialize, &rungs, "test").await.unwrap() else {
+        panic!("first claim must win");
+    };
+    let Claim::Busy(busy) = demand::claim(&mut tx, a, rev, JobKind::Demote, &rungs, "test").await.unwrap() else {
+        panic!("second claim must be busy");
+    };
+    assert_eq!(busy.id, first.id);
+    demand::finish_job(&mut tx, a, first.id, tessera_core::JobState::Succeeded, Some(&json!({"added": rungs})), None).await.unwrap();
+    let job = demand::get_job(&mut tx, a, first.id).await.unwrap().unwrap();
+    assert_eq!(job.detail.unwrap().0, json!({"rungs": ["1080p"], "reason": "test", "added": ["1080p"]}), "detail merges");
+    assert!(matches!(demand::claim(&mut tx, a, rev, JobKind::Materialize, &rungs, "again").await.unwrap(), Claim::Claimed(_)));
+    demand::clear(&mut tx, a, rev).await.unwrap();
+    assert_eq!(demand::sessions_24h(&mut tx, a, rev).await.unwrap(), 0);
+    tx.commit().await.unwrap();
+    t.cleanup().await;
+}

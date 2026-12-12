@@ -4,9 +4,11 @@
 //! generation last:
 //! - **fast-start** (generation 1, `fast_start_ready`): one 360p rung at `veryfast`,
 //!   the audio renditions, poster and thumbnail sprites, from one decode;
-//! - **ladder** (generation 2, `committed`): the remaining rungs, encoded as 60 s
-//!   chunks in parallel (one decode, every rung) with straggler re-dispatch; the
-//!   fast-start 360p rung stays as is.
+//! - **ladder** (generation 2, `committed`): the rungs the storage policy writes at
+//!   ingest, encoded as 60 s chunks in parallel (one decode, every rung) with
+//!   straggler re-dispatch; the fast-start 360p rung stays as is;
+//! - **rung jobs** (generation 3 and on, still `committed`): lazy and archive assets
+//!   materialize further rungs on demand, and idle ones are demoted.
 //!
 //! Segments are numbered on one global grid (segment `n` = frames
 //! `[(n-1)·F, n·F)`), so rungs from either step align for ABR switching.
@@ -21,9 +23,9 @@ use serde_json::{Value, json};
 use tessera_connector::Connection;
 use tessera_connector::commit::{self, CommitError};
 use tessera_connector::verify::{ObjectRecord, sha256_hex, write_recorded};
-use tessera_core::{JobKind, JobState, RevisionState};
+use tessera_core::{JobKind, JobState, RevisionState, StoragePolicy};
 use tessera_db::revisions::{self, Transition};
-use tessera_db::{assets, jobs, usage};
+use tessera_db::{assets, demand, jobs, usage};
 use tessera_encode::ffmpeg::X264Settings;
 use tessera_encode::job::{self as cmd, AudioOut, Grid, Source, Thumbs, VideoOut};
 use tessera_encode::ladder;
@@ -31,14 +33,14 @@ use tessera_encode::plan::{self, PlanParams, Rational};
 use tessera_encode::probe::MediaInfo;
 use tessera_encode::run::run_ffmpeg;
 use tessera_packager::manifest::{
-    self, Index, ObjectRef, Rendition, SegmentRef, init_path, segment_path,
+    self, Caption, Index, ObjectRef, Rendition, SegmentRef, caption_path, init_path, segment_path,
 };
 use tessera_packager::mp4::Fmp4;
 use tessera_packager::segment::{Keep, Segment, cut_audio, cut_video, video_timescale};
 use tessera_rangeproxy::RangeProxy;
 use uuid::Uuid;
 
-use crate::steps::{AssetJob, Deps, StepError, fatal, load_job, retry};
+use crate::steps::{AssetJob, Deps, Loaded, RungJob, StepError, fatal, load_job, retry};
 
 /// Encoding settings for a worker.
 #[derive(Debug, Clone)]
@@ -74,6 +76,8 @@ impl Default for MediaConfig {
 pub const FAST_START_RUNG: &str = "360p";
 const AUDIO_MAIN: (&str, u32) = ("audio_128k", 128);
 const AUDIO_LOW: (&str, u32) = ("audio_64k", 64);
+const MAX_AUDIO_TRACKS: usize = 8;
+const MAX_CAPTION_TRACKS: usize = 16;
 const SPRITE_COLUMNS: u32 = 10;
 const SPRITE_ROWS: u32 = 10;
 const THUMB_WIDTH: u32 = 160;
@@ -147,6 +151,11 @@ fn source_for(proxy: &RangeProxy, deps: &Deps, info: &MediaInfo) -> Source {
         input_options: opts,
         demuxer: info.demuxer.clone(),
         video_stream: info.video.as_ref().map(|v| v.index),
+        hdr_transfer: info.video.as_ref().and_then(|v| match v.hdr {
+            Some(tessera_encode::probe::Hdr::Pq) => Some("smpte2084".into()),
+            Some(tessera_encode::probe::Hdr::Hlg) => Some("arib-std-b67".into()),
+            None => None,
+        }),
     }
 }
 
@@ -156,6 +165,8 @@ fn rendition_from(
     segments: &[Segment],
     frame_rate: Option<(u64, u64)>,
     audio_group: Option<String>,
+    language: Option<String>,
+    default_track: bool,
 ) -> (Rendition, Vec<(String, Bytes)>) {
     let mut files = vec![(init_path(id), Bytes::from(fmp4.init.to_vec()))];
     let mut refs = vec![];
@@ -177,6 +188,8 @@ fn rendition_from(
         track: fmp4.track.clone(),
         frame_rate,
         audio_group,
+        language,
+        default_track,
         init: ObjectRef {
             path: init_path(id),
             size: fmp4.init.len() as u64,
@@ -210,7 +223,12 @@ async fn upload(
 }
 
 /// Playlists, DASH and index.json for a set of renditions.
-fn manifests(asset: Uuid, revision: Uuid, renditions: &[Rendition]) -> (Vec<(String, Bytes)>, Index) {
+fn manifests(
+    asset: Uuid,
+    revision: Uuid,
+    renditions: &[Rendition],
+    captions: &[Caption],
+) -> (Vec<(String, Bytes)>, Index) {
     let duration = renditions.iter().map(Rendition::duration_s).fold(0.0, f64::max);
     let index = Index {
         version: 1,
@@ -218,14 +236,21 @@ fn manifests(asset: Uuid, revision: Uuid, renditions: &[Rendition]) -> (Vec<(Str
         revision_id: revision.to_string(),
         duration_s: duration,
         renditions: renditions.to_vec(),
+        captions: captions.to_vec(),
     };
     let mut files: Vec<(String, Bytes)> = renditions
         .iter()
         .map(|r| (manifest::media_playlist_path(&r.id), Bytes::from(manifest::media_playlist(r))))
         .collect();
+    for c in captions {
+        files.push((
+            manifest::media_playlist_path(&c.id),
+            Bytes::from(manifest::subtitle_playlist(c, duration)),
+        ));
+    }
     files.push((
         manifest::DASH_MANIFEST.into(),
-        Bytes::from(manifest::dash_manifest(renditions)),
+        Bytes::from(manifest::dash_manifest(renditions, captions)),
     ));
     files.push((
         manifest::INDEX.into(),
@@ -233,7 +258,7 @@ fn manifests(asset: Uuid, revision: Uuid, renditions: &[Rendition]) -> (Vec<(Str
     ));
     files.push((
         manifest::MASTER_PLAYLIST.into(),
-        Bytes::from(manifest::master_playlist(renditions)),
+        Bytes::from(manifest::master_playlist(renditions, captions)),
     ));
     (files, index)
 }
@@ -333,21 +358,30 @@ pub async fn fast_start(
             path: path("v_360p.mp4"),
         })
     });
-    let audio_stream = info
+    // EC-M07: every audio track (up to MAX_AUDIO_TRACKS) becomes an alternate
+    // rendition at 128 kbps; the default track also gets the 64 kbps one for 240p.
+    let default_audio = info
         .audio
         .iter()
-        .find(|a| a.default)
-        .or(info.audio.first());
-    let mut audio_outs = vec![];
-    if let Some(a) = audio_stream {
+        .position(|a| a.default)
+        .unwrap_or(0);
+    let mut audio_outs: Vec<(String, AudioOut, Option<String>, bool)> = vec![];
+    for (i, a) in info.audio.iter().enumerate().take(MAX_AUDIO_TRACKS) {
         let offset = info.video.as_ref().map(|v| a.start_s - v.start_s).unwrap_or(0.0);
-        let mut wanted = vec![AUDIO_MAIN];
-        if rungs.iter().any(|r| r == "240p") && info.video.is_some() {
-            wanted.push(AUDIO_LOW);
+        let is_default = i == default_audio;
+        let mut wanted = vec![if is_default {
+            (AUDIO_MAIN.0.to_string(), AUDIO_MAIN.1)
+        } else {
+            (format!("{}_s{}", AUDIO_MAIN.0, a.index), AUDIO_MAIN.1)
+        }];
+        // The 64 kbps track pairs with 240p, so it is made when 240p is made at ingest.
+        let policy = policy_of(&l.asset);
+        if is_default && rungs.iter().any(|r| r == "240p") && policy.ingests("240p") && info.video.is_some() {
+            wanted.push((AUDIO_LOW.0.to_string(), AUDIO_LOW.1));
         }
         for (id, kbps) in wanted {
             audio_outs.push((
-                id,
+                id.clone(),
                 AudioOut {
                     stream_index: a.index,
                     bitrate_kbps: kbps,
@@ -355,9 +389,39 @@ pub async fn fast_start(
                     offset_s: offset,
                     path: path(&format!("{id}.mp4")),
                 },
+                a.language.clone(),
+                is_default,
             ));
         }
     }
+    // EC-M08: text subtitle tracks become WebVTT captions.
+    let video_start = info.video.as_ref().map(|v| v.start_s).unwrap_or(0.0);
+    let caption_outs: Vec<(Caption, cmd::CaptionOut)> = info
+        .subtitles
+        .iter()
+        .filter(|s| cmd::TEXT_SUBTITLE_CODECS.contains(&s.codec.as_str()))
+        .take(MAX_CAPTION_TRACKS)
+        .enumerate()
+        .map(|(i, sub)| {
+            let id = match &sub.language {
+                Some(l) if l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => format!("cc_{l}_{}", sub.index),
+                _ => format!("cc_{}", sub.index),
+            };
+            let caption = Caption {
+                id: id.clone(),
+                language: sub.language.clone(),
+                label: sub.language.clone().unwrap_or_else(|| format!("Captions {}", i + 1)),
+                default: false,
+                file: ObjectRef { path: caption_path(&id), size: 0, sha256: String::new() },
+            };
+            let out = cmd::CaptionOut {
+                stream_index: sub.index,
+                offset_s: video_start,
+                path: path(&format!("{id}.vtt")),
+            };
+            (caption, out)
+        })
+        .collect();
     let thumbs = info.video.as_ref().map(|v| {
         let duration = info.duration_s;
         let poster_frame = plan::frames_for((duration * 0.1).min(10.0), grid.fps);
@@ -384,12 +448,14 @@ pub async fn fast_start(
         .await
         .map_err(retry)?;
     let src = source_for(&proxy, deps, &info);
-    let audio_only: Vec<AudioOut> = audio_outs.iter().map(|(_, o)| o.clone()).collect();
+    let audio_only: Vec<AudioOut> = audio_outs.iter().map(|(_, o, ..)| o.clone()).collect();
+    let caption_only: Vec<cmd::CaptionOut> = caption_outs.iter().map(|(_, o)| o.clone()).collect();
     let args = cmd::fast_start_args(
         &src,
         &grid,
         video_out.as_ref(),
         &audio_only,
+        &caption_only,
         thumbs.as_ref(),
         &x264(&deps.media.fast_start_preset, deps.media.crf),
     );
@@ -410,6 +476,7 @@ pub async fn fast_start(
     let encode_s = started.elapsed().as_secs_f64();
 
     // Package.
+    let mut warnings: Vec<String> = vec![];
     let mut renditions = vec![];
     let mut files: Vec<(String, Bytes)> = vec![];
     let mut frames = 0u64;
@@ -418,23 +485,56 @@ pub async fn fast_start(
         let frames_per_segment = grid.gop_frames * deps.media.plan.gops_per_segment;
         let cut = cut_video(&f, 0, Keep::ToEnd, 0, frames_per_segment, frame_duration).map_err(retry)?;
         frames = cut.kept_frames;
-        let group = audio_outs.first().map(|(id, _)| manifest::audio_group_id(id));
+        // EC-M06: a corrupt or truncated source plays up to its last decodable frame
+        // if over 90% of it decoded; otherwise it fails with a reason.
+        let expected = (info.duration_s * grid.fps.as_f64()).round().max(1.0);
+        let decoded = frames as f64 / expected;
+        if decoded < 0.9 {
+            return Err(fatal(
+                deps,
+                job,
+                "media.truncated",
+                format!(
+                    "only {:.0}% of the source decoded ({frames} of {expected} frames); it is corrupt or truncated",
+                    decoded * 100.0
+                ),
+            )
+            .await);
+        }
+        if decoded < 0.995 {
+            warnings.push(format!("decoded {:.1}% of the source: encoded up to the last decodable frame", decoded * 100.0));
+        }
+        let group = audio_outs.first().map(|(id, ..)| manifest::audio_group_id(id));
         let (r, fl) = rendition_from(
             FAST_START_RUNG,
             &f,
             &cut.segments,
             Some((grid.fps.num, grid.fps.den)),
             group,
+            None,
+            false,
         );
         renditions.push(r);
         files.extend(fl);
     }
-    for (id, o) in &audio_outs {
+    for (id, o, language, is_default) in &audio_outs {
         let f = Fmp4::parse(Bytes::from(std::fs::read(&o.path).map_err(retry)?)).map_err(retry)?;
         let segs = cut_audio(&f).map_err(retry)?;
-        let (r, fl) = rendition_from(id, &f, &segs, None, None);
+        let (r, fl) = rendition_from(id, &f, &segs, None, None, language.clone(), *is_default);
         renditions.push(r);
         files.extend(fl);
+    }
+    let mut captions = vec![];
+    for (mut c, o) in caption_outs {
+        match std::fs::read(&o.path) {
+            Ok(b) if b.starts_with(b"WEBVTT") || b.starts_with("\u{feff}WEBVTT".as_bytes()) => {
+                c.file.size = b.len() as u64;
+                c.file.sha256 = sha256_hex(&b);
+                files.push((c.file.path.clone(), Bytes::from(b)));
+                captions.push(c);
+            }
+            _ => warnings.push(format!("subtitle stream {} could not be converted to WebVTT", o.stream_index)),
+        }
     }
     if renditions.is_empty() {
         return Err(fatal(deps, job, "media.no_output", "nothing to encode".into()).await);
@@ -458,7 +558,7 @@ pub async fn fast_start(
     let prefix = l.revision_prefix();
     // Media first, manifests last: nothing references an object before it exists.
     let mut records = upload(&l.conn, &prefix, files).await?;
-    let (mfiles, index) = manifests(job.asset_id, job.revision_id, &renditions);
+    let (mfiles, index) = manifests(job.asset_id, job.revision_id, &renditions, &captions);
     let index_sha = sha256_hex(&serde_json::to_vec_pretty(&index).expect("index serializes"));
     let bytes_out: u64 = records.iter().map(|r| r.size).sum::<u64>();
     records.extend(upload(&l.conn, &prefix, mfiles).await?);
@@ -488,6 +588,8 @@ pub async fn fast_start(
         "objects": records.len(),
         "bytes_written": bytes_out,
         "origin_bytes": stats.origin_bytes,
+        "captions": captions.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+        "warnings": warnings,
         "elapsed_ms": started.elapsed().as_millis() as u64,
     });
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
@@ -681,8 +783,369 @@ where
     Ok((results, speculative))
 }
 
-/// Step 3: the chunked ladder. Commits generation 2 and moves the revision to
-/// `committed`; supersedes the asset's previous revision.
+/// The asset's storage policy (eager if D0 holds something unknown).
+fn policy_of(asset: &assets::AssetRow) -> StoragePolicy {
+    asset.storage_policy.parse().unwrap_or(StoragePolicy::Eager)
+}
+
+/// Encoder outputs `(rung, width, height, cap_kbps)` for the named rungs that fit the
+/// source (no upscaling), skipping the fast-start rung, which fast-start makes.
+fn rung_outputs<'a>(info: &MediaInfo, rungs: impl IntoIterator<Item = &'a String>) -> Vec<(String, u32, u32, u32)> {
+    let Some(v) = &info.video else { return vec![] };
+    let mut out = vec![];
+    for rung in rungs {
+        if rung == FAST_START_RUNG {
+            continue;
+        }
+        let Some(r) = ladder::by_name(rung) else { continue };
+        if let Some((w, h)) = ladder::output_size(&r, v.display_width, v.display_height) {
+            out.push((rung.clone(), w, h, r.video_cap_kbps));
+        }
+    }
+    out
+}
+
+/// Rungs `requested` that this source can have but `materialized` lacks: what a
+/// lazy or archive revision can still build. Fast-start's rung is always present.
+pub fn pending_rungs(info: &MediaInfo, requested: &[String], materialized: &[String]) -> Vec<String> {
+    rung_outputs(info, requested.iter().filter(|r| !materialized.contains(r)))
+        .into_iter()
+        .map(|(id, ..)| id)
+        .collect()
+}
+
+/// Video rungs of an index, smallest first.
+fn video_rungs(renditions: &[Rendition]) -> Vec<String> {
+    let mut video: Vec<&Rendition> = renditions
+        .iter()
+        .filter(|r| r.track.kind == tessera_packager::mp4::TrackKind::Video)
+        .collect();
+    video.sort_by_key(|r| (r.track.height, r.track.width));
+    video.iter().map(|r| r.id.clone()).collect()
+}
+
+/// An encoder output: (rung, width, height, video cap kbps).
+pub type RungOutput = (String, u32, u32, u32);
+
+/// One rung's share of an encoded chunk.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChunkRung {
+    pub id: String,
+    pub init: Vec<u8>,
+    pub track: Track,
+    pub segments: Vec<SegmentRef>,
+}
+
+/// An encoded chunk whose segments are in storage.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChunkResult {
+    pub index: u64,
+    pub encode_s: f64,
+    pub records: Vec<ObjectRecord>,
+    pub rungs: Vec<ChunkRung>,
+}
+
+/// What a rung job will encode, when it encodes: the workflow fans the chunks out.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct EncodePlan {
+    pub outputs: Vec<RungOutput>,
+    pub chunks: Vec<plan::ChunkSpec>,
+}
+
+/// One chunk of a rung job, for any worker.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChunkTask {
+    pub job: RungJob,
+    pub outputs: Vec<RungOutput>,
+    pub chunk: plan::ChunkSpec,
+    pub last_index: u64,
+}
+
+/// A chunk encoded by [`rung_chunk`]: its [`ChunkResult`] is a small JSON object in
+/// the revision folder (Temporal payloads stay small whatever the asset's length).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ChunkDone {
+    pub index: u64,
+    pub path: String,
+    pub sha256: String,
+    /// The worker that encoded it.
+    #[serde(default)]
+    pub worker: String,
+}
+
+fn chunk_timeout(deps: &Deps) -> Duration {
+    Duration::from_secs_f64((deps.media.plan.segments_per_chunk as f64 * 4.0 * 20.0).max(600.0))
+}
+
+/// Upload a chunk's segments and describe them.
+async fn upload_chunk(conn: &Connection, prefix: &str, index: u64, out: ChunkOut) -> Result<ChunkResult, StepError> {
+    let mut files = vec![];
+    let mut rungs = vec![];
+    for (id, init, track, segs) in out.rungs {
+        let mut refs = vec![];
+        for s in segs {
+            let path = segment_path(&id, s.number);
+            refs.push(SegmentRef {
+                n: s.number,
+                path: path.clone(),
+                t: s.start,
+                d: s.duration,
+                size: s.bytes.len() as u64,
+                sha256: sha256_hex(&s.bytes),
+                offset: None,
+            });
+            files.push((path, Bytes::from(s.bytes)));
+        }
+        rungs.push(ChunkRung { id, init: init.to_vec(), track, segments: refs });
+    }
+    let records = upload(conn, prefix, files).await?;
+    Ok(ChunkResult { index, encode_s: out.encode_s, records, rungs })
+}
+
+/// Where a rung job's chunk results live until it commits.
+fn chunk_result_path(rj: &RungJob, index: u64) -> String {
+    format!("work/{}/c{index:05}.json", rj.job_id)
+}
+
+async fn read_chunk_result(l: &Loaded, d: &ChunkDone) -> Result<ChunkResult, StepError> {
+    let b = l
+        .conn
+        .read_all(&format!("{}/{}", l.revision_prefix(), d.path))
+        .await
+        .map_err(retry)?;
+    if sha256_hex(&b) != d.sha256 {
+        return Err(retry(format!("{}: checksum mismatch", d.path)));
+    }
+    serde_json::from_slice(&b).map_err(retry)
+}
+
+/// A revision's renditions after encoding new rungs on top of a committed index.
+struct Layered {
+    renditions: Vec<Rendition>,
+    index: Index,
+    index_sha: String,
+    /// Every object written: segments, init segments and manifests.
+    records: Vec<ObjectRecord>,
+    chunks: usize,
+    speculative: u32,
+    /// (chunk, encode seconds), for the job detail.
+    chunk_times: Vec<(u64, f64)>,
+}
+
+/// Encode `outputs` as parallel chunks and lay them over `base` (the revision's
+/// committed index): segments and init segments first, then every manifest, so a
+/// manifest never names an object that does not exist. The caller commits the next
+/// `tessera.json` generation. `chunk_rows`: record a job row per chunk (the ingest
+/// ladder's timeline); materializations report chunk times in their own row.
+#[allow(clippy::too_many_arguments)]
+async fn add_rungs(
+    deps: &Deps,
+    l: &Loaded,
+    info: &MediaInfo,
+    base: &Index,
+    outputs: Vec<(String, u32, u32, u32)>,
+    workflow_id: Option<&str>,
+    chunk_rows: bool,
+    precomputed: Option<Vec<ChunkDone>>,
+) -> Result<Layered, StepError> {
+    let t = l.rev.tenant_id;
+    let prefix = l.revision_prefix();
+    let (grid, frame_duration) = grid_for(info, &deps.media.plan);
+    let frames_per_segment = grid.gop_frames * deps.media.plan.gops_per_segment;
+    // Every policy writes the fast-start rung, so it fixes the frame count.
+    let total_frames: u64 = base
+        .renditions
+        .iter()
+        .find(|r| r.id == FAST_START_RUNG)
+        .map(|r| r.segments.iter().map(|s| s.d / frame_duration).sum())
+        .unwrap_or(0);
+
+    let mut new_renditions: BTreeMap<String, (Bytes, Track, Vec<SegmentRef>)> = BTreeMap::new();
+    let mut records: Vec<ObjectRecord> = vec![];
+    let mut speculative = 0;
+    let mut chunk_count = 0;
+    let mut chunk_times = vec![];
+    if !outputs.is_empty() && total_frames > 0 {
+        let chunk_plan = plan::plan(total_frames, grid.fps, &deps.media.plan);
+        chunk_count = chunk_plan.chunks.len();
+        let results: Vec<ChunkResult> = match precomputed {
+            // Encoded elsewhere (one activity per chunk, across workers).
+            Some(done) => {
+                let mut v = vec![];
+                for d in done {
+                    v.push(read_chunk_result(l, &d).await?);
+                }
+                let mut got: Vec<u64> = v.iter().map(|r| r.index).collect();
+                got.sort_unstable();
+                let want: Vec<u64> = chunk_plan.chunks.iter().map(|c| c.index).collect();
+                if got != want {
+                    return Err(retry(format!("chunk results {got:?} do not match the plan {want:?}")));
+                }
+                v
+            }
+            None => {
+                let scratch = Scratch::new(&deps.media.scratch_dir, &format!("ladder-{}", l.rev.id))?;
+                let proxy = RangeProxy::start(l.conn.clone(), &l.asset.source_path, deps.proxy.clone(), 0)
+                    .await
+                    .map_err(retry)?;
+                let env = Arc::new(ChunkEnv {
+                    ffmpeg: deps.media.ffmpeg.clone(),
+                    src: source_for(&proxy, deps, info),
+                    grid,
+                    frame_duration,
+                    frames_per_segment,
+                    outputs: outputs.clone(),
+                    x: x264(&deps.media.ladder_preset, deps.media.crf),
+                    scratch: scratch.0.clone(),
+                    timeout: chunk_timeout(deps),
+                    last_index: chunk_plan.chunks.last().map(|c| c.index).unwrap_or(0),
+                });
+                let conn = l.conn.clone();
+                let rev_id = l.rev.id;
+                let worker = deps.worker_id.clone();
+                let db = deps.db.clone();
+                let wf = workflow_id.map(str::to_string);
+                let prefix_c = prefix.clone();
+                let result = run_chunks(
+                    env,
+                    chunk_plan.chunks.clone(),
+                    deps.media.chunk_parallelism,
+                    deps.media.straggler_factor,
+                    |c, out| {
+                        let (conn, prefix, db, worker, wf) =
+                            (conn.clone(), prefix_c.clone(), db.clone(), worker.clone(), wf.clone());
+                        async move {
+                            let encode_s = out.encode_s;
+                            let r = upload_chunk(&conn, &prefix, c.index, out).await?;
+                            if chunk_rows {
+                                // Job row per chunk: the job timeline shows the ladder's progress.
+                                let mut tx = db.tenant_tx(t).await.map_err(retry)?;
+                                let j = jobs::start(&mut tx, t, rev_id, JobKind::EncodeChunk, c.index as u32, &worker, wf.as_deref())
+                                    .await
+                                    .map_err(retry)?;
+                                jobs::finish(
+                                    &mut tx,
+                                    t,
+                                    j.id,
+                                    JobState::Succeeded,
+                                    Some(&json!({"chunk": c.index, "frames": c.frames, "encode_s": encode_s})),
+                                    None,
+                                )
+                                .await
+                                .map_err(retry)?;
+                                tx.commit().await.map_err(retry)?;
+                            }
+                            Ok(r)
+                        }
+                    },
+                )
+                .await;
+                proxy.shutdown().await;
+                let (results, spec) = result?;
+                speculative = spec;
+                results
+            }
+        };
+        for r in results {
+            records.extend(r.records);
+            chunk_times.push((r.index, r.encode_s));
+            for cr in r.rungs {
+                let init = Bytes::from(cr.init);
+                let entry = new_renditions
+                    .entry(cr.id.clone())
+                    .or_insert_with(|| (init.clone(), cr.track, vec![]));
+                if entry.0 != init {
+                    return Err(retry(format!("{}: init segment differs between chunks", cr.id)));
+                }
+                entry.2.extend(cr.segments);
+            }
+        }
+        chunk_times.sort_by_key(|(i, _)| *i);
+        let made: std::collections::BTreeSet<&String> = new_renditions.keys().collect();
+        let asked: std::collections::BTreeSet<&String> = outputs.iter().map(|(id, ..)| id).collect();
+        if made != asked {
+            return Err(retry(format!("chunks produced {made:?}, expected {asked:?}")));
+        }
+    }
+
+    // Every rendition: the base's plus the new rungs.
+    let mut renditions: Vec<Rendition> = base.renditions.clone();
+    let mut init_files = vec![];
+    for (id, (init, track, mut segs)) in new_renditions {
+        segs.sort_by_key(|s| s.n);
+        init_files.push((init_path(&id), init.clone()));
+        let group = if id == "240p" && base.renditions.iter().any(|r| r.id == AUDIO_LOW.0) {
+            Some(manifest::audio_group_id(AUDIO_LOW.0))
+        } else {
+            base.renditions
+                .iter()
+                .find(|r| r.id == AUDIO_MAIN.0)
+                .map(|r| manifest::audio_group_id(&r.id))
+        };
+        renditions.retain(|r| r.id != id);
+        renditions.push(Rendition {
+            id: id.clone(),
+            track,
+            frame_rate: Some((grid.fps.num, grid.fps.den)),
+            audio_group: group,
+            language: None,
+            default_track: false,
+            init: ObjectRef {
+                path: init_path(&id),
+                size: init.len() as u64,
+                sha256: sha256_hex(&init),
+            },
+            segments: segs,
+        });
+    }
+    drop_unused_low_audio(&mut renditions);
+    records.extend(upload(&l.conn, &prefix, init_files).await?);
+    let (index, index_sha, manifest_records) = write_manifests(l, &renditions, &base.captions).await?;
+    records.extend(manifest_records);
+    Ok(Layered {
+        renditions,
+        index,
+        index_sha,
+        records,
+        chunks: chunk_count,
+        speculative,
+        chunk_times,
+    })
+}
+
+/// The 64k audio track only exists for 240p; drop it if 240p is not there.
+fn drop_unused_low_audio(renditions: &mut Vec<Rendition>) {
+    if !renditions.iter().any(|r| r.id == "240p") {
+        renditions.retain(|r| r.id != AUDIO_LOW.0);
+    }
+}
+
+/// Write the playlists, DASH manifest and index.json for `renditions`.
+async fn write_manifests(
+    l: &Loaded,
+    renditions: &[Rendition],
+    captions: &[Caption],
+) -> Result<(Index, String, Vec<ObjectRecord>), StepError> {
+    let (mfiles, index) = manifests(l.asset.id, l.rev.id, renditions, captions);
+    let index_sha = sha256_hex(&serde_json::to_vec_pretty(&index).expect("index serializes"));
+    let records = upload(&l.conn, &l.revision_prefix(), mfiles).await?;
+    Ok((index, index_sha, records))
+}
+
+async fn read_index(l: &Loaded) -> Result<(Index, String), StepError> {
+    let b = l
+        .conn
+        .read_all(&format!("{}/{}", l.revision_prefix(), manifest::INDEX))
+        .await
+        .map_err(retry)?;
+    let index = serde_json::from_slice(&b).map_err(retry)?;
+    Ok((index, sha256_hex(&b)))
+}
+
+/// Step 3: the chunked ladder. Writes the rungs the asset's storage policy builds at
+/// ingest (eager: all; lazy: the 720p anchor; archive: none beyond fast-start's
+/// 360p), commits generation 2 and moves the revision to `committed`; supersedes the
+/// asset's previous revision.
 pub async fn encode_ladder(
     deps: &Deps,
     job: &AssetJob,
@@ -713,13 +1176,9 @@ pub async fn encode_ladder(
         .and_then(|m| serde_json::from_value(m.0.clone()).ok())
         .ok_or_else(|| retry("no probe metadata"))?;
     let prefix = l.revision_prefix();
-    let gen1: Index = l
-        .conn
-        .read_all(&format!("{prefix}/{}", manifest::INDEX))
-        .await
-        .map_err(retry)
-        .and_then(|b| serde_json::from_slice(&b).map_err(retry))?;
+    let (gen1, _) = read_index(&l).await?;
     let requested: Vec<String> = serde_json::from_value(l.rev.ladder_spec.0["rungs"].clone()).unwrap_or_default();
+    let policy = policy_of(&l.asset);
 
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
     revisions::transition(&mut tx, t, l.rev.id, RevisionState::Encoding, None)
@@ -728,157 +1187,9 @@ pub async fn encode_ladder(
     tx.commit().await.map_err(retry)?;
 
     let started = Instant::now();
-    let (grid, frame_duration) = grid_for(&info, &deps.media.plan);
-    let frames_per_segment = grid.gop_frames * deps.media.plan.gops_per_segment;
-    let mut outputs = vec![];
-    if let Some(v) = &info.video {
-        for rung in &requested {
-            if rung == FAST_START_RUNG {
-                continue;
-            }
-            let Some(r) = ladder::by_name(rung) else { continue };
-            if let Some((w, h)) = ladder::output_size(&r, v.display_width, v.display_height) {
-                outputs.push((rung.clone(), w, h, r.video_cap_kbps));
-            }
-        }
-    }
-    let fast = gen1.renditions.iter().find(|r| r.id == FAST_START_RUNG);
-    let total_frames: u64 = fast
-        .map(|r| r.segments.iter().map(|s| s.d / frame_duration).sum())
-        .unwrap_or(0);
-
-    let mut new_renditions: BTreeMap<String, (Bytes, Track, Vec<SegmentRef>)> = BTreeMap::new();
-    let mut records: Vec<ObjectRecord> = vec![];
-    let mut speculative = 0;
-    let mut chunk_count = 0;
-    if !outputs.is_empty() && total_frames > 0 {
-        let chunk_plan = plan::plan(total_frames, grid.fps, &deps.media.plan);
-        chunk_count = chunk_plan.chunks.len();
-        let scratch = Scratch::new(&deps.media.scratch_dir, &format!("ladder-{}", l.rev.id))?;
-        let proxy = RangeProxy::start(l.conn.clone(), &l.asset.source_path, deps.proxy.clone(), 0)
-            .await
-            .map_err(retry)?;
-        let env = Arc::new(ChunkEnv {
-            ffmpeg: deps.media.ffmpeg.clone(),
-            src: source_for(&proxy, deps, &info),
-            grid,
-            frame_duration,
-            frames_per_segment,
-            outputs: outputs.clone(),
-            x: x264(&deps.media.ladder_preset, deps.media.crf),
-            scratch: scratch.0.clone(),
-            timeout: Duration::from_secs_f64((deps.media.plan.segments_per_chunk as f64 * 4.0 * 20.0).max(600.0)),
-            last_index: chunk_plan.chunks.last().map(|c| c.index).unwrap_or(0),
-        });
-        let conn = l.conn.clone();
-        let rev_id = l.rev.id;
-        let worker = deps.worker_id.clone();
-        let db = deps.db.clone();
-        let wf = workflow_id.map(str::to_string);
-        let prefix_c = prefix.clone();
-        let result = run_chunks(
-            env,
-            chunk_plan.chunks.clone(),
-            deps.media.chunk_parallelism,
-            deps.media.straggler_factor,
-            |c, out| {
-                let (conn, prefix, db, worker, wf) =
-                    (conn.clone(), prefix_c.clone(), db.clone(), worker.clone(), wf.clone());
-                async move {
-                    let mut files = vec![];
-                    let mut per_rung = vec![];
-                    for (id, init, track, segs) in out.rungs {
-                        let mut refs = vec![];
-                        for s in segs {
-                            let path = segment_path(&id, s.number);
-                            refs.push(SegmentRef {
-                                n: s.number,
-                                path: path.clone(),
-                                t: s.start,
-                                d: s.duration,
-                                size: s.bytes.len() as u64,
-                                sha256: sha256_hex(&s.bytes),
-                                offset: None,
-                            });
-                            files.push((path, Bytes::from(s.bytes)));
-                        }
-                        per_rung.push((id, init, track, refs));
-                    }
-                    let recs = upload(&conn, &prefix, files).await?;
-                    // Job row per chunk: the job timeline shows the ladder's progress.
-                    let mut tx = db.tenant_tx(t).await.map_err(retry)?;
-                    let j = jobs::start(&mut tx, t, rev_id, JobKind::EncodeChunk, c.index as u32, &worker, wf.as_deref())
-                        .await
-                        .map_err(retry)?;
-                    jobs::finish(
-                        &mut tx,
-                        t,
-                        j.id,
-                        JobState::Succeeded,
-                        Some(&json!({"chunk": c.index, "frames": c.frames, "encode_s": out.encode_s})),
-                        None,
-                    )
-                    .await
-                    .map_err(retry)?;
-                    tx.commit().await.map_err(retry)?;
-                    Ok((recs, per_rung))
-                }
-            },
-        )
-        .await;
-        proxy.shutdown().await;
-        let (chunk_results, spec) = result?;
-        speculative = spec;
-        for (recs, per_rung) in chunk_results {
-            records.extend(recs);
-            for (id, init, track, refs) in per_rung {
-                let entry = new_renditions
-                    .entry(id.clone())
-                    .or_insert_with(|| (init.clone(), track, vec![]));
-                if entry.0 != init {
-                    return Err(retry(format!("{id}: init segment differs between chunks")));
-                }
-                entry.2.extend(refs);
-            }
-        }
-    }
-
-    // Assemble every rendition: generation 1's plus the new rungs.
-    let mut renditions: Vec<Rendition> = gen1.renditions.clone();
-    let mut init_files = vec![];
-    for (id, (init, track, mut segs)) in new_renditions {
-        segs.sort_by_key(|s| s.n);
-        init_files.push((init_path(&id), init.clone()));
-        let group = if id == "240p" && gen1.renditions.iter().any(|r| r.id == AUDIO_LOW.0) {
-            Some(manifest::audio_group_id(AUDIO_LOW.0))
-        } else {
-            gen1.renditions
-                .iter()
-                .find(|r| r.id == AUDIO_MAIN.0)
-                .map(|r| manifest::audio_group_id(&r.id))
-        };
-        renditions.retain(|r| r.id != id);
-        renditions.push(Rendition {
-            id: id.clone(),
-            track,
-            frame_rate: Some((grid.fps.num, grid.fps.den)),
-            audio_group: group,
-            init: ObjectRef {
-                path: init_path(&id),
-                size: init.len() as u64,
-                sha256: sha256_hex(&init),
-            },
-            segments: segs,
-        });
-    }
-    // The 64k audio track only exists for 240p; drop it if 240p was not made.
-    if !renditions.iter().any(|r| r.id == "240p") {
-        renditions.retain(|r| r.id != AUDIO_LOW.0);
-    }
-    records.extend(upload(&l.conn, &prefix, init_files).await?);
-    let (mfiles, index) = manifests(job.asset_id, job.revision_id, &renditions);
-    let index_sha = sha256_hex(&serde_json::to_vec_pretty(&index).expect("index serializes"));
-    records.extend(upload(&l.conn, &prefix, mfiles).await?);
+    let outputs = rung_outputs(&info, requested.iter().filter(|r| policy.ingests(r)));
+    let encoded = outputs.len();
+    let layered = add_rungs(deps, &l, &info, &gen1, outputs, workflow_id, true, None).await?;
 
     let gen1_body = match commit::read_commit(&l.conn, &prefix).await.map_err(retry)? {
         commit::CommitRead::Committed(b) => b,
@@ -891,23 +1202,18 @@ pub async fn encode_ladder(
         job,
         &l.asset.source_path,
         &source_version,
-        &index,
-        &index_sha,
+        &layered.index,
+        &layered.index_sha,
         &gen1_body["thumbnails"],
-        gen1_body["objects"].as_u64().unwrap_or(0) as usize + records.len(),
+        gen1_body["objects"].as_u64().unwrap_or(0) as usize + layered.records.len(),
     );
-    commit::commit_generation(&l.conn, &prefix, &records, &body, 2)
+    commit::commit_generation(&l.conn, &prefix, &layered.records, &body, 2)
         .await
         .map_err(commit_err)?;
     let checksum = sha256_hex(&commit::seal(&body));
 
     let encode_s = started.elapsed().as_secs_f64();
-    let mut video: Vec<&Rendition> = renditions
-        .iter()
-        .filter(|r| r.track.kind == tessera_packager::mp4::TrackKind::Video)
-        .collect();
-    video.sort_by_key(|r| (r.track.height, r.track.width));
-    let rungs: Vec<String> = video.iter().map(|r| r.id.clone()).collect();
+    let rungs = video_rungs(&layered.renditions);
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
     revisions::transition(&mut tx, t, l.rev.id, RevisionState::Committed, None)
         .await
@@ -915,9 +1221,9 @@ pub async fn encode_ladder(
     revisions::record_commit(&mut tx, t, l.rev.id, 2, &checksum, &rungs)
         .await
         .map_err(retry)?;
-    let written: u64 = records.iter().map(|r| r.size).sum();
+    let written: u64 = layered.records.iter().map(|r| r.size).sum();
     for (kind, qty) in [
-        (usage::ENCODE_RENDITION_MINUTES, info.duration_s / 60.0 * outputs.len() as f64),
+        (usage::ENCODE_RENDITION_MINUTES, info.duration_s / 60.0 * encoded as f64),
         (usage::STORAGE_BYTES_WRITTEN, written as f64),
     ] {
         usage::record(&mut tx, t, kind, qty, Some(l.asset.id), Some(l.rev.id), None)
@@ -942,9 +1248,10 @@ pub async fn encode_ladder(
         ladder_job.id,
         JobState::Succeeded,
         Some(&json!({
-            "chunks": chunk_count,
-            "speculative_attempts": speculative,
+            "chunks": layered.chunks,
+            "speculative_attempts": layered.speculative,
             "rungs": rungs,
+            "storage_policy": policy.as_str(),
             "elapsed_s": encode_s,
             "realtime_factor": if encode_s > 0.0 { info.duration_s / encode_s } else { 0.0 },
         })),
@@ -953,10 +1260,336 @@ pub async fn encode_ladder(
     .await
     .map_err(retry)?;
     tx.commit().await.map_err(retry)?;
-    tracing::info!(revision = %l.rev.id, chunks = chunk_count, encode_s, "ladder committed");
+    tracing::info!(revision = %l.rev.id, chunks = layered.chunks, encode_s, "ladder committed");
     Ok(StageOutcome {
         state: RevisionState::Committed.as_str().into(),
         generation: 2,
+        renditions: rungs,
+    })
+}
+
+/// A rung job failed for a reason retrying cannot fix: record it on the job row
+/// only. The revision keeps playing what it has.
+async fn rung_job_fatal(deps: &Deps, rj: &RungJob, code: &str, detail: String) -> StepError {
+    if let Err(e) = fail_rung_job(deps, rj, code, &detail).await {
+        return e;
+    }
+    StepError::Fatal { code: code.into(), detail }
+}
+
+/// Record a rung job's failure (also the engine's last resort when retries run out).
+pub async fn fail_rung_job(deps: &Deps, rj: &RungJob, code: &str, detail: &str) -> Result<(), StepError> {
+    let mut tx = deps.db.tenant_tx(rj.tenant_id).await.map_err(retry)?;
+    demand::finish_job(
+        &mut tx,
+        rj.tenant_id,
+        rj.job_id,
+        JobState::Failed,
+        None,
+        Some(&json!({"code": code, "detail": detail})),
+    )
+    .await
+    .map_err(retry)?;
+    tx.commit().await.map_err(retry)
+}
+
+/// Materialize or demote rungs on a committed revision (spec: "A lazy revision stays
+/// committed while rungs are added; each addition is a new tessera.json
+/// generation"). The job row (claimed by the edge, the API or the janitor) names the
+/// kind and the rungs.
+///
+/// Idempotent: the step works from what storage has committed. A retry after a
+/// crash that happened after the commit finds nothing left to encode and only
+/// brings D0 up to date; one that happened between the manifests and the commit
+/// commits those manifests (every object they name was written first).
+/// A rung job's revision as storage has committed it.
+struct RungCtx {
+    kind: JobKind,
+    wanted: Vec<String>,
+    job: AssetJob,
+    l: Loaded,
+    info: MediaInfo,
+    current: Value,
+    generation: u64,
+    base: Index,
+    index_committed: bool,
+    have: Vec<String>,
+}
+
+/// Load a rung job: `None` when there is nothing to do (finished already, or the
+/// revision is no longer the asset's current, committed one: then it is cancelled).
+/// `mark_running` starts the job row (an attempt).
+async fn load_rung(deps: &Deps, rj: &RungJob, workflow_id: Option<&str>, mark_running: bool) -> Result<Option<RungCtx>, StepError> {
+    let t = rj.tenant_id;
+    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+    let row = if mark_running {
+        demand::start_job(&mut tx, t, rj.job_id, &deps.worker_id, workflow_id).await
+    } else {
+        demand::get_job(&mut tx, t, rj.job_id)
+            .await
+            .map(|r| r.filter(|j| j.state == JobState::Queued.as_str() || j.state == JobState::Running.as_str()))
+    }
+    .map_err(retry)?;
+    tx.commit().await.map_err(retry)?;
+    let Some(row) = row else { return Ok(None) };
+    let kind: JobKind = row
+        .kind
+        .parse()
+        .map_err(|_| retry(format!("job kind {}", row.kind)))?;
+    let wanted: Vec<String> = row
+        .detail
+        .as_ref()
+        .and_then(|d| serde_json::from_value(d.0["rungs"].clone()).ok())
+        .unwrap_or_default();
+    let job = rj.asset_job();
+    let l = load_job(deps, &job).await?;
+    if l.rev.state() != Some(RevisionState::Committed) || l.asset.current_revision_id != Some(l.rev.id) {
+        let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+        demand::finish_job(&mut tx, t, rj.job_id, JobState::Cancelled, Some(&json!({"outcome": "revision no longer current"})), None)
+            .await
+            .map_err(retry)?;
+        tx.commit().await.map_err(retry)?;
+        return Ok(None);
+    }
+    let info: MediaInfo = l
+        .asset
+        .metadata
+        .as_ref()
+        .and_then(|m| serde_json::from_value(m.0.clone()).ok())
+        .ok_or_else(|| retry("no probe metadata"))?;
+    let current = match commit::read_commit(&l.conn, &l.revision_prefix()).await.map_err(retry)? {
+        commit::CommitRead::Committed(b) => b,
+        other => return Err(retry(format!("committed record not readable: {other:?}"))),
+    };
+    let generation = current["generation"].as_u64().unwrap_or(1);
+    let (base, base_sha) = read_index(&l).await?;
+    let index_committed = current["index"]["sha256"].as_str() == Some(base_sha.as_str());
+    let have = video_rungs(&base.renditions);
+    Ok(Some(RungCtx { kind, wanted, job, l, info, current, generation, base, index_committed, have }))
+}
+
+/// Temporal fan-out, step 1: what a rung job will encode, chunk by chunk. `None`:
+/// nothing to encode (a demotion, a no-op, a finished job): [`rung_job`] does it all.
+pub async fn rung_plan(deps: &Deps, rj: &RungJob, workflow_id: Option<&str>) -> Result<Option<EncodePlan>, StepError> {
+    let Some(c) = load_rung(deps, rj, workflow_id, true).await? else { return Ok(None) };
+    if c.kind != JobKind::Materialize {
+        return Ok(None);
+    }
+    let outputs = rung_outputs(&c.info, c.wanted.iter().filter(|r| !c.have.contains(r)));
+    let (grid, frame_duration) = grid_for(&c.info, &deps.media.plan);
+    let total_frames: u64 = c
+        .base
+        .renditions
+        .iter()
+        .find(|r| r.id == FAST_START_RUNG)
+        .map(|r| r.segments.iter().map(|s| s.d / frame_duration).sum())
+        .unwrap_or(0);
+    if outputs.is_empty() || total_frames == 0 {
+        return Ok(None);
+    }
+    let chunks = plan::plan(total_frames, grid.fps, &deps.media.plan).chunks;
+    Ok(Some(EncodePlan { outputs, chunks }))
+}
+
+/// Temporal fan-out, step 2 (any worker): encode one chunk of a rung job, upload its
+/// segments, and record the result next to them.
+pub async fn rung_chunk(deps: &Deps, task: &ChunkTask) -> Result<ChunkDone, StepError> {
+    let l = load_job(deps, &task.job.asset_job()).await?;
+    let info: MediaInfo = l
+        .asset
+        .metadata
+        .as_ref()
+        .and_then(|m| serde_json::from_value(m.0.clone()).ok())
+        .ok_or_else(|| retry("no probe metadata"))?;
+    let prefix = l.revision_prefix();
+    let path = chunk_result_path(&task.job, task.chunk.index);
+    // A retried chunk whose result landed already is done.
+    if let Ok(b) = l.conn.read_all(&format!("{prefix}/{path}")).await
+        && serde_json::from_slice::<ChunkResult>(&b).is_ok()
+    {
+        return Ok(ChunkDone { index: task.chunk.index, path, sha256: sha256_hex(&b), worker: deps.worker_id.clone() });
+    }
+    let (grid, frame_duration) = grid_for(&info, &deps.media.plan);
+    let scratch = Scratch::new(&deps.media.scratch_dir, &format!("chunk-{}-{}", task.job.job_id, task.chunk.index))?;
+    let proxy = RangeProxy::start(l.conn.clone(), &l.asset.source_path, deps.proxy.clone(), 0)
+        .await
+        .map_err(retry)?;
+    let env = Arc::new(ChunkEnv {
+        ffmpeg: deps.media.ffmpeg.clone(),
+        src: source_for(&proxy, deps, &info),
+        grid,
+        frame_duration,
+        frames_per_segment: grid.gop_frames * deps.media.plan.gops_per_segment,
+        outputs: task.outputs.clone(),
+        x: x264(&deps.media.ladder_preset, deps.media.crf),
+        scratch: scratch.0.clone(),
+        timeout: chunk_timeout(deps),
+        last_index: task.last_index,
+    });
+    let out = encode_chunk(env, task.chunk, 0).await;
+    proxy.shutdown().await;
+    let result = upload_chunk(&l.conn, &prefix, task.chunk.index, out?).await?;
+    let bytes = Bytes::from(serde_json::to_vec(&result).expect("chunk result serializes"));
+    let sha256 = sha256_hex(&bytes);
+    l.conn.write(&format!("{prefix}/{path}"), bytes).await.map_err(retry)?;
+    Ok(ChunkDone { index: task.chunk.index, path, sha256, worker: deps.worker_id.clone() })
+}
+
+/// Materialize or demote rungs (see above). `chunks`: the job's chunks, already
+/// encoded by [`rung_chunk`] activities; `None` encodes them here.
+pub async fn rung_job(
+    deps: &Deps,
+    rj: &RungJob,
+    workflow_id: Option<&str>,
+    chunks: Option<Vec<ChunkDone>>,
+) -> Result<StageOutcome, StepError> {
+    let t = rj.tenant_id;
+    let Some(RungCtx { kind, wanted, job, l, info, current, generation, base, index_committed, have }) =
+        load_rung(deps, rj, workflow_id, chunks.is_none()).await?
+    else {
+        return Ok(StageOutcome { state: "done".into(), generation: 0, renditions: vec![] });
+    };
+    let prefix = l.revision_prefix();
+    // Fan-out: which worker encoded how many chunks.
+    let chunk_workers: Option<std::collections::BTreeMap<String, u32>> = chunks.as_ref().map(|c| {
+        let mut m = std::collections::BTreeMap::new();
+        for d in c {
+            *m.entry(d.worker.clone()).or_insert(0) += 1;
+        }
+        m
+    });
+    let started = Instant::now();
+
+    // What to change, and the renditions after it.
+    let (layered, added, removed) = match kind {
+        JobKind::Materialize => {
+            let outputs = rung_outputs(&info, wanted.iter().filter(|r| !have.contains(r)));
+            if outputs.is_empty() && index_committed {
+                (None, vec![], vec![])
+            } else {
+                let added: Vec<String> = outputs.iter().map(|(id, ..)| id.clone()).collect();
+                let lay = match add_rungs(deps, &l, &info, &base, outputs, workflow_id, false, chunks).await {
+                    Ok(x) => x,
+                    Err(StepError::Fatal { code, detail }) => return Err(rung_job_fatal(deps, rj, &code, detail).await),
+                    Err(e) => return Err(e),
+                };
+                (Some(lay), added, vec![])
+            }
+        }
+        JobKind::Demote => {
+            let removed: Vec<String> = wanted
+                .iter()
+                .filter(|r| have.contains(r) && r.as_str() != FAST_START_RUNG)
+                .cloned()
+                .collect();
+            if removed.is_empty() && index_committed {
+                (None, vec![], vec![])
+            } else {
+                let mut renditions: Vec<Rendition> = base.renditions.clone();
+                renditions.retain(|r| !removed.contains(&r.id));
+                drop_unused_low_audio(&mut renditions);
+                let (index, index_sha, records) = write_manifests(&l, &renditions, &base.captions).await?;
+                let lay = Layered { renditions, index, index_sha, records, chunks: 0, speculative: 0, chunk_times: vec![] };
+                (Some(lay), vec![], removed)
+            }
+        }
+        other => return Err(rung_job_fatal(deps, rj, "job.invalid_kind", format!("{other} is not a rung job")).await),
+    };
+
+    // Commit the next generation, unless storage already has everything.
+    let (generation, checksum, renditions, records) = match layered {
+        None => (generation, sha256_hex(&commit::seal(&current)), base.renditions.clone(), vec![]),
+        Some(lay) => {
+            let next = generation + 1;
+            let objects = current["objects"].as_u64().unwrap_or(0) as usize + lay.records.len();
+            let source_version = l.asset.source_version.as_ref().map(|v| v.0.clone()).unwrap_or(Value::Null);
+            let body = commit_body(
+                next,
+                RevisionState::Committed,
+                &job,
+                &l.asset.source_path,
+                &source_version,
+                &lay.index,
+                &lay.index_sha,
+                &current["thumbnails"],
+                objects,
+            );
+            commit::commit_generation(&l.conn, &prefix, &lay.records, &body, next)
+                .await
+                .map_err(commit_err)?;
+            let detail = json!({"chunks": lay.chunks, "speculative_attempts": lay.speculative, "chunk_encode_s": lay.chunk_times});
+            tracing::info!(revision = %l.rev.id, generation = next, ?added, ?removed, "rungs changed");
+            (next, sha256_hex(&commit::seal(&body)), lay.renditions, vec![(lay.records, detail)])
+        }
+    };
+    let elapsed = started.elapsed().as_secs_f64();
+    let rungs = video_rungs(&renditions);
+    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+    revisions::record_commit(&mut tx, t, l.rev.id, generation as i32, &checksum, &rungs)
+        .await
+        .map_err(retry)?;
+    let mut detail = json!({
+        "chunk_workers": chunk_workers,
+        "generation": generation,
+        "added": added,
+        "removed": removed,
+        "rungs": rungs,
+        "elapsed_s": elapsed,
+    });
+    match kind {
+        JobKind::Materialize => {
+            // Rungs new to D0 (this run's, or a crashed run's that committed): start
+            // their idle clock. Rungs D0 already had keep theirs.
+            let built: Vec<String> = wanted
+                .iter()
+                .filter(|r| rungs.contains(r) && !l.rev.rungs_materialized.contains(r))
+                .cloned()
+                .collect();
+            demand::rungs_materialized(&mut tx, t, l.rev.id, &built).await.map_err(retry)?;
+            demand::clear(&mut tx, t, l.rev.id).await.map_err(retry)?;
+        }
+        _ => {
+            let gone: Vec<String> = wanted.iter().filter(|r| !rungs.contains(r)).cloned().collect();
+            demand::rungs_demoted(&mut tx, t, l.rev.id, &gone).await.map_err(retry)?;
+        }
+    }
+    for (recs, extra) in &records {
+        let written: u64 = recs.iter().map(|r| r.size).sum();
+        usage::record(&mut tx, t, usage::STORAGE_BYTES_WRITTEN, written as f64, Some(l.asset.id), Some(l.rev.id), None)
+            .await
+            .map_err(retry)?;
+        if !added.is_empty() {
+            usage::record(
+                &mut tx,
+                t,
+                usage::ENCODE_RENDITION_MINUTES,
+                info.duration_s / 60.0 * added.len() as f64,
+                Some(l.asset.id),
+                Some(l.rev.id),
+                None,
+            )
+            .await
+            .map_err(retry)?;
+        }
+        if let (Some(d), Some(e)) = (detail.as_object_mut(), extra.as_object()) {
+            d.extend(e.clone());
+        }
+    }
+    demand::finish_job(&mut tx, t, rj.job_id, JobState::Succeeded, Some(&detail), None)
+        .await
+        .map_err(retry)?;
+    tx.commit().await.map_err(retry)?;
+    // Fan-out chunk results are not needed once committed (best effort: a leftover
+    // is a few KB in Tessera's own folder, deleted with the revision).
+    let _ = l
+        .conn
+        .operator()
+        .delete_with(&format!("{prefix}/work/{}/", rj.job_id))
+        .recursive(true)
+        .await;
+    Ok(StageOutcome {
+        state: RevisionState::Committed.as_str().into(),
+        generation,
         renditions: rungs,
     })
 }

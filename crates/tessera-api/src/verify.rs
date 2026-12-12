@@ -161,6 +161,12 @@ async fn run(state: &AppState, tenant: Uuid, id: Uuid, profile: KitProfile) -> O
         Ok(None) => return None,
         Err(p) => return Some(Verification::failed(&p.code, p.detail.unwrap_or(p.title.into_owned()))),
     };
+    if !state.config.dev_mode
+        && let Some(e) = row.options.0.get("endpoint").and_then(|v| v.as_str())
+        && let Err(m) = provider::check_endpoint_resolves(e).await
+    {
+        return Some(Verification::failed("connection.endpoint_private", format!("endpoint {m}")));
+    }
     let (conn, creds) = match open_row(&row, &dek, true) {
         Ok(x) => x,
         Err(p) => return Some(Verification::failed(&p.code, p.detail.unwrap_or(p.title.into_owned()))),

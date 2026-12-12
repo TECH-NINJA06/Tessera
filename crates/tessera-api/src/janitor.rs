@@ -7,6 +7,10 @@
 //!   (default 7 days), only from folders Tessera created ([`run_once`]).
 //! - Usage: encodes are metered by the job steps; delivery by the edge, buffered
 //!   in memory and flushed here.
+//! - Idle-rung demotion (spec: "Rungs can be demoted (deleted) after a
+//!   customer-set idle period"): a demote job drops idle on-demand rungs from the
+//!   manifests (a new `tessera.json` generation); their objects are deleted a day
+//!   later, once sessions that started on the old ladder have finished.
 
 use std::time::Duration;
 
@@ -67,6 +71,7 @@ pub async fn delete_asset(
         .iter()
         .any(|r| r.state().is_some_and(|s| !s.is_terminal() && s != tessera_core::RevisionState::Committed));
     tx.commit().await?;
+    state.edge_cache.invalidate();
     let st = state.clone();
     tokio::spawn(async move {
         if let Err(p) = purge_asset(&st, tenant, &asset, in_flight).await {
@@ -103,6 +108,9 @@ async fn purge_asset(state: &AppState, tenant: Uuid, asset: &assets::AssetRow, i
 #[derive(Debug, Default, Serialize)]
 pub struct JanitorReport {
     pub purged_revisions: usize,
+    pub expired_uploads: usize,
+    pub demotions_started: usize,
+    pub demoted_rungs_deleted: usize,
     pub errors: usize,
 }
 
@@ -124,6 +132,7 @@ pub async fn run_once(state: &AppState) -> Result<JanitorReport, Problem> {
             let mut tx = state.db.tenant_tx(tenant).await?;
             revisions::mark_purged(&mut tx, tenant, rev).await?;
             tx.commit().await?;
+            state.edge_cache.invalidate();
             Ok::<_, Problem>(())
         }
         .await;
@@ -135,7 +144,68 @@ pub async fn run_once(state: &AppState) -> Result<JanitorReport, Problem> {
             }
         }
     }
+    // Uploads past their expiry: abort the multipart writer, mark them expired.
+    let mut c = state.db.pool().acquire().await?;
+    let expired = tessera_db::uploads::expired(&mut c).await?;
+    drop(c);
+    for (tenant, id) in expired {
+        crate::uploads::abort_session(state, id).await;
+        let mut tx = state.db.tenant_tx(tenant).await?;
+        tessera_db::uploads::finish(&mut tx, tenant, id, "expired", None).await?;
+        tx.commit().await?;
+        report.expired_uploads += 1;
+    }
+    demote_idle_rungs(state, &mut report).await?;
     Ok(report)
+}
+
+/// Start demote jobs for idle on-demand rungs, and delete the objects of rungs
+/// demoted over a day ago.
+async fn demote_idle_rungs(state: &AppState, report: &mut JanitorReport) -> Result<(), Problem> {
+    let mut c = state.db.pool().acquire().await?;
+    let due = tessera_db::demand::demotion_due(&mut c).await?;
+    let gone = tessera_db::demand::demoted_objects_due(&mut c).await?;
+    drop(c);
+    let mut by_revision: std::collections::BTreeMap<(Uuid, Uuid, Uuid), Vec<String>> = Default::default();
+    for (tenant, asset, rev, rung) in due {
+        by_revision.entry((tenant, asset, rev)).or_default().push(rung);
+    }
+    for ((tenant, asset, rev), rungs) in by_revision {
+        match crate::demand::trigger(state, tenant, asset, rev, tessera_core::JobKind::Demote, &rungs, "idle").await {
+            Ok(crate::demand::Triggered::Started { .. }) => report.demotions_started += 1,
+            Ok(crate::demand::Triggered::Busy { .. } | crate::demand::Triggered::Nothing) => {}
+            Err(p) => {
+                report.errors += 1;
+                tracing::warn!(revision = %rev, error = %p.title, "demotion not started");
+            }
+        }
+    }
+    for (tenant, asset_id, rev, rung) in gone {
+        let result = async {
+            let mut tx = state.db.tenant_tx(tenant).await?;
+            let asset = assets::get(&mut tx, tenant, asset_id).await?;
+            tx.commit().await?;
+            if let Some(asset) = asset {
+                let (conn, root) = open(state, tenant, asset.connection_id).await?;
+                for dir in ["cmaf", "hls"] {
+                    delete_folder(&conn, &format!("{root}/{asset_id}/{rev}/{dir}/{rung}")).await?;
+                }
+            }
+            let mut tx = state.db.tenant_tx(tenant).await?;
+            tessera_db::demand::objects_deleted(&mut tx, tenant, rev, &rung).await?;
+            tx.commit().await?;
+            Ok::<_, Problem>(())
+        }
+        .await;
+        match result {
+            Ok(()) => report.demoted_rungs_deleted += 1,
+            Err(p) => {
+                report.errors += 1;
+                tracing::warn!(revision = %rev, %rung, error = %p.title, "demoted rung not deleted");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Write buffered delivery usage.
@@ -161,8 +231,14 @@ pub async fn background(state: AppState, retention_every: Duration) {
         if last_retention.elapsed() >= retention_every {
             last_retention = std::time::Instant::now();
             match run_once(&state).await {
-                Ok(r) if r.purged_revisions > 0 || r.errors > 0 => {
-                    tracing::info!(purged = r.purged_revisions, errors = r.errors, "retention pass");
+                Ok(r) if r.purged_revisions + r.demotions_started + r.demoted_rungs_deleted + r.errors > 0 => {
+                    tracing::info!(
+                        purged = r.purged_revisions,
+                        demotions = r.demotions_started,
+                        deleted_rungs = r.demoted_rungs_deleted,
+                        errors = r.errors,
+                        "retention pass"
+                    );
                 }
                 Ok(_) => {}
                 Err(p) => tracing::warn!(error = %p.title, "retention pass failed"),

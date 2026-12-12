@@ -107,6 +107,12 @@ pub async fn create(
         &req.credentials,
         state.config.dev_mode,
     ));
+    if !state.config.dev_mode
+        && let Some(e) = &options.endpoint
+        && let Err(m) = providers::check_endpoint_resolves(e).await
+    {
+        errs.push(FieldError::new("endpoint", m));
+    }
     if !errs.is_empty() {
         return Err(Problem::invalid("connection.invalid_options", errs));
     }

@@ -1,6 +1,6 @@
 [package]
 name = "tessera-shield"
-description = "Regional shield prototype on Pingora, and its load test (Phase 0 experiment E5)."
+description = "Tessera regional shield on Pingora (cluster, slice cache, origin budgets) and its E5 load test."
 edition.workspace = true
 version.workspace = true
 license.workspace = true
@@ -18,6 +18,10 @@ path = "src/bin/tessera-e5.rs"
 pingora = { version = "0.9", default-features = false, features = ["proxy"] }
 async-trait = "0.1"
 tessera-rangeproxy = { path = "../tessera-rangeproxy" }
+tessera-connector.workspace = true
+tessera-core.workspace = true
+tessera-db.workspace = true
+uuid.workspace = true
 tokio.workspace = true
 bytes.workspace = true
 futures.workspace = true
@@ -30,3 +34,6 @@ clap.workspace = true
 axum.workspace = true
 rand.workspace = true
 jiff.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

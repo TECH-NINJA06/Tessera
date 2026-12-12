@@ -22,17 +22,19 @@ pub mod api_keys;
 pub mod assets;
 pub mod auth;
 pub mod connections;
+pub mod demand;
 pub mod edge;
 pub mod extract;
 pub mod idempotency;
 pub mod janitor;
+pub mod openapi;
 pub mod playback;
 pub mod problem;
 pub mod state;
 pub mod uploads;
 pub mod verify;
 
-pub use state::{ApiConfig, AppState};
+pub use state::{ApiConfig, AppState, CdnConfig};
 
 use problem::Problem;
 
@@ -53,6 +55,7 @@ pub fn router(state: AppState) -> Router {
         .route("/assets", post(assets::create).get(assets::list))
         .route("/assets/{id}", get(assets::get).delete(janitor::delete_asset))
         .route("/assets/{id}/check-source", post(assets::check_source))
+        .route("/assets/{id}/rungs", post(assets::add_rungs))
         .route("/usage", get(janitor::get_usage))
         .route("/settings", get(janitor::get_settings).patch(janitor::patch_settings))
         .route("/uploads", post(uploads::create))
@@ -79,6 +82,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/v1/tus", uploads::tus_router())
         .route("/healthz", get(|| async { "ok" }))
         .route("/dashboard", get(dashboard))
+        .route("/openapi.json", get(|| async { axum::Json(openapi::document()) }))
         .route("/readyz", get(readyz))
         .fallback(|| async { Problem::not_found("route") })
         .layer(DefaultBodyLimit::max(1 << 20))

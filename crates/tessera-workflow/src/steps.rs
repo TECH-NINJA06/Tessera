@@ -119,6 +119,34 @@ impl AssetJob {
     }
 }
 
+/// A rung job (materialize or demote) on a committed revision; its D0 job row holds
+/// the kind and the rungs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RungJob {
+    pub tenant_id: Uuid,
+    pub asset_id: Uuid,
+    pub revision_id: Uuid,
+    pub job_id: Uuid,
+    /// Temporal: the task queue chunk encodes fan out on (set by the starter).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_queue: Option<String>,
+}
+
+impl RungJob {
+    pub fn asset_job(&self) -> AssetJob {
+        AssetJob {
+            tenant_id: self.tenant_id,
+            asset_id: self.asset_id,
+            revision_id: self.revision_id,
+        }
+    }
+
+    /// One workflow per job row.
+    pub fn workflow_id(&self) -> String {
+        format!("rungs-{}", self.job_id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProbeOutcome {
     pub accepted: bool,

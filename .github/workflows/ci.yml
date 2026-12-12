@@ -27,10 +27,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Tests
+      - name: Tests (includes the log scanner and the media corpus)
         run: cargo test --workspace
-      - name: Temporal binding builds
-        run: cargo build -p tessera-api -p tessera-workflow --features tessera-api/temporal,tessera-workflow/temporal
+      - name: Temporal dev server
+        run: |
+          curl -sSf https://temporal.download/cli.sh | sh
+          "$HOME/.temporalio/bin/temporal" server start-dev --headless --ip 127.0.0.1 --port 7233 --log-level warn &
+          for i in $(seq 1 30); do
+            "$HOME/.temporalio/bin/temporal" operator namespace list --address 127.0.0.1:7233 >/dev/null 2>&1 && break
+            sleep 2
+          done
+      - name: Job graph and rung fan-out on Temporal
+        run: cargo test -p tessera-api --features temporal --test api temporal_
       - name: Crash-injection suite (E6, 300 jobs with random worker kills)
         run: |
           mkdir -p "$RUNNER_TEMP/e6"

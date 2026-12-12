@@ -1,0 +1,11 @@
+# Scrape every shield node's /_metrics; the cluster key is sent as a bearer token.
+# Put the key (TESSERA_SHIELD_KEY) in the file named below, readable only by Prometheus.
+scrape_configs:
+  - job_name: tessera-shield
+    scrape_interval: 15s
+    metrics_path: /_metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/tessera-shield.key
+    static_configs:
+      - targets: ["shield-0:8080", "shield-1:8080", "shield-2:8080"]

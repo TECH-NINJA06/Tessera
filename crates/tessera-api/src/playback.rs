@@ -121,6 +121,7 @@ pub async fn disable(
         .await?
         .ok_or_else(|| Problem::not_found("playback ID"))?;
     tx.commit().await?;
+    state.edge_cache.invalidate();
     Ok(Json(playback_view(&state, &row)))
 }
 
@@ -169,5 +170,6 @@ pub async fn revoke_signing_key(
         .await?
         .ok_or_else(|| Problem::not_found("signing key"))?;
     tx.commit().await?;
+    state.edge_cache.invalidate();
     Ok(Json(key_view(&row)))
 }

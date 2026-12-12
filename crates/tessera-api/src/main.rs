@@ -58,6 +58,8 @@ enum Cmd {
         engine: String,
         #[arg(long, env = "TESSERA_TEMPORAL_URL", default_value = "http://127.0.0.1:7233")]
         temporal_url: String,
+        #[arg(long, env = "TESSERA_TEMPORAL_TASK_QUEUE", default_value = "tessera-jobs")]
+        task_queue: String,
         #[arg(long, env = "TESSERA_FFPROBE", default_value = "ffprobe")]
         ffprobe: String,
         #[arg(long, env = "TESSERA_FFMPEG", default_value = "ffmpeg")]
@@ -135,10 +137,9 @@ enum AdminCmd {
 fn main() -> anyhow::Result<()> {
     load_secrets_file()?;
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,sqlx=warn".into()),
-        )
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            tessera_connector::log_filter("info,sqlx=warn"),
+        ))
         .init();
     let cli = Cli::parse();
     tokio::runtime::Builder::new_multi_thread()
@@ -157,6 +158,9 @@ fn load_secrets_file() -> anyhow::Result<()> {
         "TESSERA_OWNER_DATABASE_URL",
         "TESSERA_ADMIN_DATABASE_URL",
         "TESSERA_EDGE_KEY",
+        "TESSERA_CDN_URL",
+        "TESSERA_CDN_KEY",
+        "TESSERA_CDN_BUCKET",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -189,6 +193,7 @@ fn key_wrapper() -> anyhow::Result<KeyWrapper> {
 async fn orchestrator(
     engine: &str,
     temporal_url: &str,
+    task_queue: &str,
     ffprobe: &str,
     media: MediaConfig,
     db: &Db,
@@ -212,12 +217,12 @@ async fn orchestrator(
         }
         #[cfg(feature = "temporal")]
         "temporal" => Some(Orchestrator::Temporal(
-            tessera_workflow::temporal::Starter::connect(temporal_url.parse()?, "default")
+            tessera_workflow::temporal::Starter::connect(temporal_url.parse()?, "default", task_queue)
                 .await
                 .context("connecting to Temporal")?,
         )),
         other => {
-            let _ = temporal_url;
+            let _ = (temporal_url, task_queue);
             anyhow::bail!(
                 "unknown or unavailable engine {other:?} (temporal needs a build with --features temporal)"
             )
@@ -243,6 +248,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             max_db_connections,
             engine,
             temporal_url,
+            task_queue,
             ffprobe,
             ffmpeg,
             scratch_dir,
@@ -257,10 +263,22 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             let edge_base = edge_url.or_else(|| {
                 (edge_listen != "none").then(|| format!("http://{edge_listen}"))
             });
+            let cdn = match (
+                std::env::var("TESSERA_CDN_URL"),
+                std::env::var("TESSERA_CDN_KEY"),
+                std::env::var("TESSERA_CDN_BUCKET"),
+            ) {
+                (Ok(base_url), Ok(key), Ok(bucket)) => {
+                    tracing::info!(%base_url, "media delivered through the CDN for its bucket");
+                    Some(tessera_api::CdnConfig { base_url, key: key.into_bytes(), bucket })
+                }
+                _ => None,
+            };
             let config = ApiConfig {
                 dev_mode: dev,
                 edge_key: edge_key()?,
                 edge_base_url: edge_base,
+                cdn,
                 ..Default::default()
             };
             if dev {
@@ -272,7 +290,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 chunk_parallelism,
                 ..Default::default()
             };
-            let orchestrator = orchestrator(&engine, &temporal_url, &ffprobe, media, &db, &keys).await?;
+            let orchestrator =
+                orchestrator(&engine, &temporal_url, &task_queue, &ffprobe, media, &db, &keys).await?;
             if let Some(o) = &orchestrator {
                 let n = tessera_workflow::resume_in_flight(o, &db).await?;
                 if n > 0 {

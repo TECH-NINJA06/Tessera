@@ -11,6 +11,10 @@ name = "tessera-oauth"
 path = "src/bin/tessera-oauth.rs"
 
 [[bin]]
+name = "tessera-presign"
+path = "src/bin/tessera-presign.rs"
+
+[[bin]]
 name = "tessera-gdrive-upload"
 path = "src/bin/tessera-gdrive-upload.rs"
 

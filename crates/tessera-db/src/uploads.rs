@@ -89,3 +89,26 @@ pub async fn finish(
     .await
     .map(|_| ())
 }
+
+/// Open uploads past their expiry, across tenants: (tenant, upload).
+pub async fn expired(conn: &mut PgConnection) -> Result<Vec<(Uuid, Uuid)>, sqlx::Error> {
+    sqlx::query_as("SELECT tenant_id, id FROM tessera_uploads_expired()")
+        .fetch_all(conn)
+        .await
+}
+
+/// Test and operator helper: move an upload's expiry.
+pub async fn set_expiry(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    id: Uuid,
+    expires_at: OffsetDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE uploads SET expires_at = $3 WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(id)
+        .bind(expires_at)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}

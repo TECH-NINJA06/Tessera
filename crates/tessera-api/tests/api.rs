@@ -1,6 +1,9 @@
 //! API integration tests: real Postgres (tessera_db::testing), real conformance kit
 //! against `fs` connections in temporary directories.
 
+use std::collections::HashMap;
+
+use futures::StreamExt;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -38,6 +41,8 @@ enum Mode {
     None,
     Inline,
     Queue,
+    #[cfg(feature = "temporal")]
+    Temporal(tessera_workflow::temporal::Starter),
 }
 
 struct Tenant {
@@ -65,6 +70,14 @@ impl Env {
         dev_mode: bool,
         mode: Mode,
     ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
+        Self::build_with(dev_mode, mode, test_media()).await
+    }
+
+    async fn build_with(
+        dev_mode: bool,
+        mode: Mode,
+        media: MediaConfig,
+    ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
         let t = TestDb::create().await?;
         let keys_b64 = MasterKey::generate_base64();
         let keys = KeyWrapper::Local(MasterKey::from_base64(&keys_b64).unwrap());
@@ -74,7 +87,7 @@ impl Env {
             probe: ProbeCommand::default(),
             proxy: ProxyConfig::default(),
             worker_id: "test".into(),
-            media: test_media(),
+            media,
         });
         let mut rx = None;
         let orchestrator = match mode {
@@ -85,6 +98,8 @@ impl Env {
                 rx = Some(r);
                 Some(Orchestrator::Queue(tx))
             }
+            #[cfg(feature = "temporal")]
+            Mode::Temporal(starter) => Some(Orchestrator::Temporal(starter)),
         };
         let state = AppState::new(
             t.db.clone(),
@@ -624,7 +639,7 @@ async fn asset_registration_is_validated() {
     let post = |t: &'static str, body: Value| (t, body);
     let cases = [
         post("a", json!({"connection_id": conn, "path": "../etc/passwd"})),
-        post("a", json!({"connection_id": conn, "path": "x.mp4", "storage_policy": "lazy"})),
+        post("a", json!({"connection_id": conn, "path": "x.mp4", "storage_policy": "lazy", "demote_after_days": 0})),
         post("a", json!({"connection_id": conn, "path": "x.mp4", "rungs": ["4320p"]})),
         // Another tenant's connection is "no such connection".
         post("b", json!({"connection_id": conn, "path": "x.mp4"})),
@@ -675,6 +690,233 @@ impl Env {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+
+    /// Wait until the current revision's materialized rungs are exactly `want`.
+    async fn until_rungs(&self, t: &Tenant, id: &str, want: &[&str], secs: u64) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let (_, _, v) = self.call(Some(t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+            if v["rungs_materialized"] == json!(want) {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "rungs never became {want:?}: {v:#}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+/// Encode a test clip of `seconds` with ffmpeg; `false` when ffmpeg is not available.
+async fn make_av_clip(path: &std::path::Path, size: &str, seconds: u32) -> bool {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=25:duration={seconds}"),
+               "-f", "lavfi", "-i", &format!("sine=frequency=440:duration={seconds}"),
+               "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest", "-y"])
+        .arg(path)
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+/// Serve the edge on a real port; returns its base URL.
+async fn serve_edge(env: &Env) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let edge = env.edge.clone();
+    tokio::spawn(async move { axum::serve(listener, edge).await.unwrap() });
+    base
+}
+
+async fn http_text(url: &str) -> (u16, String) {
+    let r = reqwest::get(url).await.unwrap();
+    let status = r.status().as_u16();
+    (status, r.text().await.unwrap())
+}
+
+/// Phase 2 week 18: a lazy asset writes only the 360p and 720p anchors; a session
+/// that plays 720p gets 1080p built, three sessions get the rest. New rungs appear
+/// only in sessions that start after them.
+#[tokio::test]
+async fn lazy_policy_builds_rungs_on_demand() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/hd.mp4"), "1920x1080", 12).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (s, _, v) = env
+        .call(Some(&t), Method::POST, "/v1/assets",
+              Some(json!({"connection_id": conn, "path": "in/hd.mp4", "storage_policy": "lazy"})), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["storage_policy"], "lazy");
+    let id = v["id"].as_str().unwrap().to_string();
+    // Nothing to add rungs to until the revision commits.
+    let (s, _, e) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{id}/rungs"), Some(json!({"rungs": ["1080p"]})), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("asset.not_ready")), "{e}");
+
+    let v = env.until_state(&t, &id, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    assert_eq!(v["rungs_materialized"], json!(["360p", "720p"]), "anchors only");
+    assert_eq!(v["rungs_pending"], json!(["240p", "480p", "1080p"]));
+    let rev = v["revisions"][0]["id"].as_str().unwrap().to_string();
+    let folder = dir.path().join("tessera").join(&id).join(&rev);
+    let master = std::fs::read_to_string(folder.join("hls/master.m3u8")).unwrap();
+    assert_eq!(master.matches("#EXT-X-STREAM-INF").count(), 2, "{master}");
+    assert!(!folder.join("cmaf/1080p").exists() && !folder.join("cmaf/audio_64k").exists());
+
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"}))
+        , None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let base = serve_edge(&env).await;
+
+    // Session 1 starts on the anchors and plays the tallest one.
+    let (st, master1) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert_eq!(st, 200, "{master1}");
+    assert!(!master1.contains("/hls/1080p/"), "{master1}");
+    let line720 = master1.lines().find(|l| l.contains("/hls/720p/media.m3u8")).unwrap().to_string();
+    assert_eq!(http_text(&format!("{base}{line720}")).await.0, 200);
+
+    // That builds 1080p, and only 1080p (the rungs above 720p), as generation 3.
+    let v = env.until_rungs(&t, &id, &["360p", "720p", "1080p"], 300).await;
+    let r = &v["revisions"][0];
+    assert_eq!((r["state"].as_str(), r["commit_generation"].as_i64()), (Some("committed"), Some(3)), "{v:#}");
+    let job = r["jobs"].as_array().unwrap().iter().find(|j| j["kind"] == "materialize").unwrap();
+    assert_eq!(job["state"], "succeeded", "{job:#}");
+    assert_eq!(job["detail"]["added"], json!(["1080p"]), "{job:#}");
+    assert!(job["detail"]["reason"].as_str().unwrap().contains("720p"), "{job:#}");
+    let record = tessera_connector::commit::unseal(&std::fs::read(folder.join("tessera.json")).unwrap()).unwrap();
+    assert_eq!((record["generation"].as_u64(), record["state"].as_str()), (Some(3), Some("committed")));
+
+    // Session 1 keeps its ladder (its playlists still play); a new session sees 1080p.
+    assert_eq!(http_text(&format!("{base}{line720}")).await.0, 200);
+    let (_, master2) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert!(master2.contains("/hls/1080p/media.m3u8"), "{master2}");
+    assert_eq!(master2.matches("#EXT-X-STREAM-INF").count(), 3, "{master2}");
+
+    // Three sessions within 24 h build the remaining rungs.
+    for _ in 0..2 {
+        assert_eq!(http_text(&format!("{base}/{pid}.m3u8")).await.0, 200);
+    }
+    let v = env.until_rungs(&t, &id, &["240p", "360p", "480p", "720p", "1080p"], 300).await;
+    assert_eq!(v["revisions"][0]["commit_generation"], 4, "{v:#}");
+    assert_eq!(v["rungs_pending"], json!([]));
+
+    // Every rung decodes every frame on one segment grid.
+    let index: tessera_packager::manifest::Index =
+        serde_json::from_slice(&std::fs::read(folder.join("index.json")).unwrap()).unwrap();
+    let grid = |id: &str| {
+        index.renditions.iter().find(|r| r.id == id).unwrap().segments.iter().map(|s| (s.n, s.t, s.d)).collect::<Vec<_>>()
+    };
+    for rung in ["240p", "480p", "1080p"] {
+        assert_eq!(grid(rung), grid("360p"), "{rung}");
+        let p = folder.join(format!("hls/{rung}/media.m3u8"));
+        assert_eq!(ffprobe_frames(p.to_str().unwrap()), 300, "{rung}");
+    }
+    let master = std::fs::read_to_string(folder.join("hls/master.m3u8")).unwrap();
+    assert_eq!(master.matches("#EXT-X-STREAM-INF").count(), 5, "{master}");
+
+    // Forcing a built rung is a no-op; a rung taller than the source is refused.
+    let (s, _, e) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{id}/rungs"), Some(json!({"rungs": ["1080p"]})), None).await;
+    assert_eq!((s, e["state"].as_str()), (StatusCode::OK, Some("materialized")), "{e}");
+    let (s, _, e) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{id}/rungs"), Some(json!({"rungs": ["2160p"]})), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    env.t.cleanup().await;
+}
+
+/// Phase 2 week 18: archive writes 360p only; a forced rung and the first play add
+/// the rest; idle on-demand rungs are demoted, and their objects deleted a day later.
+#[tokio::test]
+async fn archive_policy_first_play_and_idle_demotion() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/cam.mp4"), "1280x720", 8).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (s, _, e) = env
+        .call(Some(&t), Method::POST, "/v1/assets",
+              Some(json!({"connection_id": conn, "path": "in/cam.mp4", "storage_policy": "eager", "demote_after_days": 3})), None)
+        .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "demotion is for lazy and archive: {e}");
+    let (s, _, v) = env
+        .call(Some(&t), Method::POST, "/v1/assets",
+              Some(json!({"connection_id": conn, "path": "in/cam.mp4", "storage_policy": "archive", "demote_after_days": 3})), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &id, &["committed"], 300).await;
+    assert_eq!(v["rungs_materialized"], json!(["360p"]), "{v:#}");
+    assert_eq!(v["rungs_pending"], json!(["240p", "480p", "720p"]));
+    assert_eq!(v["demote_after_days"], 3);
+    let rev = v["revisions"][0]["id"].as_str().unwrap().to_string();
+    let folder = dir.path().join("tessera").join(&id).join(&rev);
+
+    // Forced: 480p only.
+    let (s, _, j) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{id}/rungs"), Some(json!({"rungs": ["480p"]})), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+    assert_eq!(j["rungs"], json!(["480p"]));
+    let (s, _, busy) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{id}/rungs"), Some(json!({"rungs": ["720p"]})), None).await;
+    assert!(
+        (s == StatusCode::CONFLICT && busy["code"] == "rungs.busy") || s == StatusCode::ACCEPTED,
+        "one rung job at a time: {busy}"
+    );
+    if s == StatusCode::CONFLICT {
+        env.until_rungs(&t, &id, &["360p", "480p"], 300).await;
+    }
+
+    // The first play builds everything still pending.
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let base = serve_edge(&env).await;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let v = loop {
+        // The edge caches the revision for up to 5 s: keep starting sessions until
+        // one sees the pending rungs and the job lands.
+        assert_eq!(http_text(&format!("{base}/{pid}.m3u8")).await.0, 200);
+        let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+        if v["rungs_materialized"] == json!(["240p", "360p", "480p", "720p"]) {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "first play did not build the rungs: {v:#}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    let gen_built = v["revisions"][0]["commit_generation"].as_i64().unwrap();
+    assert!(gen_built >= 4, "{v:#}");
+    assert!(folder.join("cmaf/720p").exists());
+
+    // Nobody plays the on-demand rungs for longer than the idle period.
+    tessera_db::sqlx::query("UPDATE rung_activity SET materialized_at = now() - interval '4 days', last_played_at = NULL")
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let report = tessera_api::janitor::run_once(&env.state).await.unwrap();
+    assert_eq!(report.demotions_started, 1, "{report:?}");
+    let v = env.until_rungs(&t, &id, &["360p"], 120).await;
+    assert_eq!(v["revisions"][0]["commit_generation"], gen_built + 1, "{v:#}");
+    let master = std::fs::read_to_string(folder.join("hls/master.m3u8")).unwrap();
+    assert_eq!(master.matches("#EXT-X-STREAM-INF").count(), 1, "{master}");
+    // Objects stay for sessions that started on the old ladder...
+    assert!(folder.join("cmaf/720p").exists());
+    let report = tessera_api::janitor::run_once(&env.state).await.unwrap();
+    assert_eq!((report.demotions_started, report.demoted_rungs_deleted), (0, 0), "{report:?}");
+    // ...and go a day after the demotion.
+    tessera_db::sqlx::query("UPDATE rung_activity SET demoted_at = now() - interval '2 days'")
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let report = tessera_api::janitor::run_once(&env.state).await.unwrap();
+    assert_eq!(report.demoted_rungs_deleted, 3, "{report:?}");
+    for rung in ["240p", "480p", "720p"] {
+        assert!(!folder.join(format!("cmaf/{rung}")).exists() && !folder.join(format!("hls/{rung}")).exists(), "{rung}");
+    }
+    assert!(folder.join("cmaf/360p/init.mp4").exists());
+    assert_eq!(ffprobe_frames(folder.join("hls/360p/media.m3u8").to_str().unwrap()), 200);
+    env.t.cleanup().await;
 }
 
 fn ffprobe_frames(input: &str) -> u64 {
@@ -1296,4 +1538,672 @@ async fn usage_delete_and_retention() {
     let (_, _, u2) = env.call(Some(&t), Method::GET, "/v1/usage", None, None).await;
     assert!(u2["usage"].as_array().unwrap().iter().any(|l| l["kind"] == "delivery.bytes"));
     env.t.cleanup().await;
+}
+
+
+/// Week 6 ("workflow engine in place"): the job graph on a real Temporal server.
+/// Needs `--features temporal` and `temporal server start-dev` on
+/// TESSERA_TEST_TEMPORAL_URL (default 127.0.0.1:7233); skipped otherwise.
+#[cfg(feature = "temporal")]
+#[tokio::test]
+async fn temporal_engine_runs_the_job_graph() {
+    use tessera_workflow::temporal;
+    let url: url::Url = std::env::var("TESSERA_TEST_TEMPORAL_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:7233".into())
+        .parse()
+        .unwrap();
+    // A private task queue: other test runs' workers must not take these jobs.
+    let queue = format!("tessera-test-{}", tessera_core::ids::random_hex(6));
+    let starter = match temporal::Starter::connect(url.clone(), "default", &queue).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIPPED: no Temporal server at {url} ({e})");
+            return;
+        }
+    };
+    let Some((env, _, deps)) = Env::build(true, Mode::Temporal(starter)).await else { return };
+    // The SDK's worker future is not Send: give it its own thread and runtime,
+    // as the tessera-worker binary does. It ends with the test process.
+    std::thread::spawn({
+        let (deps, url, queue) = (deps.clone(), url.clone(), queue.clone());
+        move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let _ = rt.block_on(temporal::run_worker(deps, url, "default", &queue));
+        }
+    });
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_test_clip(&dir.path().join("t.mp4"), 10, 440).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "t.mp4"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let asset = v["id"].as_str().unwrap().to_string();
+    let rev = v["current_revision_id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &asset, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    // Every step ran as an activity of the revision's workflow.
+    for j in v["revisions"][0]["jobs"].as_array().unwrap() {
+        assert_eq!(j["state"], "succeeded", "{j}");
+    }
+    // (The owner pool: the app role sees nothing without a tenant set.)
+    let wf: Vec<Option<String>> = tessera_db::sqlx::query_scalar("SELECT DISTINCT workflow_id FROM jobs")
+        .fetch_all(&env.t.owner)
+        .await
+        .unwrap();
+    assert_eq!(wf, vec![Some(format!("revision-{rev}"))]);
+    // A duplicate start for the same revision is refused (one workflow per revision).
+    let dup = tessera_workflow::temporal::Starter::connect(url, "default", &queue).await.unwrap();
+    let job = AssetJob { tenant_id: Default::default(), asset_id: asset.parse().unwrap(), revision_id: rev.parse().unwrap() };
+    assert!(dup.start(&job).await.is_err());
+    env.t.cleanup().await;
+}
+
+/// Phase 2 week 18 on Temporal: a materialization fans its chunks out over every
+/// worker (E2's "16 parallel chunks"). Two workers with one encode slot each share
+/// a three-chunk 1080p rung; the commit reads their results from storage.
+#[cfg(feature = "temporal")]
+#[tokio::test]
+async fn temporal_rung_chunks_fan_out_across_workers() {
+    use tessera_workflow::temporal;
+    let url: url::Url = std::env::var("TESSERA_TEST_TEMPORAL_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:7233".into())
+        .parse()
+        .unwrap();
+    let queue = format!("tessera-test-{}", tessera_core::ids::random_hex(6));
+    let starter = match temporal::Starter::connect(url.clone(), "default", &queue).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIPPED: no Temporal server at {url} ({e})");
+            return;
+        }
+    };
+    let Some((env, _, deps)) = Env::build(true, Mode::Temporal(starter)).await else { return };
+    for name in ["w1", "w2"] {
+        let mut media = test_media();
+        media.chunk_parallelism = 1;
+        let d = Arc::new(Deps {
+            db: deps.db.clone(),
+            keys: deps.keys.clone(),
+            probe: ProbeCommand::default(),
+            proxy: ProxyConfig::default(),
+            worker_id: name.into(),
+            media,
+        });
+        let (url, queue) = (url.clone(), queue.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let _ = rt.block_on(temporal::run_worker(d, url, "default", &queue));
+        });
+    }
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/hd.mp4"), "1920x1080", 20).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (s, _, v) = env
+        .call(Some(&t), Method::POST, "/v1/assets",
+              Some(json!({"connection_id": conn, "path": "in/hd.mp4", "storage_policy": "lazy"})), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &id, &["committed"], 300).await;
+    assert_eq!(v["rungs_materialized"], json!(["360p", "720p"]), "{v:#}");
+    let rev = v["current_revision_id"].as_str().unwrap().to_string();
+
+    let (s, _, j) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{id}/rungs"), Some(json!({"rungs": ["1080p"]})), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+    let v = env.until_rungs(&t, &id, &["360p", "720p", "1080p"], 300).await;
+    let job = v["revisions"][0]["jobs"].as_array().unwrap().iter().find(|j| j["kind"] == "materialize").unwrap().clone();
+    assert_eq!(job["state"], "succeeded", "{job:#}");
+    let workers = job["detail"]["chunk_workers"].as_object().unwrap_or_else(|| panic!("{job:#}"));
+    assert_eq!(workers.values().map(|n| n.as_u64().unwrap()).sum::<u64>(), 3, "20 s in 8 s chunks: {job:#}");
+    assert_eq!(workers.len(), 2, "both workers encoded chunks: {job:#}");
+    // The rung plays every frame; the chunk results were cleaned up.
+    let folder = dir.path().join("tessera").join(&id).join(&rev);
+    assert_eq!(ffprobe_frames(folder.join("hls/1080p/media.m3u8").to_str().unwrap()), 500);
+    assert!(std::fs::read_dir(folder.join("work")).map(|d| d.count() == 0).unwrap_or(true), "work/ left behind");
+    env.t.cleanup().await;
+}
+
+async fn ffmpeg_ok(args: &[&str]) -> bool {
+    tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-y"])
+        .args(args)
+        .status()
+        .await
+        .is_ok_and(|s| s.success())
+}
+
+fn ffprobe_entries(file: &std::path::Path, select: &str, entries: &str) -> String {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", select, "-show_entries", entries, "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// EC-M04 (HDR), EC-M05 (audio only), EC-M06 (truncated), EC-M07 (alternate audio),
+/// EC-M08 (captions).
+#[tokio::test]
+async fn media_edge_cases() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = |n: &str| dir.path().join(n);
+    std::fs::write(p("subs.srt"), "1\n00:00:01,000 --> 00:00:03,000\nBonjour\n\n2\n00:00:04,000 --> 00:00:06,000\nAu revoir\n").unwrap();
+    let made = ffmpeg_ok(&[
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=8",
+        "-f", "lavfi", "-i", "sine=frequency=300:duration=8",
+        "-f", "lavfi", "-i", "sine=frequency=600:duration=8",
+        "-i", p("subs.srt").to_str().unwrap(),
+        "-map", "0", "-map", "1", "-map", "2", "-map", "3",
+        "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-c:s", "mov_text",
+        "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=spa", "-metadata:s:s:0", "language=fra",
+        "-disposition:a:0", "default", "-disposition:a:1", "0",
+        p("multi.mp4").to_str().unwrap(),
+    ]).await;
+    if !made {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    assert!(ffmpeg_ok(&[
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=6",
+        "-vf", "format=yuv420p10le,setparams=color_trc=smpte2084:color_primaries=bt2020:colorspace=bt2020nc",
+        "-c:v", "libx264", "-preset", "ultrafast", "-profile:v", "high10",
+        p("hdr.mp4").to_str().unwrap(),
+    ]).await);
+    assert!(ffmpeg_ok(&["-f", "lavfi", "-i", "sine=frequency=440:duration=9", "-c:a", "aac", p("audio.m4a").to_str().unwrap()]).await);
+    assert!(ffmpeg_ok(&[
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=10",
+        "-c:v", "libx264", "-preset", "ultrafast", "-movflags", "+faststart", p("whole.mp4").to_str().unwrap(),
+    ]).await);
+    let whole = std::fs::read(p("whole.mp4")).unwrap();
+    std::fs::write(p("cut95.mp4"), &whole[..whole.len() * 95 / 100]).unwrap();
+    std::fs::write(p("cut40.mp4"), &whole[..whole.len() * 40 / 100]).unwrap();
+
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let mut ids = HashMap::new();
+    for f in ["multi.mp4", "hdr.mp4", "audio.m4a", "cut95.mp4", "cut40.mp4"] {
+        let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": f})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{f}: {v}");
+        ids.insert(f, v["id"].as_str().unwrap().to_string());
+    }
+    let folder = |f: &str, v: &Value| {
+        dir.path().join("tessera").join(&ids[f]).join(v["current_revision_id"].as_str().unwrap())
+    };
+
+    // EC-M07 + EC-M08.
+    let v = env.until_state(&t, &ids["multi.mp4"], &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let dirm = folder("multi.mp4", &v);
+    let master = std::fs::read_to_string(dirm.join("hls/master.m3u8")).unwrap();
+    assert!(master.contains("NAME=\"eng\",LANGUAGE=\"eng\",DEFAULT=YES"), "{master}");
+    assert!(master.contains("NAME=\"spa\",LANGUAGE=\"spa\",DEFAULT=NO"), "{master}");
+    assert!(master.contains("TYPE=SUBTITLES") && master.contains("LANGUAGE=\"fra\""), "{master}");
+    let index: tessera_packager::manifest::Index = serde_json::from_slice(&std::fs::read(dirm.join("index.json")).unwrap()).unwrap();
+    let cc = &index.captions[0];
+    let vtt = std::fs::read_to_string(dirm.join(&cc.file.path)).unwrap();
+    assert!(vtt.starts_with("WEBVTT") && vtt.contains("Bonjour") && vtt.contains("00:01.000 --> 00:03.000"), "{vtt}");
+    let spa = index.renditions.iter().find(|r| r.language.as_deref() == Some("spa")).unwrap();
+    assert_eq!(ffprobe_frames_audio(&dirm.join(format!("hls/{}/media.m3u8", spa.id))), true);
+    let mpd = std::fs::read_to_string(dirm.join("dash/manifest.mpd")).unwrap();
+    assert!(mpd.contains("lang=\"spa\"") && mpd.contains("text/vtt"), "{mpd}");
+
+    // EC-M04: HDR in, tone-mapped SDR out with no HDR transfer left.
+    let v = env.until_state(&t, &ids["hdr.mp4"], &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    assert_eq!(v["metadata"]["video"]["hdr"], "pq");
+    let dirh = folder("hdr.mp4", &v);
+    let mut stitched = std::fs::read(dirh.join("cmaf/360p/init.mp4")).unwrap();
+    stitched.extend(std::fs::read(dirh.join("cmaf/360p/seg_00001.m4s")).unwrap());
+    std::fs::write(p("hdr_out.mp4"), &stitched).unwrap();
+    assert_eq!(ffprobe_entries(&p("hdr_out.mp4"), "v:0", "stream=pix_fmt,color_transfer,color_primaries"), "yuv420p,bt709,bt709");
+
+    // EC-M05: audio only plays as an audio variant.
+    let v = env.until_state(&t, &ids["audio.m4a"], &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let master = std::fs::read_to_string(folder("audio.m4a", &v).join("hls/master.m3u8")).unwrap();
+    assert!(master.contains("CODECS=\"mp4a.40.2\"") && !master.contains("RESOLUTION"), "{master}");
+    assert_eq!(v["revisions"][0]["rungs_materialized"], json!([]));
+
+    // EC-M06: 95% present plays (to the last decodable frame); 40% is refused.
+    let v = env.until_state(&t, &ids["cut95.mp4"], &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let fs_job = v["revisions"][0]["jobs"].as_array().unwrap().iter().find(|j| j["kind"] == "fast_start").unwrap().clone();
+    assert!(fs_job["detail"]["warnings"].to_string().contains("last decodable frame"), "{fs_job}");
+    let v = env.until_state(&t, &ids["cut40.mp4"], &["committed"], 300).await;
+    assert_eq!(v["state"], "failed", "{v:#}");
+    let code = v["error"]["code"].as_str().unwrap();
+    assert!(code == "media.truncated" || code.starts_with("media."), "{code}");
+    env.t.cleanup().await;
+}
+
+fn ffprobe_frames_audio(playlist: &std::path::Path) -> bool {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+        .arg(playlist)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).contains("audio")
+}
+
+/// Uploads left open past their expiry are aborted by the janitor.
+#[tokio::test]
+async fn expired_uploads_are_aborted() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, up) = env
+        .call(Some(&t), Method::POST, "/v1/uploads", Some(json!({"connection_id": conn, "filename": "x.mp4", "size": 1000})), None)
+        .await;
+    let url = up["url"].as_str().unwrap().to_string();
+    let id = up["id"].as_str().unwrap().to_string();
+    let patch = Request::builder()
+        .method(Method::PATCH)
+        .uri(&url)
+        .header("tus-resumable", "1.0.0")
+        .header("content-type", "application/offset+octet-stream")
+        .header("upload-offset", "0")
+        .body(Body::from(vec![1u8; 100]))
+        .unwrap();
+    let r = env.app.clone().oneshot(patch).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    tessera_db::sqlx::query("UPDATE uploads SET expires_at = now() - interval '1 minute'")
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let report = tessera_api::janitor::run_once(&env.state).await.unwrap();
+    assert_eq!(report.expired_uploads, 1);
+    let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/uploads/{id}"), None, None).await;
+    assert_eq!(v["state"], "expired", "{v}");
+    let head = Request::builder().method(Method::HEAD).uri(&url).header("tus-resumable", "1.0.0").body(Body::empty()).unwrap();
+    assert_eq!(env.app.clone().oneshot(head).await.unwrap().status(), StatusCode::GONE);
+    env.t.cleanup().await;
+}
+
+/// Phase 1 acceptance (scaled down): "varied files (codecs, containers, rotations,
+/// VFR, broken files) process with no worker crash; every rejection has a reason
+/// code".
+#[tokio::test]
+async fn media_corpus() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().to_path_buf();
+    let src = |size: &str, rate: &str, secs: u32| format!("testsrc2=size={size}:rate={rate}:duration={secs}");
+    let tone = |secs: u32| format!("sine=frequency=500:duration={secs}");
+    // (file, ffmpeg args after -y, valid?)
+    let mut cases: Vec<(&str, Vec<String>, bool)> = vec![];
+    let mut add = |name: &'static str, args: Vec<String>, valid: bool| cases.push((name, args, valid));
+    let av = |v: &str, a: &str, extra: &[&str]| {
+        let mut x: Vec<String> = vec!["-f".into(), "lavfi".into(), "-i".into(), src("320x240", "25", 3), "-f".into(), "lavfi".into(), "-i".into(), tone(3)];
+        x.extend(v.split(' ').map(String::from));
+        x.extend(a.split(' ').map(String::from));
+        x.extend(extra.iter().map(|s| s.to_string()));
+        x.push("-shortest".into());
+        x
+    };
+    add("h264_aac.mp4", av("-c:v libx264 -preset ultrafast", "-c:a aac", &[]), true);
+    add("hevc_aac.mp4", av("-c:v libx265 -preset ultrafast -tag:v hvc1", "-c:a aac", &["-x265-params", "log-level=error"]), true);
+    add("vp9_opus.webm", av("-c:v libvpx-vp9 -deadline realtime -cpu-used 8", "-c:a libopus", &[]), true);
+    add("av1_opus.mkv", av("-c:v libaom-av1 -cpu-used 8 -crf 40", "-c:a libopus", &[]), true);
+    add("mpeg2_ac3.ts", av("-c:v mpeg2video", "-c:a ac3", &[]), true);
+    add("mpeg4_mp3.avi", av("-c:v mpeg4", "-c:a libmp3lame", &[]), true);
+    add("prores_pcm.mov", av("-c:v prores_ks -profile:v 0", "-c:a pcm_s16le", &[]), true);
+    add("dnxhr_pcm.mxf", av("-c:v dnxhd -profile:v dnxhr_lb -pix_fmt yuv422p", "-c:a pcm_s16le -ar 48000", &[]), true);
+    add("ffv1_flac.mkv", av("-c:v ffv1", "-c:a flac", &[]), true);
+    add("mjpeg_pcm.avi", av("-c:v mjpeg -q:v 5", "-c:a pcm_s16le", &[]), true);
+    add("h264_aac.flv", av("-c:v libx264 -preset ultrafast", "-c:a aac -ar 44100", &[]), true);
+    add("odd_321x241.mkv", vec!["-f".into(), "lavfi".into(), "-i".into(), src("321x241", "25", 3), "-c:v".into(), "ffv1".into()], true);
+    add("fps120.mp4", vec!["-f".into(), "lavfi".into(), "-i".into(), src("320x240", "120", 3), "-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into()], true);
+    add("fps23976.mp4", vec!["-f".into(), "lavfi".into(), "-i".into(), src("320x240", "24000/1001", 3), "-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into()], true);
+    add("vfr.mkv", vec!["-f".into(), "lavfi".into(), "-i".into(), src("320x240", "30", 4), "-vf".into(), "select='not(mod(n\\,3))+lt(n\\,30)'".into(), "-fps_mode".into(), "vfr".into(), "-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into()], true);
+    add("surround_96k.mkv", vec!["-f".into(), "lavfi".into(), "-i".into(), src("320x240", "25", 3), "-f".into(), "lavfi".into(), "-i".into(), "sine=frequency=300:duration=3:sample_rate=96000".into(), "-af".into(), "pan=5.1|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0".into(), "-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into(), "-c:a".into(), "flac".into()], true);
+    add("mono.mp3", vec!["-f".into(), "lavfi".into(), "-i".into(), tone(3), "-ac".into(), "1".into(), "-c:a".into(), "libmp3lame".into()], true);
+    add("video_only.mp4", vec!["-f".into(), "lavfi".into(), "-i".into(), src("320x240", "25", 3), "-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into()], true);
+    add("hlg_hevc10.mp4", vec!["-f".into(), "lavfi".into(), "-i".into(), src("320x240", "25", 3), "-vf".into(), "format=yuv420p10le,setparams=color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc".into(), "-c:v".into(), "libx265".into(), "-preset".into(), "ultrafast".into(), "-x265-params".into(), "log-level=error".into(), "-tag:v".into(), "hvc1".into()], true);
+    add("tiny_64.mp4", vec!["-f".into(), "lavfi".into(), "-i".into(), src("64x64", "25", 3), "-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into()], true);
+    add("portrait.mp4", vec!["-f".into(), "lavfi".into(), "-i".into(), src("360x640", "30", 3), "-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into()], true);
+    add("still.png", vec!["-f".into(), "lavfi".into(), "-i".into(), src("320x240", "1", 1), "-frames:v".into(), "1".into()], false);
+    for (name, args, _) in &cases {
+        let mut full: Vec<String> = vec!["-v".into(), "error".into(), "-y".into()];
+        full.extend(args.iter().cloned());
+        full.push(d.join(name).to_string_lossy().into_owned());
+        let ok = tokio::process::Command::new("ffmpeg").args(&full).status().await.is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("SKIPPED: could not generate {name} (ffmpeg missing or encoder unavailable)");
+            return;
+        }
+    }
+    // Rotated: remux with a display matrix.
+    assert!(ffmpeg_ok(&["-display_rotation", "90", "-i", d.join("h264_aac.mp4").to_str().unwrap(), "-c", "copy", d.join("rotated.mp4").to_str().unwrap()]).await);
+    // Broken and hostile inputs.
+    std::fs::write(d.join("empty.mp4"), b"").unwrap();
+    std::fs::write(d.join("noise.mp4"), (0..200_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<_>>()).unwrap();
+    std::fs::write(d.join("notes.mp4"), b"this is a text file, not a video\n").unwrap();
+    let good = std::fs::read(d.join("h264_aac.mp4")).unwrap();
+    std::fs::write(d.join("header_only.mp4"), &good[..500]).unwrap();
+    std::fs::write(d.join("playlist.mp4"), b"#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://169.254.169.254/latest/meta-data\n#EXT-X-ENDLIST\n").unwrap();
+
+    let mut expect: Vec<(String, bool)> = cases.iter().map(|(n, _, v)| (n.to_string(), *v)).collect();
+    expect.push(("rotated.mp4".into(), true));
+    for n in ["empty.mp4", "noise.mp4", "notes.mp4", "header_only.mp4", "playlist.mp4"] {
+        expect.push((n.into(), false));
+    }
+    let conn = env.active_fs_connection(&t, &d).await;
+    let mut ids = vec![];
+    for (name, _) in &expect {
+        let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": name})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{name}: {v}");
+        ids.push(v["id"].as_str().unwrap().to_string());
+    }
+    let mut report = vec![];
+    for ((name, valid), id) in expect.iter().zip(&ids) {
+        let v = env.until_state(&t, id, &["committed"], 900).await;
+        let state = v["state"].as_str().unwrap_or("").to_string();
+        let code = v["error"]["code"].as_str().unwrap_or("").to_string();
+        report.push(format!("{name:<20} {state:<10} {code}"));
+        if *valid {
+            assert_eq!(state, "committed", "{name}: {v:#}");
+            let rev = v["current_revision_id"].as_str().unwrap();
+            let master = d.join("tessera").join(id).join(rev).join("hls/master.m3u8");
+            assert!(master.exists(), "{name}");
+        } else {
+            assert_eq!(state, "failed", "{name}: {v:#}");
+            assert!(code.starts_with("media.") || code.starts_with("asset."), "{name}: reason {code:?}");
+        }
+        assert_ne!(code, "job.failed", "{name}: a worker-level failure, not a media decision");
+    }
+    eprintln!("{}", report.join("\n"));
+    env.t.cleanup().await;
+}
+
+/// Week 14 load check: the edge under concurrent playback traffic.
+#[tokio::test]
+async fn edge_under_load() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_test_clip(&dir.path().join("l.mp4"), 20, 440).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "l.mp4"}))
+, None).await;
+    let asset = v["id"].as_str().unwrap().to_string();
+    assert_eq!(env.until_state(&t, &asset, &["committed"], 300).await["state"], "committed");
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let edge = env.edge.clone();
+    tokio::spawn(async move { axum::serve(listener, edge).await.unwrap() });
+    let http = reqwest::Client::builder().pool_max_idle_per_host(64).build().unwrap();
+    let master = http.get(format!("{base}/{pid}.m3u8")).send().await.unwrap().text().await.unwrap();
+    let mut urls = vec![];
+    for media in master.lines().filter(|l| l.starts_with('/')) {
+        let text = http.get(format!("{base}{media}")).send().await.unwrap().text().await.unwrap();
+        urls.push(media.to_string());
+        urls.extend(text.lines().filter(|l| l.starts_with('/')).map(String::from));
+        urls.extend(text.lines().filter_map(|l| l.split("URI=\"").nth(1)).map(|u| u.trim_end_matches('"').to_string()));
+    }
+    let total = 3000usize;
+    let started = Instant::now();
+    let results: Vec<(u16, Duration, usize)> = futures::stream::iter(0..total)
+        .map(|i| {
+            let (http, url) = (http.clone(), format!("{base}{}", urls[i % urls.len()]));
+            async move {
+                let t0 = Instant::now();
+                let r = http.get(url).send().await.unwrap();
+                let status = r.status().as_u16();
+                let n = r.bytes().await.map(|b| b.len()).unwrap_or(0);
+                (status, t0.elapsed(), n)
+            }
+        })
+        .buffer_unordered(64)
+        .collect()
+        .await;
+    let wall = started.elapsed().as_secs_f64();
+    let errors = results.iter().filter(|r| r.0 != 200).count();
+    let mut lat: Vec<f64> = results.iter().map(|r| r.1.as_secs_f64() * 1000.0).collect();
+    lat.sort_by(f64::total_cmp);
+    let bytes: usize = results.iter().map(|r| r.2).sum();
+    eprintln!(
+        "edge load: {total} requests over {} URLs, concurrency 64: {:.0} req/s, {:.1} MB/s, p50 {:.1} ms, p99 {:.1} ms, errors {errors}",
+        urls.len(),
+        total as f64 / wall,
+        bytes as f64 / wall / 1e6,
+        lat[lat.len() / 2],
+        lat[lat.len() * 99 / 100]
+    );
+    assert_eq!(errors, 0);
+    env.t.cleanup().await;
+}
+
+fn dir_bytes(p: &std::path::Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(p) else { return 0 };
+    rd.flatten()
+        .map(|e| {
+            let m = e.metadata().unwrap();
+            if m.is_dir() { dir_bytes(&e.path()) } else { m.len() }
+        })
+        .sum()
+}
+
+/// E2 (spec: "How long does on-demand rung materialization take? 1 h source, 1080p
+/// rung, 16 parallel chunks; rung committed within 5 min") and the lazy policy's
+/// write-back ("about 1.8 GB per source hour"). Real pipeline, production chunking.
+/// Run pinned to 8 logical processors (one c7i.2xlarge, per E3):
+///
+/// ```text
+/// set TESSERA_E2_SOURCE=D:\tessera-media\e1\src\tears_of_steel_1080p.mov
+/// set TESSERA_E2_WORK=D:\tessera-media\e2
+/// start /affinity FF /wait /b <api test exe> e2_lazy_materialization --ignored --nocapture
+/// ```
+struct E2Setup {
+    work: std::path::PathBuf,
+    name: String,
+    parallel: usize,
+    preset: String,
+}
+
+/// Read the E2 settings and link the source into a fresh work folder.
+fn e2_prepare() -> Option<(E2Setup, MediaConfig)> {
+    let Ok(source) = std::env::var("TESSERA_E2_SOURCE") else {
+        eprintln!("SKIPPED: set TESSERA_E2_SOURCE");
+        return None;
+    };
+    let parallel: usize = std::env::var("TESSERA_E2_PARALLEL").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let preset = std::env::var("TESSERA_E2_PRESET").unwrap_or_else(|_| "faster".into());
+    let work = std::path::PathBuf::from(std::env::var("TESSERA_E2_WORK").unwrap_or_else(|_| "D:/tessera-media/e2".into()))
+        .join(format!("run-{}", time::OffsetDateTime::now_utc().unix_timestamp()));
+    std::fs::create_dir_all(work.join("in")).unwrap();
+    let name = std::path::Path::new(&source).file_name().unwrap().to_string_lossy().into_owned();
+    let linked = work.join("in").join(&name);
+    if std::fs::hard_link(&source, &linked).is_err() {
+        std::fs::copy(&source, &linked).unwrap();
+    }
+    let mut media = MediaConfig::default();
+    media.scratch_dir = work.join("scratch");
+    media.chunk_parallelism = parallel;
+    media.ladder_preset = preset.clone();
+    Some((E2Setup { work, name, parallel, preset }, media))
+}
+
+#[tokio::test]
+#[ignore = "experiment: needs TESSERA_E2_SOURCE (a long 1080p source) and several minutes"]
+async fn e2_lazy_materialization() {
+    let Some((setup, media)) = e2_prepare() else { return };
+    let Some((env, _, _)) = Env::build_with(true, Mode::Inline, media).await else { return };
+    e2_measure(&env, &setup, 1, "inline: chunks in one worker process").await;
+    env.t.cleanup().await;
+}
+
+/// E2 with chunk fan-out: `TESSERA_E2_WORKERS` lists CPU affinity masks (hex), one
+/// `tessera-worker` process per mask, each with one encode slot (`--features temporal`,
+/// a Temporal dev server, and a release `tessera-worker` built).
+#[cfg(feature = "temporal")]
+#[tokio::test]
+#[ignore = "experiment: needs TESSERA_E2_SOURCE, TESSERA_E2_WORKERS and Temporal"]
+async fn e2_fanout_materialization() {
+    let Some((setup, media)) = e2_prepare() else { return };
+    let masks: Vec<String> = std::env::var("TESSERA_E2_WORKERS")
+        .unwrap_or_else(|_| "FF00,00FF".into())
+        .split(',')
+        .map(str::to_string)
+        .collect();
+    let url: url::Url = "http://127.0.0.1:7233".parse().unwrap();
+    let queue = format!("tessera-e2-{}", tessera_core::ids::random_hex(6));
+    let starter = tessera_workflow::temporal::Starter::connect(url.clone(), "default", &queue).await.expect("Temporal");
+    let Some((env, _, _)) = Env::build_with(true, Mode::Temporal(starter), media).await else { return };
+    // Next to this test binary: <target>/<profile>/deps/api-*.exe.
+    let exe = std::env::current_exe().unwrap();
+    let worker_exe = exe.parent().unwrap().parent().unwrap().join("tessera-worker.exe");
+    assert!(worker_exe.exists(), "build it: cargo build --release -p tessera-workflow --features temporal --bin tessera-worker");
+    let mut procs = vec![];
+    for (i, mask) in masks.iter().enumerate() {
+        // `start /affinity` pins the worker; its ffmpeg children inherit the mask.
+        let child = std::process::Command::new("cmd")
+            .args(["/c", "start", "", "/affinity", mask, "/b", "/wait"])
+            .arg(&worker_exe)
+            .args(["--task-queue", &queue, "--chunk-parallelism", "1"])
+            .arg("--database-url")
+            .arg(format!("postgres://tessera_app@127.0.0.1:55432/{}", env.t.name))
+            .arg("--scratch-dir")
+            .arg(setup.work.join(format!("scratch-w{i}")))
+            .env("TESSERA_MASTER_KEY", &env.keys_b64)
+            .stdout(std::fs::File::create(setup.work.join(format!("worker-{i}.log"))).unwrap())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start tessera-worker");
+        procs.push(child);
+    }
+    e2_measure(&env, &setup, masks.len(), "temporal: one activity per chunk, one encode slot per worker").await;
+    for p in procs {
+        let _ = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &p.id().to_string()]).status();
+    }
+    env.t.cleanup().await;
+}
+
+async fn e2_measure(env: &Env, setup: &E2Setup, workers: usize, mode: &str) {
+    let E2Setup { work, name, parallel, preset } = setup;
+    let (work, parallel, preset) = (work.clone(), *parallel, preset.clone());
+    let t = env.tenant("e2").await;
+    let conn = env.active_fs_connection(&t, &work).await;
+    let started = Instant::now();
+    let (s, _, v) = env
+        .call(Some(&t), Method::POST, "/v1/assets",
+              Some(json!({"connection_id": conn, "path": format!("in/{name}"), "storage_policy": "lazy"})), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &id, &["committed"], 4 * 3600).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let ingest_s = started.elapsed().as_secs_f64();
+    let duration_s = v["duration_s"].as_f64().unwrap();
+    let rev = v["revisions"][0]["id"].as_str().unwrap().to_string();
+    let folder = work.join("tessera").join(&id).join(&rev);
+    let rung_bytes = |r: &str| dir_bytes(&folder.join("cmaf").join(r));
+    let lazy_bytes = dir_bytes(&folder);
+    eprintln!("ingest (lazy): {ingest_s:.0} s, {lazy_bytes} bytes, rungs {}", v["rungs_materialized"]);
+
+    // The first session that plays 720p asks for 1080p.
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let base = serve_edge(&env).await;
+    let (_, master) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    let line720 = master.lines().find(|l| l.contains("/hls/720p/media.m3u8")).unwrap().to_string();
+    let requested = Instant::now();
+    assert_eq!(http_text(&format!("{base}{line720}")).await.0, 200);
+    let v = env.until_rungs(&t, &id, &["360p", "720p", "1080p"], 4 * 3600).await;
+    let committed_s = requested.elapsed().as_secs_f64();
+    // When a new session first sees it (the edge caches a revision for up to 5 s).
+    let visible_s = loop {
+        let (_, m) = http_text(&format!("{base}/{pid}.m3u8")).await;
+        if m.contains("/hls/1080p/") {
+            break requested.elapsed().as_secs_f64();
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let job = v["revisions"][0]["jobs"].as_array().unwrap().iter().find(|j| j["kind"] == "materialize").unwrap().clone();
+    let chunk_s: Vec<f64> = job["detail"]["chunk_encode_s"].as_array().unwrap().iter().map(|c| c[1].as_f64().unwrap()).collect();
+    let job_s = job["detail"]["elapsed_s"].as_f64().unwrap();
+    eprintln!("1080p: committed {committed_s:.1} s after the request; job {job_s:.1} s; {} chunks", chunk_s.len());
+
+    // Two more sessions (three since the last commit) build the rest: the eager total.
+    let mut sessions = 0;
+    let v = loop {
+        if sessions < 3 {
+            assert_eq!(http_text(&format!("{base}/{pid}.m3u8")).await.0, 200);
+            sessions += 1;
+        }
+        let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+        if v["rungs_materialized"].as_array().is_some_and(|a| a.len() == 5) {
+            break v;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    assert_eq!(v["rungs_pending"], json!([]));
+    let all_bytes = dir_bytes(&folder);
+
+    let mut sorted = chunk_s.clone();
+    sorted.sort_by(f64::total_cmp);
+    let pct = |q: f64| sorted[((sorted.len() - 1) as f64 * q).round() as usize];
+    let chunk_media_s = 60.0;
+    let overhead_s = committed_s - chunk_s.iter().sum::<f64>() / (parallel * workers) as f64;
+    // E2's setup: a 1 h source in 60 s chunks over 16 parallel chunk encodes.
+    let waves = (3600.0_f64 / chunk_media_s / 16.0).ceil();
+    let projected_s = waves * pct(0.9) + overhead_s.max(0.0) * 3600.0 / duration_s;
+    let hour = duration_s / 3600.0;
+    let per_rung: serde_json::Map<String, Value> = ["240p", "360p", "480p", "720p", "1080p", "audio_128k"]
+        .iter()
+        .map(|r| (r.to_string(), json!(rung_bytes(r) as f64 / hour / 1e9)))
+        .collect();
+    let report = json!({
+        "source": name,
+        "mode": mode,
+        "workers": workers,
+        "chunk_workers": job["detail"]["chunk_workers"],
+        "duration_s": duration_s,
+        "preset": preset,
+        "chunk_parallelism": parallel,
+        "machine": "i7-13700HX pinned to 8 logical processors (4 P-cores): E3 measured this within 10% of a c7i.2xlarge",
+        "ingest_lazy_s": ingest_s,
+        "writeback_gb_per_source_hour": {
+            "lazy_initial": lazy_bytes as f64 / hour / 1e9,
+            "all_rungs": all_bytes as f64 / hour / 1e9,
+            "saving": 1.0 - lazy_bytes as f64 / all_bytes as f64,
+            "per_rung": per_rung,
+        },
+        "materialize_1080p": {
+            "request_to_commit_s": committed_s,
+            "request_to_new_session_s": visible_s,
+            "job_elapsed_s": job_s,
+            "chunks": chunk_s.len(),
+            "chunk_encode_s": {"min": sorted[0], "median": pct(0.5), "p90": pct(0.9), "max": sorted[sorted.len() - 1]},
+            "realtime_factor": duration_s / committed_s,
+            "overhead_s": overhead_s,
+        },
+        "e2_projection": {
+            "setup": "1 h source, 60 chunks, 16 parallel chunk encodes on 8 vCPU each",
+            "waves": waves,
+            "projected_s": projected_s,
+            "target_s": 300,
+            "pass": projected_s <= 300.0,
+            "this_setup_projected_s": 3600.0 / (duration_s / committed_s),
+        },
+    });
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../experiments/E2-materialization/results");
+    std::fs::create_dir_all(&out).unwrap();
+    let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
+    std::fs::write(out.join(format!("e2-{stamp}.json")), serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
 }

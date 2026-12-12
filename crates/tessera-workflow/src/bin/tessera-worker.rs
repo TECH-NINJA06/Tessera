@@ -21,6 +21,15 @@ struct Args {
     temporal_url: url::Url,
     #[arg(long, env = "TESSERA_TEMPORAL_NAMESPACE", default_value = "default")]
     namespace: String,
+    #[arg(long, env = "TESSERA_TEMPORAL_TASK_QUEUE", default_value = temporal::TASK_QUEUE)]
+    task_queue: String,
+    /// D1 scratch for encodes.
+    #[arg(long, env = "TESSERA_SCRATCH_DIR")]
+    scratch_dir: Option<std::path::PathBuf>,
+    #[arg(long, env = "TESSERA_FFMPEG", default_value = "ffmpeg")]
+    ffmpeg: String,
+    #[arg(long, env = "TESSERA_CHUNK_PARALLELISM", default_value_t = 2)]
+    chunk_parallelism: usize,
     #[arg(long, env = "TESSERA_DATABASE_URL", default_value = "postgres://tessera_app@127.0.0.1:55432/tessera")]
     database_url: String,
     #[arg(long, env = "TESSERA_FFPROBE", default_value = "ffprobe")]
@@ -38,10 +47,9 @@ fn main() -> anyhow::Result<()> {
         }
     }
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info,sqlx=warn".into()),
-        )
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            tessera_connector::log_filter("info,sqlx=warn"),
+        ))
         .init();
     let args = Args::parse();
     tokio::runtime::Builder::new_multi_thread()
@@ -57,14 +65,21 @@ fn main() -> anyhow::Result<()> {
                     ..Default::default()
                 },
                 proxy: ProxyConfig::default(),
-                media: tessera_workflow::MediaConfig::default(),
+                media: tessera_workflow::MediaConfig {
+                    ffmpeg: args.ffmpeg,
+                    scratch_dir: args
+                        .scratch_dir
+                        .unwrap_or_else(|| tessera_workflow::MediaConfig::default().scratch_dir),
+                    chunk_parallelism: args.chunk_parallelism,
+                    ..Default::default()
+                },
                 worker_id: format!(
                     "{}-{}",
                     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "worker".into()),
                     std::process::id()
                 ),
             });
-            tracing::info!(temporal = %args.temporal_url, queue = temporal::TASK_QUEUE, "worker starting");
-            temporal::run_worker(deps, args.temporal_url, &args.namespace).await
+            tracing::info!(temporal = %args.temporal_url, queue = %args.task_queue, "worker starting");
+            temporal::run_worker(deps, args.temporal_url, &args.namespace, &args.task_queue).await
         })
 }

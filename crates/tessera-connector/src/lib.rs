@@ -23,3 +23,16 @@ pub use connection::{Connection, ConnectorError, IoStatsSnapshot};
 pub use verify::{ObjectRecord, verify_object};
 
 pub use opendal;
+
+/// Log directives every Tessera binary appends to its filter, whatever `RUST_LOG`
+/// says. OpenDAL's request signer (reqsign) prints its credential provider,
+/// including static access keys, at DEBUG; found by the log-scan test.
+pub const QUIET_SECRET_LOGGERS: &str =
+    "reqsign=warn,reqsign_core=warn,reqsign_aws_v4=warn,reqsign_google=warn,reqsign_azure_storage=warn";
+
+/// The log filter for a binary: the operator's (or `default`), then the pinned
+/// directives above, which win for those targets.
+pub fn log_filter(default: &str) -> String {
+    let user = std::env::var("RUST_LOG").unwrap_or_else(|_| default.to_string());
+    format!("{user},{QUIET_SECRET_LOGGERS}")
+}

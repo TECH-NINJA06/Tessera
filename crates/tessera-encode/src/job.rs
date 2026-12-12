@@ -25,6 +25,8 @@ pub struct Source {
     /// From the probe (`MediaInfo::demuxer`).
     pub demuxer: String,
     pub video_stream: Option<u32>,
+    /// HDR transfer to tone-map from (EC-M04): `smpte2084` (PQ) or `arib-std-b67` (HLG).
+    pub hdr_transfer: Option<String>,
 }
 
 /// The output frame grid shared by every rung.
@@ -55,6 +57,18 @@ pub struct AudioOut {
     pub offset_s: f64,
     pub path: String,
 }
+
+/// A text subtitle stream extracted to WebVTT (EC-M08).
+#[derive(Debug, Clone)]
+pub struct CaptionOut {
+    pub stream_index: u32,
+    /// Video start time: subtitles move by the same amount as the video timeline.
+    pub offset_s: f64,
+    pub path: String,
+}
+
+/// Subtitle codecs that convert to WebVTT (bitmap formats do not).
+pub const TEXT_SUBTITLE_CODECS: &[&str] = &["mov_text", "subrip", "srt", "webvtt", "ass", "ssa", "text"];
 
 #[derive(Debug, Clone)]
 pub struct Thumbs {
@@ -141,6 +155,13 @@ fn video_output(
         format!("expr:eq(mod(n+{off},{}),0)", grid.gop_frames),
         s("-x264-params"),
         format!("open-gop=0:vbv-init={}", x.vbv_init),
+        // SDR output, tagged: HDR sources are tone-mapped before this.
+        s("-color_primaries"),
+        s("bt709"),
+        s("-color_trc"),
+        s("bt709"),
+        s("-colorspace"),
+        s("bt709"),
         s("-f"),
         s("mp4"),
         s("-movflags"),
@@ -202,22 +223,42 @@ fn fps_filter(fps: Rational) -> String {
     format!("fps=fps={}/{}", fps.num, fps.den)
 }
 
+/// The decode chain shared by every output: CFR timeline, then HDR to SDR
+/// (BT.2020 PQ/HLG -> linear -> Hable tone curve -> BT.709) when needed.
+fn decode_chain(src: &Source, fps: Rational) -> String {
+    let mut c = format!("setpts=PTS-STARTPTS,{}", fps_filter(fps));
+    if let Some(tin) = &src.hdr_transfer {
+        c.push_str(&format!(
+            ",zscale=tin={tin}:min=bt2020nc:pin=bt2020:t=linear:npl=100,format=gbrpf32le,\
+             zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
+        ));
+    }
+    c
+}
+
+fn caption_output(c: &CaptionOut) -> Vec<String> {
+    let mut a = vec![s("-map"), format!("0:{}", c.stream_index), s("-vn"), s("-an"), s("-dn")];
+    if c.offset_s.abs() > 0.001 {
+        a.extend([s("-output_ts_offset"), format!("{:.6}", -c.offset_s)]);
+    }
+    a.extend([s("-c:s"), s("webvtt"), s("-f"), s("webvtt"), c.path.clone()]);
+    a
+}
+
 /// The fast-start pass. `video` is `None` for audio-only sources (EC-M05).
 pub fn fast_start_args(
     src: &Source,
     grid: &Grid,
     video: Option<&VideoOut>,
     audio: &[AudioOut],
+    captions: &[CaptionOut],
     thumbs: Option<&Thumbs>,
     x: &X264Settings,
 ) -> Vec<String> {
     let mut a = input_args(src, vec![]);
     if let (Some(v), Some(vi)) = (video, src.video_stream) {
         let branches = if thumbs.is_some() { 3 } else { 1 };
-        let mut graph = format!(
-            "[0:{vi}]setpts=PTS-STARTPTS,{}",
-            fps_filter(grid.fps)
-        );
+        let mut graph = format!("[0:{vi}]{}", decode_chain(src, grid.fps));
         if branches > 1 {
             graph.push_str(",split=3[fv][fp][fs];");
         } else {
@@ -264,6 +305,9 @@ pub fn fast_start_args(
     for o in audio {
         a.extend(audio_output(o));
     }
+    for c in captions {
+        a.extend(caption_output(c));
+    }
     a
 }
 
@@ -281,7 +325,7 @@ pub fn ladder_chunk_args(
     let mut a = input_args(src, seek);
     let vi = src.video_stream.unwrap_or(0);
     let n = outputs.len();
-    let mut graph = format!("[0:{vi}]setpts=PTS-STARTPTS,{}", fps_filter(grid.fps));
+    let mut graph = format!("[0:{vi}]{}", decode_chain(src, grid.fps));
     if n == 1 {
         graph.push_str("[s0];");
     } else {
@@ -348,6 +392,7 @@ mod tests {
             input_options: vec!["-reconnect".into(), "1".into()],
             demuxer: "mov".into(),
             video_stream: Some(0),
+            hdr_transfer: None,
         }
     }
 
@@ -373,6 +418,10 @@ mod tests {
         assert!(before.windows(2).any(|w| w[0] == "-ss"));
         assert!(a.iter().any(|x| x == "expr:eq(mod(n+13,50),0)"), "{a:?}");
         assert!(a.iter().any(|x| x.contains("negative_cts_offsets")));
+        let hdr = Source { hdr_transfer: Some("smpte2084".into()), ..src() };
+        let a = ladder_chunk_args(&hdr, &grid(), 0, 100, &[VideoOut { width: 640, height: 360, cap_kbps: 800, path: "o.mp4".into() }], &X264Settings::default());
+        let g = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
+        assert!(g.contains("zscale=tin=smpte2084") && g.contains("tonemap=tonemap=hable"), "{g}");
     }
 
     #[test]
@@ -384,13 +433,15 @@ mod tests {
         };
         let audio = [AudioOut { stream_index: 1, bitrate_kbps: 128, channels: 2, offset_s: 0.04, path: "a.mp4".into() }];
         let v = VideoOut { width: 640, height: 360, cap_kbps: 800, path: "v.mp4".into() };
-        let a = fast_start_args(&src(), &grid(), Some(&v), &audio, Some(&thumbs), &X264Settings::default());
+        let cc = [CaptionOut { stream_index: 2, offset_s: 0.0, path: "cc.vtt".into() }];
+        let a = fast_start_args(&src(), &grid(), Some(&v), &audio, &cc, Some(&thumbs), &X264Settings::default());
+        assert!(a.windows(2).any(|w| w == ["-map", "0:2"]) && a.iter().any(|x| x == "webvtt"));
         let g = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
         assert!(g.starts_with("[0:0]setpts=PTS-STARTPTS,fps=fps=25/1,split=3[fv][fp][fs];"), "{g}");
         assert!(g.contains("tile=10x10[sprite]"));
         assert!(a.iter().any(|x| x.contains("adelay=delays=40:all=1")));
         // Audio-only.
-        let a = fast_start_args(&Source { video_stream: None, ..src() }, &grid(), None, &audio, None, &X264Settings::default());
+        let a = fast_start_args(&Source { video_stream: None, ..src() }, &grid(), None, &audio, &[], None, &X264Settings::default());
         assert!(!a.iter().any(|x| x == "-filter_complex"));
     }
 }

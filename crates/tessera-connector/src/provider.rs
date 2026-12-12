@@ -262,6 +262,47 @@ pub fn check_endpoint(e: &str, dev_mode: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_private(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Resolve a custom endpoint's host and refuse private, loopback and link-local
+/// addresses (SSRF: a tenant must not point Tessera at internal services). Run at
+/// creation and before every verification, so a name re-pointed later is caught
+/// at the next check.
+pub async fn check_endpoint_resolves(endpoint: &str) -> Result<(), String> {
+    let url = url::Url::parse(endpoint).map_err(|_| "not a valid URL".to_string())?;
+    let host = url.host_str().ok_or("has no host")?.trim_start_matches('[').trim_end_matches(']').to_string();
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("does not resolve ({e})"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err("does not resolve".into());
+    }
+    if let Some(a) = addrs.iter().find(|a| is_private(a.ip())) {
+        return Err(format!("resolves to a private address ({})", a.ip()));
+    }
+    Ok(())
+}
+
 /// The OpenDAL option map. Object stores are rooted at the bucket root: sources
 /// can live anywhere in the bucket, and Tessera writes only under its root prefix.
 pub fn opendal_options(
@@ -515,6 +556,13 @@ mod tests {
             assert!(check_endpoint(bad, false).is_err(), "{bad}");
         }
         assert!(check_endpoint("http://127.0.0.1:9100", true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn hostnames_resolving_privately_are_refused() {
+        let e = check_endpoint_resolves("https://localhost:9000").await.unwrap_err();
+        assert!(e.contains("private"), "{e}");
+        assert!(check_endpoint_resolves("https://no-such-host.invalid").await.is_err());
     }
 
     #[test]

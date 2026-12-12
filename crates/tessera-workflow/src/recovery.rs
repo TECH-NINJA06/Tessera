@@ -38,6 +38,22 @@ pub async fn in_flight(db: &Db) -> Result<Vec<AssetJob>, tessera_db::sqlx::Error
         .collect())
 }
 
+/// Rung jobs (materialize, demote) queued or running, across tenants.
+pub async fn rung_jobs_in_flight(db: &Db) -> Result<Vec<crate::RungJob>, tessera_db::sqlx::Error> {
+    let mut conn = db.pool().acquire().await?;
+    Ok(tessera_db::demand::rung_jobs_in_flight(&mut conn)
+        .await?
+        .into_iter()
+        .map(|(tenant_id, asset_id, revision_id, job_id)| crate::RungJob {
+            tenant_id,
+            asset_id,
+            revision_id,
+            job_id,
+            chunk_queue: None,
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FoundCommit {
     pub asset_id: Uuid,

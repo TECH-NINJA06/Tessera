@@ -79,6 +79,10 @@ struct RunArgs {
     /// Rung whose VMAF is reported per preset (quality side of the speed trade-off).
     #[arg(long, default_value = "720p")]
     vmaf_rung: String,
+    /// Skip the VMAF pass (quality per preset does not depend on the hardware; the
+    /// cloud confirmation run measures speed and cost only).
+    #[arg(long)]
+    skip_vmaf: bool,
 }
 
 fn s(v: &str) -> String {
@@ -124,8 +128,13 @@ fn pin_to(n: usize) -> anyhow::Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = n;
-        anyhow::bail!("CPU pinning is implemented for Windows only; on Linux run under `taskset`")
+        // On a cloud instance the run uses the whole machine: nothing to pin.
+        let all = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0);
+        anyhow::ensure!(
+            n >= all,
+            "CPU pinning is implemented for Windows only; on Linux use an instance with {n} vCPUs (this one has {all}) or run under `taskset`"
+        );
+        Ok(())
     }
 }
 
@@ -411,7 +420,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or(24),
     )?;
     let mut quality = vec![];
-    for preset in &args.presets {
+    for preset in args.presets.iter().filter(|_| !args.skip_vmaf) {
         let mut scores = vec![];
         for clip in &clips {
             let f = args

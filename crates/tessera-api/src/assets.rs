@@ -3,7 +3,8 @@
 //! revisions, rungs materialized, durations, errors").
 //!
 //! Registering creates the asset and its first revision (`pending`) and starts the
-//! revision's job graph. Phase 1 week 6 runs the probe; later steps follow.
+//! revision's job graph. The storage policy decides which rungs are written at
+//! ingest (spec: "Storage policies"); `POST /v1/assets/{id}/rungs` forces others.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -11,7 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tessera_core::{ConnectionState, RevisionState, StoragePolicy, ids};
+use tessera_core::{ConnectionState, JobKind, RevisionState, StoragePolicy, Tier, ids};
 use tessera_db::assets::{self, AssetRow, NewAsset};
 use tessera_db::revisions::{self, RevisionRow};
 use tessera_db::{Tx, connections, jobs};
@@ -36,6 +37,15 @@ pub struct CreateAsset {
     /// Rung names; default: the five default rungs.
     #[serde(default)]
     pub rungs: Option<Vec<String>>,
+    /// Lazy and archive: demote rungs built on demand once idle this many days.
+    #[serde(default)]
+    pub demote_after_days: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddRungs {
+    pub rungs: Vec<String>,
 }
 
 /// Normalize a source path: no leading slash, no empty or dot segments.
@@ -125,6 +135,9 @@ fn asset_view(a: &AssetRow, current: Option<&RevisionRow>) -> Value {
         "connection_id": a.connection_id,
         "path": a.source_path,
         "storage_policy": a.storage_policy,
+        "demote_after_days": a.demote_after_days,
+        "rungs_materialized": current.map(|r| &r.rungs_materialized),
+        "rungs_pending": current.map(|r| crate::demand::pending_rungs(a, r)).unwrap_or_default(),
         "state": current.map(|r| r.state.as_str()),
         "current_revision_id": a.current_revision_id,
         "duration_s": metadata.and_then(|m| m.get("duration_s")),
@@ -171,12 +184,13 @@ pub async fn create(
         errs.push(FieldError::new("path", m));
         String::new()
     });
-    let policy = req.storage_policy.unwrap_or(StoragePolicy::Eager);
-    if policy != StoragePolicy::Eager {
-        errs.push(FieldError::new(
-            "storage_policy",
-            "only \"eager\" is available yet (lazy and archive arrive in Phase 2)",
-        ));
+    if let Some(d) = req.demote_after_days {
+        if !(1..=3650).contains(&d) {
+            errs.push(FieldError::new("demote_after_days", "must be 1-3650"));
+        }
+        if req.storage_policy == Some(StoragePolicy::Eager) {
+            errs.push(FieldError::new("demote_after_days", "applies to lazy and archive assets only"));
+        }
     }
     let spec = ladder_spec(req.rungs.as_deref()).unwrap_or_else(|e| {
         errs.push(e);
@@ -186,7 +200,8 @@ pub async fn create(
         return Err(Problem::invalid("asset.invalid", errs));
     }
 
-    let (asset, rev) = register(&state, tenant, req.connection_id, &path, policy, &spec).await?;
+    let (asset, rev) =
+        register(&state, tenant, req.connection_id, &path, req.storage_policy, req.demote_after_days, &spec).await?;
     let asset_id = asset.id;
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&format!("/v1/assets/{asset_id}")) {
@@ -214,13 +229,15 @@ pub fn default_ladder_spec() -> Value {
 }
 
 /// Create an asset and its first revision on an active connection and start the
-/// revision's job graph.
+/// revision's job graph. `policy: None` takes the spec default for the connection's
+/// tier (lazy on object stores, eager on drives and local disks).
 pub async fn register(
     state: &AppState,
     tenant: Uuid,
     connection_id: Uuid,
     path: &str,
-    policy: StoragePolicy,
+    policy: Option<StoragePolicy>,
+    demote_after_days: Option<i32>,
     spec: &Value,
 ) -> Result<(AssetRow, RevisionRow), Problem> {
     let orchestrator = engine(state)?;
@@ -244,8 +261,10 @@ pub async fn register(
             conn.state
         )));
     }
+    let tier: Tier = conn.tier.parse().unwrap_or(Tier::A);
+    let policy = policy.unwrap_or_else(|| StoragePolicy::default_for(tier));
     let (asset_id, revision_id) = (ids::new_id(), ids::new_id());
-    let asset = assets::insert(
+    let mut asset = assets::insert(
         &mut tx,
         &NewAsset {
             id: asset_id,
@@ -257,6 +276,10 @@ pub async fn register(
         },
     )
     .await?;
+    if policy != StoragePolicy::Eager && demote_after_days.is_some() {
+        assets::set_demote_after_days(&mut tx, tenant, asset_id, demote_after_days).await?;
+        asset.demote_after_days = demote_after_days;
+    }
     let rev = revisions::insert(&mut tx, revision_id, tenant, asset_id, spec).await?;
     assets::set_current_revision(&mut tx, tenant, asset_id, revision_id).await?;
     tx.commit().await?;
@@ -344,6 +367,82 @@ pub async fn check_source(
     tx.commit().await?;
     start_graph(&state, &orchestrator, tenant, id, revision_id).await?;
     Ok(Json(json!({"changed": true, "revision_id": rev.id, "state": rev.state, "in_progress": true})))
+}
+
+/// `POST /v1/assets/{id}/rungs`: "Force materialization of named rungs" on the
+/// current, committed revision, whatever its storage policy.
+pub async fn add_rungs(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+    ApiJson(req): ApiJson<AddRungs>,
+) -> Result<impl IntoResponse, Problem> {
+    let tenant = auth.tenant_id;
+    let id = path_id(&id, "asset")?;
+    engine(&state)?;
+    if req.rungs.is_empty() || req.rungs.len() > 7 {
+        return Err(Problem::invalid("rungs.invalid", vec![FieldError::new("rungs", "name 1-7 rungs")]));
+    }
+    if let Some(bad) = req.rungs.iter().find(|r| ladder::by_name(r).is_none()) {
+        return Err(Problem::invalid("rungs.invalid", vec![FieldError::new("rungs", format!("unknown rung {bad:?}"))]));
+    }
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let asset = assets::get(&mut tx, tenant, id)
+        .await?
+        .ok_or_else(|| Problem::not_found("asset"))?;
+    let rev = match asset.current_revision_id {
+        Some(r) => revisions::get(&mut tx, tenant, r).await?,
+        None => None,
+    };
+    tx.commit().await?;
+    let rev = rev
+        .filter(|r| r.state() == Some(RevisionState::Committed))
+        .ok_or_else(|| {
+            Problem::new(StatusCode::CONFLICT, "asset.not_ready", "Asset not ready")
+                .detail("rungs can be added once the asset's revision is committed")
+        })?;
+    // Rungs that would upscale the source are refused, not silently skipped.
+    let info: Option<tessera_encode::probe::MediaInfo> =
+        asset.metadata.as_ref().and_then(|m| serde_json::from_value(m.0.clone()).ok());
+    let buildable = info
+        .as_ref()
+        .map(|i| tessera_workflow::media::pending_rungs(i, &req.rungs, &[]))
+        .unwrap_or_default();
+    let too_tall: Vec<&String> = req
+        .rungs
+        .iter()
+        .filter(|r| !buildable.contains(r) && r.as_str() != tessera_workflow::media::FAST_START_RUNG)
+        .collect();
+    if !too_tall.is_empty() {
+        return Err(Problem::invalid(
+            "rungs.invalid",
+            vec![FieldError::new("rungs", format!("{too_tall:?} would exceed the source's resolution"))],
+        ));
+    }
+    let missing: Vec<String> = buildable.into_iter().filter(|r| !rev.rungs_materialized.contains(r)).collect();
+    if missing.is_empty() {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({"asset_id": id, "revision_id": rev.id, "state": "materialized", "rungs": req.rungs})),
+        ));
+    }
+    match crate::demand::trigger(&state, tenant, id, rev.id, JobKind::Materialize, &missing, "forced").await? {
+        crate::demand::Triggered::Started { job_id, rungs } => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"asset_id": id, "revision_id": rev.id, "job_id": job_id, "state": "queued", "rungs": rungs})),
+        )),
+        crate::demand::Triggered::Busy { job_id } => Err(Problem::new(
+            StatusCode::CONFLICT,
+            "rungs.busy",
+            "Rung job in progress",
+        )
+        .detail("another materialization or demotion is running on this revision; retry when it finishes")
+        .with("job_id", job_id.to_string())),
+        crate::demand::Triggered::Nothing => Ok((
+            StatusCode::OK,
+            Json(json!({"asset_id": id, "revision_id": rev.id, "state": "materialized", "rungs": req.rungs})),
+        )),
+    }
 }
 
 pub async fn get(

@@ -40,6 +40,10 @@ zeroize.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+tessera-connector.workspace = true
+tracing-subscriber.workspace = true
+time.workspace = true
+url.workspace = true
 tessera-tokens = { path = "../tessera-tokens" }
 reqwest.workspace = true
 tessera-packager = { path = "../tessera-packager" }

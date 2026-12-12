@@ -16,6 +16,9 @@
 //! session started on, valid until the viewer token's expiry plus the asset's
 //! duration (a session started just before expiry can finish). Segment objects
 //! are immutable and cacheable; rewritten playlists are not.
+//!
+//! Lazy and archive assets: sessions and rung plays feed the demand counters
+//! ([`crate::demand`]) that materialize rungs.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,7 +32,7 @@ use axum::routing::get;
 use tessera_connector::{Connection, ConnectorError};
 use tessera_core::RevisionState;
 use tessera_db::{assets, connections, playback, revisions};
-use tessera_tokens::{TokenError, check_derived, derive, resolve, rewrite_playlist};
+use tessera_tokens::{TokenError, check_derived_full, derive, resolve, rewrite_playlist};
 use uuid::Uuid;
 
 use crate::problem::Problem;
@@ -43,6 +46,49 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// Short-lived cache of resolved playback ids and checked revisions.
+#[derive(Default)]
+pub struct EdgeCache {
+    targets: std::sync::Mutex<HashMap<String, (std::time::Instant, Arc<Target>)>>,
+    revisions: std::sync::Mutex<HashMap<(String, Uuid), std::time::Instant>>,
+    /// Last time this node recorded a play of (revision, rung).
+    pub plays: std::sync::Mutex<HashMap<(Uuid, String), std::time::Instant>>,
+}
+
+impl EdgeCache {
+    fn target(&self, pid: &str) -> Option<Arc<Target>> {
+        let m = self.targets.lock().unwrap();
+        m.get(pid).filter(|(at, _)| at.elapsed() < TARGET_TTL).map(|(_, t)| t.clone())
+    }
+
+    fn put_target(&self, pid: &str, t: Arc<Target>) {
+        let mut m = self.targets.lock().unwrap();
+        if m.len() > 100_000 {
+            m.clear();
+        }
+        m.insert(pid.to_string(), (std::time::Instant::now(), t));
+    }
+
+    fn revision_ok(&self, pid: &str, rev: Uuid) -> bool {
+        let m = self.revisions.lock().unwrap();
+        m.get(&(pid.to_string(), rev)).is_some_and(|at| at.elapsed() < TARGET_TTL)
+    }
+
+    fn put_revision(&self, pid: &str, rev: Uuid) {
+        let mut m = self.revisions.lock().unwrap();
+        if m.len() > 100_000 {
+            m.clear();
+        }
+        m.insert((pid.to_string(), rev), std::time::Instant::now());
+    }
+
+    /// Forget everything (a playback id was disabled or an asset deleted).
+    pub fn invalidate(&self) {
+        self.targets.lock().unwrap().clear();
+        self.revisions.lock().unwrap().clear();
+    }
+}
+
 fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
@@ -51,7 +97,8 @@ fn forbidden(e: TokenError) -> Problem {
     Problem::new(StatusCode::FORBIDDEN, e.code(), "Playback not allowed").detail(e.to_string())
 }
 
-struct Target {
+#[derive(Clone)]
+pub struct Target {
     tenant: Uuid,
     asset: Uuid,
     signed: bool,
@@ -60,12 +107,29 @@ struct Target {
     root: String,
     conn: Arc<Connection>,
     duration_s: f64,
+    bucket: Option<String>,
+    /// Rungs the current revision can still build (lazy and archive).
+    pending: Option<Arc<crate::demand::Pending>>,
 }
 
-async fn target(state: &AppState, pid: &str) -> Result<Target, Problem> {
+/// How long a resolved playback id (and a checked revision) is reused. The API
+/// invalidates entries at once when it disables an id or deletes an asset; other
+/// edge nodes see the change within this window.
+pub const TARGET_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn target(state: &AppState, pid: &str) -> Result<Arc<Target>, Problem> {
     if pid.len() > 64 || !pid.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return Err(Problem::not_found("playback ID"));
     }
+    if let Some(t) = state.edge_cache.target(pid) {
+        return Ok(t);
+    }
+    let t = Arc::new(resolve_target(state, pid).await?);
+    state.edge_cache.put_target(pid, t.clone());
+    Ok(t)
+}
+
+async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> {
     let mut c = state.db.pool().acquire().await?;
     let found = playback::lookup(&mut c, pid).await?;
     drop(c);
@@ -99,12 +163,15 @@ async fn target(state: &AppState, pid: &str) -> Result<Target, Problem> {
         .as_ref()
         .and_then(|m| m.0["duration_s"].as_f64())
         .unwrap_or(0.0);
+    let pending = current.as_ref().and_then(|r| crate::demand::pending(&asset, r)).map(Arc::new);
     Ok(Target {
+        pending,
         tenant: p.tenant_id,
         asset: p.asset_id,
         signed: p.policy == "signed",
         origins: p.allowed_origins,
         current,
+        bucket: conn_row.options.0.get("bucket").and_then(|b| b.as_str()).map(str::to_string),
         root: conn_row.root,
         conn,
         duration_s,
@@ -148,6 +215,21 @@ async fn viewer(state: &AppState, t: &Target, pid: &str, token: Option<&String>,
         .ok_or_else(|| forbidden(TokenError::UnknownKey))?;
     let claims = tessera_tokens::verify(token, &key, pid, aud, now()).map_err(forbidden)?;
     Ok(claims.exp + tail)
+}
+
+/// Where a revision's media objects are fetched from, and with which token: the CDN
+/// when it fronts this asset's bucket, else this edge.
+fn media_base(state: &AppState, t: &Target, pid: &str, rev: Uuid, exp: i64, derived: &str) -> (String, String) {
+    match &state.config.cdn {
+        Some(cdn) if t.bucket.as_deref() == Some(cdn.bucket.as_str()) => {
+            let prefix = format!("{}/{}/{}", t.root, t.asset, rev);
+            (
+                format!("{}/{prefix}", cdn.base_url.trim_end_matches('/')),
+                tessera_tokens::cdn_token(&cdn.key, &format!("{prefix}/"), exp),
+            )
+        }
+        _ => (format!("/{pid}"), derived.to_string()),
+    }
 }
 
 fn playable(t: &Target) -> Result<Uuid, Problem> {
@@ -205,21 +287,22 @@ async fn read(t: &Target, revision: Uuid, path: &str) -> Result<Vec<u8>, Problem
     }
 }
 
-/// Rewrite the relative URIs of a DASH MPD (initialization/media templates).
+/// Rewrite the relative URIs of a DASH MPD: segment templates
+/// (`initialization`/`media` attributes) and `<BaseURL>` elements (captions).
 fn rewrite_mpd(text: &str, prefix: &str, token: &str) -> String {
     let mut out = String::with_capacity(text.len() + 512);
     let mut rest = text;
     loop {
-        let next = ["initialization=\"", "media=\""]
+        let next = [("initialization=\"", "\""), ("media=\"", "\""), ("<BaseURL>", "</BaseURL>")]
             .iter()
-            .filter_map(|a| rest.find(a).map(|i| (i, a.len())))
-            .min();
-        let Some((i, alen)) = next else {
+            .filter_map(|(open, close)| rest.find(open).map(|i| (i, open.len(), *close)))
+            .min_by_key(|(i, ..)| *i);
+        let Some((i, olen, close)) = next else {
             out.push_str(rest);
             return out;
         };
-        let v = i + alen;
-        let Some(end) = rest[v..].find('"') else {
+        let v = i + olen;
+        let Some(end) = rest[v..].find(close) else {
             out.push_str(rest);
             return out;
         };
@@ -247,6 +330,9 @@ async fn entry(
     let cors = cors(&t, &headers)?;
     let exp = viewer(&state, &t, &pid, q.get("token"), "v").await?;
     let rev = playable(&t)?;
+    if let Some(p) = t.pending.as_ref().filter(|p| p.revision == rev) {
+        crate::demand::on_session(&state, p.clone());
+    }
     let token = derive(&state.config.edge_key, &pid, rev, exp);
     let prefix = format!("/{pid}");
     let (path, body) = if kind == "hls" {
@@ -254,7 +340,8 @@ async fn entry(
         ("master.m3u8", rewrite_playlist(&text, "hls/master.m3u8", &prefix, &token))
     } else {
         let text = String::from_utf8_lossy(&read(&t, rev, "dash/manifest.mpd").await?).into_owned();
-        ("manifest.mpd", rewrite_mpd(&text, &prefix, &token))
+        let (base, media_token) = media_base(&state, &t, &pid, rev, exp, &token);
+        ("manifest.mpd", rewrite_mpd(&text, &base, &media_token))
     };
     state.meter_delivery(t.tenant, t.asset, body.len());
     Ok(respond(body.into_bytes(), path, false, cors))
@@ -278,33 +365,44 @@ async fn object(
             return Ok(respond(b, &path, false, cors));
         }
         let token = derive(&state.config.edge_key, &pid, rev, exp);
+        let (base, media_token) = media_base(&state, &t, &pid, rev, exp, &token);
         let vtt = String::from_utf8_lossy(&read(&t, rev, "thumbs/sprite.vtt").await?)
-            .replace("sprite_", &format!("/{pid}/thumbs/sprite_"))
-            .replace(".jpg#", &format!(".jpg?t={token}#"));
+            .replace("sprite_", &format!("{base}/thumbs/sprite_"))
+            .replace(".jpg#", &format!(".jpg?t={media_token}#"));
         state.meter_delivery(t.tenant, t.asset, vtt.len());
         return Ok(respond(vtt.into_bytes(), &path, false, cors));
     }
     let derived = q.get("t").ok_or_else(|| forbidden(TokenError::Malformed))?;
-    let rev = check_derived(&state.config.edge_key, &pid, derived, now()).map_err(forbidden)?;
-    let allowed = ["hls/", "cmaf/", "thumbs/", "dash/"].iter().any(|p| path.starts_with(p));
+    let (rev, exp) = check_derived_full(&state.config.edge_key, &pid, derived, now()).map_err(forbidden)?;
+    let allowed = ["hls/", "cmaf/", "thumbs/", "dash/", "captions/"].iter().any(|p| path.starts_with(p));
     if !allowed || resolve("", &path).as_deref() != Some(path.as_str()) {
         return Err(Problem::not_found("object"));
     }
     // The pinned revision must belong to this playback id's asset and be playable.
-    let mut tx = state.db.tenant_read_tx(t.tenant).await?;
-    let r = revisions::get(&mut tx, t.tenant, rev).await?;
-    tx.commit().await?;
-    let ok = r.is_some_and(|r| {
-        r.asset_id == t.asset
-            && (r.state().is_some_and(RevisionState::is_playable) || r.state == "superseded")
-    });
-    if !ok {
-        return Err(Problem::not_found("object"));
+    if !state.edge_cache.revision_ok(&pid, rev) {
+        let mut tx = state.db.tenant_read_tx(t.tenant).await?;
+        let r = revisions::get(&mut tx, t.tenant, rev).await?;
+        tx.commit().await?;
+        let ok = r.is_some_and(|r| {
+            r.asset_id == t.asset
+                && r.purged_at.is_none()
+                && (r.state().is_some_and(RevisionState::is_playable) || r.state == "superseded")
+        });
+        if !ok {
+            return Err(Problem::not_found("object"));
+        }
+        state.edge_cache.put_revision(&pid, rev);
     }
     let body = read(&t, rev, &path).await?;
+    if let Some(rung) = crate::demand::rung_of(&path) {
+        let pending = t.pending.clone().filter(|p| p.revision == rev);
+        crate::demand::on_rung_played(&state, t.tenant, rev, rung, pending);
+    }
     if path.ends_with(".m3u8") {
         let text = String::from_utf8_lossy(&body).into_owned();
-        let out = rewrite_playlist(&text, &path, &format!("/{pid}"), derived);
+        // Media and subtitle playlists list media objects: CDN or edge.
+        let (base, media_token) = media_base(&state, &t, &pid, rev, exp, derived);
+        let out = rewrite_playlist(&text, &path, &base, &media_token);
         state.meter_delivery(t.tenant, t.asset, out.len());
         return Ok(respond(out.into_bytes(), &path, false, cors));
     }
@@ -322,5 +420,7 @@ mod tests {
         let out = rewrite_mpd(mpd, "/p/X", "TOK");
         assert!(out.contains(r#"initialization="/p/X/cmaf/720p/init.mp4?t=TOK""#), "{out}");
         assert!(out.contains(r#"media="/p/X/cmaf/720p/seg_$Number%05d$.m4s?t=TOK""#), "{out}");
+        let cc = rewrite_mpd("<BaseURL>../captions/cc_fra_3.vtt</BaseURL>", "/p/X", "TOK");
+        assert_eq!(cc, "<BaseURL>/p/X/captions/cc_fra_3.vtt?t=TOK</BaseURL>");
     }
 }

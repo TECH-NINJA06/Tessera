@@ -29,6 +29,18 @@ pub struct ApiConfig {
     pub edge_key: Vec<u8>,
     /// Public base URL of the playback edge (for URLs in API responses).
     pub edge_base_url: Option<String>,
+    /// CDN in front of one bucket (Phase 1 direct-origin delivery).
+    pub cdn: Option<CdnConfig>,
+}
+
+/// A CloudFront distribution in front of `bucket` (deploy/cdn): media objects of
+/// assets in that bucket are served through it with CDN tokens.
+#[derive(Debug, Clone)]
+pub struct CdnConfig {
+    /// `https://dxxxx.cloudfront.net`
+    pub base_url: String,
+    pub key: Vec<u8>,
+    pub bucket: String,
 }
 
 impl Default for ApiConfig {
@@ -39,6 +51,7 @@ impl Default for ApiConfig {
             max_concurrent_verifications: 4,
             edge_key: tessera_core::ids::random_token(32).into_bytes(),
             edge_base_url: None,
+            cdn: None,
         }
     }
 }
@@ -62,6 +75,7 @@ pub struct Inner {
     pub(crate) upload_sessions: crate::uploads::Sessions,
     /// Delivery usage not yet written: (tenant, asset) -> (bytes, requests).
     delivery: Mutex<HashMap<(Uuid, Uuid), (f64, f64)>>,
+    pub(crate) edge_cache: crate::edge::EdgeCache,
 }
 
 impl Deref for AppState {
@@ -88,6 +102,7 @@ impl AppState {
             key_touched: Mutex::new(HashMap::new()),
             upload_sessions: Mutex::new(HashMap::new()),
             delivery: Mutex::new(HashMap::new()),
+            edge_cache: Default::default(),
         }))
     }
 

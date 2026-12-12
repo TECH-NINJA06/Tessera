@@ -167,6 +167,16 @@ pub fn derive(edge_key: &[u8], playback_id: &str, revision: Uuid, exp: i64) -> S
 
 /// Check a derived token; returns the revision it is pinned to.
 pub fn check_derived(edge_key: &[u8], playback_id: &str, token: &str, now: i64) -> Result<Uuid, TokenError> {
+    check_derived_full(edge_key, playback_id, token, now).map(|(r, _)| r)
+}
+
+/// Check a derived token; returns its revision and expiry.
+pub fn check_derived_full(
+    edge_key: &[u8],
+    playback_id: &str,
+    token: &str,
+    now: i64,
+) -> Result<(Uuid, i64), TokenError> {
     let mut parts = token.split('.');
     let (Some(r), Some(e), Some(m), None) = (parts.next(), parts.next(), parts.next(), parts.next())
     else {
@@ -183,7 +193,53 @@ pub fn check_derived(edge_key: &[u8], playback_id: &str, token: &str, now: i64) 
     if exp <= now {
         return Err(TokenError::Expired);
     }
-    Ok(revision)
+    Ok((revision, exp))
+}
+
+/// Folders under a revision that the CDN serves (immutable media objects).
+pub const CDN_FOLDERS: &[&str] = &["/cmaf/", "/thumbs/", "/captions/"];
+
+/// The revision folder (`<root>/<asset>/<revision>/`) of a CDN object path, by the
+/// first CDN folder marker. `None` for anything else (manifests, `tessera.json`).
+pub fn cdn_prefix(path: &str) -> Option<&str> {
+    if path.contains("..") || path.starts_with('/') {
+        return None;
+    }
+    let cut = CDN_FOLDERS
+        .iter()
+        .filter_map(|m| path.find(m))
+        .filter(|i| *i > 0)
+        .min()?;
+    Some(&path[..=cut])
+}
+
+fn cdn_mac(key: &[u8], prefix: &str, exp: i64) -> String {
+    let mut m = HmacSha256::new_from_slice(key).expect("HMAC takes any key length");
+    m.update(format!("cdn|{prefix}|{exp}").as_bytes());
+    B64.encode(m.finalize().into_bytes())
+}
+
+/// A CDN token for every object under one revision folder: `<exp>.<mac>`. The
+/// CloudFront viewer-request function (`deploy/cdn/token-function.js`) checks it
+/// with the same key; it is not part of the cache key.
+pub fn cdn_token(key: &[u8], revision_prefix: &str, exp: i64) -> String {
+    format!("{exp}.{}", cdn_mac(key, revision_prefix, exp))
+}
+
+/// The edge's own check of a CDN token (tests; the CDN does this in JavaScript).
+pub fn check_cdn_token(key: &[u8], object_path: &str, token: &str, now: i64) -> Result<(), TokenError> {
+    let prefix = cdn_prefix(object_path).ok_or(TokenError::WrongSubject)?;
+    let (e, m) = token.split_once('.').ok_or(TokenError::Malformed)?;
+    let exp: i64 = e.parse().map_err(|_| TokenError::Malformed)?;
+    let want = cdn_mac(key, prefix, exp);
+    let equal = want.len() == m.len() && want.bytes().zip(m.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    if !equal {
+        return Err(TokenError::BadSignature);
+    }
+    if exp <= now {
+        return Err(TokenError::Expired);
+    }
+    Ok(())
 }
 
 /// A capability: URL-safe MAC of `scope` under `key` (e.g. a resumable-upload URL
@@ -306,6 +362,21 @@ mod tests {
     }
 
     #[test]
+    fn cdn_tokens_cover_one_revision_folder() {
+        let key = b"cdn key";
+        let p = "tessera/A/R1/";
+        assert_eq!(cdn_prefix("tessera/A/R1/cmaf/720p/seg_00001.m4s"), Some(p));
+        assert_eq!(cdn_prefix("media/tessera/A/R1/thumbs/sprite_001.jpg"), Some("media/tessera/A/R1/"));
+        assert_eq!(cdn_prefix("tessera/A/R1/tessera.json"), None);
+        assert_eq!(cdn_prefix("tessera/A/R1/cmaf/../../R2/cmaf/x"), None);
+        let t = cdn_token(key, p, 500);
+        assert!(check_cdn_token(key, "tessera/A/R1/cmaf/360p/init.mp4", &t, 100).is_ok());
+        assert_eq!(check_cdn_token(key, "tessera/A/R2/cmaf/360p/init.mp4", &t, 100), Err(TokenError::BadSignature));
+        assert_eq!(check_cdn_token(key, "tessera/A/R1/cmaf/360p/init.mp4", &t, 500), Err(TokenError::Expired));
+        assert_eq!(check_cdn_token(b"other", "tessera/A/R1/cmaf/360p/init.mp4", &t, 100), Err(TokenError::BadSignature));
+    }
+
+    #[test]
     fn path_resolution_stays_inside_the_folder() {
         assert_eq!(resolve("hls/720p", "../../cmaf/720p/seg_00001.m4s").as_deref(), Some("cmaf/720p/seg_00001.m4s"));
         assert_eq!(resolve("hls", "720p/media.m3u8").as_deref(), Some("hls/720p/media.m3u8"));
@@ -325,5 +396,52 @@ mod tests {
         assert!(out.contains("#EXT-X-MAP:URI=\"/p/abc/cmaf/360p/init.mp4?t=TOK\""), "{out}");
         assert!(out.contains("\n/p/abc/cmaf/360p/seg_00001.m4s?t=TOK\n"), "{out}");
         assert!(out.ends_with("#EXT-X-ENDLIST\n"));
+    }
+}
+
+/// The CloudFront function (deploy/cdn/token-function.js) accepts exactly what
+/// `cdn_token` issues. Runs the real file under Node when Node is installed.
+#[cfg(test)]
+mod cdn_function {
+    use super::*;
+
+    #[test]
+    fn javascript_function_matches_rust_tokens() {
+        let fn_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/cdn/token-function.js");
+        let Ok(code) = std::fs::read_to_string(fn_path) else { return };
+        let key = "test-cdn-key";
+        let code = code.replace("__CDN_KEY__", key);
+        let now = 1_900_000_000i64;
+        let good = cdn_token(key.as_bytes(), "tessera/A/R1/", now + 600);
+        let expired = cdn_token(key.as_bytes(), "tessera/A/R1/", 100);
+        let other_rev = cdn_token(key.as_bytes(), "tessera/A/R2/", now + 600);
+        let cases = [
+            ("/tessera/A/R1/cmaf/720p/seg_00001.m4s", good.as_str(), "pass"),
+            ("/tessera/A/R1/thumbs/sprite_001.jpg", good.as_str(), "pass"),
+            ("/tessera/A/R1/cmaf/720p/seg_00001.m4s", expired.as_str(), "token.expired"),
+            ("/tessera/A/R1/cmaf/720p/seg_00001.m4s", other_rev.as_str(), "token.bad_signature"),
+            ("/tessera/A/R1/tessera.json", good.as_str(), "path"),
+            ("/tessera/A/R1/cmaf/../../R2/cmaf/x.m4s", good.as_str(), "path"),
+            ("/tessera/A/R1/cmaf/720p/seg_00001.m4s", "", "token.missing"),
+        ];
+        let mut harness = format!("{code}\nDate.now = () => {}000;\nconst out = [];\n", now);
+        for (uri, t, _) in &cases {
+            let qs = if t.is_empty() { "{}".to_string() } else { format!("{{t: {{value: {t:?}}}}}") };
+            harness.push_str(&format!(
+                "{{ const r = handler({{request: {{method: 'GET', uri: {uri:?}, querystring: {qs}, headers: {{}}}}}}); out.push(r.statusCode ? r.headers['x-tessera-reason'].value : (Object.keys(r.querystring).length === 0 ? 'pass' : 'kept-query')); }}\n"
+            ));
+        }
+        harness.push_str("console.log(out.join(','));\n");
+        let dir = std::env::temp_dir().join(format!("tessera-cdnfn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("harness.js");
+        std::fs::write(&file, harness).unwrap();
+        let Ok(out) = std::process::Command::new("node").arg(&file).output() else {
+            eprintln!("SKIPPED: node not installed");
+            return;
+        };
+        let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let want: Vec<&str> = cases.iter().map(|c| c.2).collect();
+        assert_eq!(got, want.join(","), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     }
 }

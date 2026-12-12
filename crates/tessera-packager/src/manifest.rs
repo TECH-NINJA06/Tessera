@@ -64,6 +64,12 @@ pub struct Rendition {
     /// Audio group this video rendition plays with (HLS GROUP-ID).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_group: Option<String>,
+    /// Audio: BCP 47 / ISO 639 language of the track, if tagged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Audio: the track players pick by default (one per group).
+    #[serde(default)]
+    pub default_track: bool,
     pub init: ObjectRef,
     pub segments: Vec<SegmentRef>,
 }
@@ -98,8 +104,46 @@ impl Rendition {
 }
 
 /// An HLS audio group: `audio_128k` plays with most rungs, `audio_64k` with 240p.
+/// `audio_128k` and `audio_128k_s2` (another track at 128 kbps) are both in group `128k`.
 pub fn audio_group_id(rendition: &str) -> String {
-    rendition.trim_start_matches("audio_").to_string()
+    rendition
+        .trim_start_matches("audio_")
+        .split('_')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A WebVTT caption track (EC-M08).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Caption {
+    /// `cc_eng`, `cc_2`...
+    pub id: String,
+    pub language: Option<String>,
+    pub label: String,
+    pub default: bool,
+    /// `captions/<id>.vtt`
+    pub file: ObjectRef,
+}
+
+pub fn caption_path(id: &str) -> String {
+    format!("captions/{id}.vtt")
+}
+
+/// A one-segment HLS subtitle playlist for a caption track.
+pub fn subtitle_playlist(c: &Caption, duration_s: f64) -> String {
+    format!(
+        "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{}\n#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:{duration_s:.6},\n../../{}\n#EXT-X-ENDLIST\n",
+        duration_s.ceil().max(1.0) as u64,
+        c.file.path
+    )
+}
+
+fn label_for(language: Option<&str>, fallback: &str) -> String {
+    match language {
+        Some(l) if !l.is_empty() => l.to_string(),
+        _ => fallback.to_string(),
+    }
 }
 
 pub fn media_playlist(r: &Rendition) -> String {
@@ -123,25 +167,53 @@ fn fps_string(fr: (u64, u64)) -> String {
     format!("{:.3}", fr.0 as f64 / fr.1 as f64)
 }
 
-pub fn master_playlist(renditions: &[Rendition]) -> String {
+pub fn master_playlist(renditions: &[Rendition], captions: &[Caption]) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
     let audio: Vec<&Rendition> = renditions.iter().filter(|r| !r.is_video()).collect();
-    for a in &audio {
-        out.push_str(&format!(
-            "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{}\",NAME=\"audio\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"{}\",URI=\"{}/media.m3u8\"\n",
-            audio_group_id(&a.id),
-            a.track.channels.max(1),
-            a.id
-        ));
+    // Groups, each with exactly one DEFAULT=YES member.
+    let mut groups: Vec<String> = audio.iter().map(|a| audio_group_id(&a.id)).collect();
+    groups.dedup();
+    for g in &groups {
+        let members: Vec<&&Rendition> = audio.iter().filter(|a| &audio_group_id(&a.id) == g).collect();
+        let default_idx = members.iter().position(|a| a.default_track).unwrap_or(0);
+        for (i, a) in members.iter().enumerate() {
+            let mut line = format!(
+                "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"{g}\",NAME=\"{}\"",
+                label_for(a.language.as_deref(), &format!("Audio {}", i + 1))
+            );
+            if let Some(l) = &a.language {
+                line.push_str(&format!(",LANGUAGE=\"{l}\""));
+            }
+            line.push_str(&format!(
+                ",DEFAULT={},AUTOSELECT=YES,CHANNELS=\"{}\",URI=\"{}/media.m3u8\"\n",
+                if i == default_idx { "YES" } else { "NO" },
+                a.track.channels.max(1),
+                a.id
+            ));
+            out.push_str(&line);
+        }
     }
+    for c in captions {
+        let mut line = format!("#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"{}\"", c.label);
+        if let Some(l) = &c.language {
+            line.push_str(&format!(",LANGUAGE=\"{l}\""));
+        }
+        line.push_str(&format!(
+            ",DEFAULT={},AUTOSELECT=YES,FORCED=NO,URI=\"{}/media.m3u8\"\n",
+            if c.default { "YES" } else { "NO" },
+            c.id
+        ));
+        out.push_str(&line);
+    }
+    let subs = if captions.is_empty() { "" } else { ",SUBTITLES=\"subs\"" };
     let mut video: Vec<&Rendition> = renditions.iter().filter(|r| r.is_video()).collect();
     if video.is_empty() {
-        // Audio-only source (EC-M05): each audio rendition is a variant.
-        for a in &audio {
+        // Audio-only source (EC-M05): the default track of each group is a variant.
+        for g in &groups {
+            let members: Vec<&&Rendition> = audio.iter().filter(|a| &audio_group_id(&a.id) == g).collect();
+            let a = members.iter().find(|a| a.default_track).unwrap_or(&members[0]);
             out.push_str(&format!(
-                "#EXT-X-STREAM-INF:BANDWIDTH={},AVERAGE-BANDWIDTH={},CODECS=\"{}\"
-{}/media.m3u8
-",
+                "#EXT-X-STREAM-INF:BANDWIDTH={},AVERAGE-BANDWIDTH={},CODECS=\"{}\",AUDIO=\"{g}\"{subs}\n{}/media.m3u8\n",
                 a.peak_bandwidth(),
                 a.average_bandwidth(),
                 a.track.codec,
@@ -152,15 +224,16 @@ pub fn master_playlist(renditions: &[Rendition]) -> String {
     }
     video.sort_by_key(|r| (r.track.height, r.track.width));
     for v in video {
-        let group = v
+        let group: Vec<&&Rendition> = v
             .audio_group
             .as_ref()
-            .and_then(|g| audio.iter().find(|a| &audio_group_id(&a.id) == g));
-        let (peak, avg, codecs) = match group {
-            Some(a) => (
-                v.peak_bandwidth() + a.peak_bandwidth(),
-                v.average_bandwidth() + a.average_bandwidth(),
-                format!("{},{}", v.track.codec, a.track.codec),
+            .map(|g| audio.iter().filter(|a| &audio_group_id(&a.id) == g).collect())
+            .unwrap_or_default();
+        let (peak, avg, codecs) = match group.first() {
+            Some(first) => (
+                v.peak_bandwidth() + group.iter().map(|a| a.peak_bandwidth()).max().unwrap_or(0),
+                v.average_bandwidth() + group.iter().map(|a| a.average_bandwidth()).max().unwrap_or(0),
+                format!("{},{}", v.track.codec, first.track.codec),
             ),
             None => (v.peak_bandwidth(), v.average_bandwidth(), v.track.codec.clone()),
         };
@@ -171,9 +244,10 @@ pub fn master_playlist(renditions: &[Rendition]) -> String {
         if let Some(fr) = v.frame_rate {
             out.push_str(&format!(",FRAME-RATE={}", fps_string(fr)));
         }
-        if let Some(a) = group {
-            out.push_str(&format!(",AUDIO=\"{}\"", audio_group_id(&a.id)));
+        if let Some(first) = group.first() {
+            out.push_str(&format!(",AUDIO=\"{}\"", audio_group_id(&first.id)));
         }
+        out.push_str(subs);
         out.push_str(&format!("\n{}/media.m3u8\n", v.id));
     }
     out
@@ -246,7 +320,8 @@ fn representation(r: &Rendition) -> String {
 }
 
 /// A static (VOD) MPD, ISO BMFF live profile (SegmentTemplate + SegmentTimeline).
-pub fn dash_manifest(renditions: &[Rendition]) -> String {
+/// A static (VOD) MPD, ISO BMFF live profile (SegmentTemplate + SegmentTimeline).
+pub fn dash_manifest(renditions: &[Rendition], captions: &[Caption]) -> String {
     let duration = renditions.iter().map(Rendition::duration_s).fold(0.0, f64::max);
     let max_seg = renditions
         .iter()
@@ -257,24 +332,46 @@ pub fn dash_manifest(renditions: &[Rendition]) -> String {
         iso_duration(duration),
         iso_duration(max_seg)
     );
+    let mut set_id = 0;
     let mut video: Vec<&Rendition> = renditions.iter().filter(|r| r.is_video()).collect();
     video.sort_by_key(|r| r.track.height);
     if !video.is_empty() {
-        out.push_str("    <AdaptationSet id=\"0\" contentType=\"video\" mimeType=\"video/mp4\" segmentAlignment=\"true\" startWithSAP=\"1\">\n");
+        out.push_str(&format!("    <AdaptationSet id=\"{set_id}\" contentType=\"video\" mimeType=\"video/mp4\" segmentAlignment=\"true\" startWithSAP=\"1\">\n"));
+        set_id += 1;
         for v in video {
             out.push_str(&representation(v));
         }
         out.push_str("    </AdaptationSet>\n");
     }
-    // One adaptation set per audio rendition: different bitrates of the same audio
-    // are alternatives, but DASH players pick audio by adaptation set and bitrate.
+    // One adaptation set per audio track (language); its bitrates are alternatives.
     let audio: Vec<&Rendition> = renditions.iter().filter(|r| !r.is_video()).collect();
-    if !audio.is_empty() {
-        out.push_str("    <AdaptationSet id=\"1\" contentType=\"audio\" mimeType=\"audio/mp4\" segmentAlignment=\"true\" startWithSAP=\"1\">\n");
-        for a in audio {
+    let mut tracks: Vec<(Option<String>, bool)> = vec![];
+    for a in &audio {
+        let key = (a.language.clone(), a.default_track);
+        if !tracks.contains(&key) {
+            tracks.push(key);
+        }
+    }
+    for (lang, default) in tracks {
+        let lang_attr = lang.as_ref().map(|l| format!(" lang=\"{}\"", xml_escape(l))).unwrap_or_default();
+        out.push_str(&format!("    <AdaptationSet id=\"{set_id}\" contentType=\"audio\" mimeType=\"audio/mp4\"{lang_attr} segmentAlignment=\"true\" startWithSAP=\"1\">\n"));
+        set_id += 1;
+        if default {
+            out.push_str("      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"main\"/>\n");
+        }
+        for a in audio.iter().filter(|a| a.language == lang && a.default_track == default) {
             out.push_str(&representation(a));
         }
         out.push_str("    </AdaptationSet>\n");
+    }
+    for c in captions {
+        let lang_attr = c.language.as_ref().map(|l| format!(" lang=\"{}\"", xml_escape(l))).unwrap_or_default();
+        out.push_str(&format!(
+            "    <AdaptationSet id=\"{set_id}\" contentType=\"text\" mimeType=\"text/vtt\"{lang_attr}>\n      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"subtitle\"/>\n      <Representation id=\"{}\" bandwidth=\"256\">\n        <BaseURL>../{}</BaseURL>\n      </Representation>\n    </AdaptationSet>\n",
+            xml_escape(&c.id),
+            c.file.path
+        ));
+        set_id += 1;
     }
     out.push_str("  </Period>\n</MPD>\n");
     out
@@ -329,6 +426,8 @@ pub struct Index {
     pub revision_id: String,
     pub duration_s: f64,
     pub renditions: Vec<Rendition>,
+    #[serde(default)]
+    pub captions: Vec<Caption>,
 }
 
 #[cfg(test)]
@@ -351,6 +450,8 @@ mod tests {
             },
             frame_rate: video.then_some((25, 1)),
             audio_group: video.then(|| "128k".into()),
+            language: None,
+            default_track: !video,
             init: ObjectRef { path: init_path(id), size: 700, sha256: "x".into() },
             segments: segs
                 .iter()
@@ -378,7 +479,7 @@ mod tests {
         assert!(media.contains("#EXTINF:4.000000,\n../../cmaf/360p/seg_00001.m4s\n"));
         assert!(media.contains("#EXTINF:1.000000,\n../../cmaf/360p/seg_00003.m4s\n"));
         assert!(media.ends_with("#EXT-X-ENDLIST\n"));
-        let master = master_playlist(&[v.clone(), a.clone()]);
+        let master = master_playlist(&[v.clone(), a.clone()], &[]);
         assert!(master.contains("GROUP-ID=\"128k\""), "{master}");
         assert!(master.contains("CODECS=\"avc1.64001e,mp4a.40.2\",RESOLUTION=640x360,FRAME-RATE=25.000,AUDIO=\"128k\"\n360p/media.m3u8"), "{master}");
         // 100 kB over a 1 s segment is the peak.
@@ -397,15 +498,41 @@ sprite_001.jpg#xywh=160,90,160,90"));
         let vtt = sprite_vtt(150, 1, 1000.0, 10, 10, 160, 90);
         assert!(vtt.contains("sprite_002.jpg#xywh=0,0,160,90"));
         let a = rendition("audio_128k", TrackKind::Audio, &[(0, 192_000)]);
-        let m = master_playlist(&[a]);
-        assert!(m.contains("CODECS=\"mp4a.40.2\"
-audio_128k/media.m3u8"), "{m}");
+        let m = master_playlist(&[a], &[]);
+        assert!(m.contains("CODECS=\"mp4a.40.2\",AUDIO=\"128k\"\naudio_128k/media.m3u8"), "{m}");
+    }
+
+    #[test]
+    fn alternate_audio_and_captions() {
+        let v = rendition("360p", TrackKind::Video, &[(0, 360_000)]);
+        let mut eng = rendition("audio_128k", TrackKind::Audio, &[(0, 192_000)]);
+        eng.language = Some("eng".into());
+        let mut spa = rendition("audio_128k_s2", TrackKind::Audio, &[(0, 192_000)]);
+        spa.language = Some("spa".into());
+        spa.default_track = false;
+        let cc = Caption {
+            id: "cc_fra".into(),
+            language: Some("fra".into()),
+            label: "fra".into(),
+            default: false,
+            file: ObjectRef { path: caption_path("cc_fra"), size: 10, sha256: "z".into() },
+        };
+        let m = master_playlist(&[v.clone(), eng.clone(), spa.clone()], std::slice::from_ref(&cc));
+        assert!(m.contains("GROUP-ID=\"128k\",NAME=\"eng\",LANGUAGE=\"eng\",DEFAULT=YES"), "{m}");
+        assert!(m.contains("GROUP-ID=\"128k\",NAME=\"spa\",LANGUAGE=\"spa\",DEFAULT=NO"), "{m}");
+        assert!(m.contains("TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"fra\",LANGUAGE=\"fra\""), "{m}");
+        assert!(m.contains(",AUDIO=\"128k\",SUBTITLES=\"subs\"\n360p/media.m3u8"), "{m}");
+        let sub = subtitle_playlist(&cc, 12.5);
+        assert!(sub.contains("#EXTINF:12.500000,\n../../captions/cc_fra.vtt\n"), "{sub}");
+        let mpd = dash_manifest(&[v, eng, spa], &[cc]);
+        assert!(mpd.contains("lang=\"spa\""), "{mpd}");
+        assert!(mpd.contains("<BaseURL>../captions/cc_fra.vtt</BaseURL>"), "{mpd}");
     }
 
     #[test]
     fn dash_timeline_compresses_repeats() {
         let v = rendition("720p", TrackKind::Video, &[(0, 360_000), (360_000, 360_000), (720_000, 360_000), (1_080_000, 45_000)]);
-        let mpd = dash_manifest(&[v]);
+        let mpd = dash_manifest(&[v], &[]);
         assert!(mpd.contains("<S t=\"0\" d=\"360000\" r=\"2\"/><S t=\"1080000\" d=\"45000\"/>"), "{mpd}");
         assert!(mpd.contains("media=\"../cmaf/720p/seg_$Number%05d$.m4s\" startNumber=\"1\""));
         assert!(mpd.contains("mediaPresentationDuration=\"PT12.500S\""));

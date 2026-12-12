@@ -17,6 +17,7 @@ pub mod api_keys;
 pub mod assets;
 pub mod bootstrap;
 pub mod connections;
+pub mod demand;
 pub mod idempotency;
 pub mod jobs;
 pub mod playback;

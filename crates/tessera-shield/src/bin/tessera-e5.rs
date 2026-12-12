@@ -30,7 +30,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -103,6 +103,12 @@ struct Args {
     shield_threads: usize,
     #[arg(long, default_value_t = 18080)]
     shield_port: u16,
+    /// Shield cluster size (nodes listen on shield_port, shield_port+1, ...).
+    #[arg(long, default_value_t = 1)]
+    nodes: usize,
+    /// Kill the last node this many seconds into the run (failover test).
+    #[arg(long)]
+    kill_node_at: Option<u64>,
     #[arg(long, default_value_t = 19100)]
     origin_port: u16,
     /// Path to tessera-shield (default: next to this binary).
@@ -256,10 +262,17 @@ struct Edge {
     inflight: Mutex<HashMap<String, EdgeFut>>,
 }
 
+const CLUSTER_KEY: &str = "e5-cluster-key";
+
 struct Load {
     cat: Catalog,
     http: reqwest::Client,
-    shield: String,
+    /// Shield nodes; each request goes to a random live one (a load balancer / CDN
+    /// origin group). A failed connection marks the node down and is retried once on
+    /// another (one segment retry).
+    shields: Vec<String>,
+    down: Vec<AtomicBool>,
+    retries: AtomicU64,
     edges: Vec<Arc<Edge>>,
     viewer_requests: AtomicU64,
     edge_hits: AtomicU64,
@@ -280,14 +293,44 @@ impl Load {
         range: Option<(u64, u64)>,
     ) -> Result<(), String> {
         self.shield_requests.fetch_add(1, Ordering::Relaxed);
-        let mut req = self.http.get(format!("{}{}", self.shield, path));
-        if let Some((a, b)) = range {
-            req = req.header("Range", format!("bytes={a}-{b}"));
-        }
+        let live: Vec<usize> = (0..self.shields.len()).filter(|&i| !self.down[i].load(Ordering::Relaxed)).collect();
+        let pick = if live.is_empty() {
+            rand::random_range(0..self.shields.len())
+        } else {
+            live[rand::random_range(0..live.len())]
+        };
+        let send = |node: usize| {
+            let mut req = self
+                .http
+                .get(format!("{}{}", self.shields[node], path))
+                .header("x-tessera-shield-key", CLUSTER_KEY);
+            if let Some((a, b)) = range {
+                req = req.header("Range", format!("bytes={a}-{b}"));
+            }
+            async move {
+                let resp = req.send().await?;
+                let status = resp.status();
+                Ok::<_, reqwest::Error>((status, resp.bytes().await?))
+            }
+        };
         let t = Instant::now();
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        let status = resp.status();
-        let body = resp.bytes().await.map_err(|e| e.to_string())?;
+        // A transport failure (refused, or reset mid-response by a dying node) is
+        // retried once on another live node, as a player retries a failed segment.
+        let (status, body) = match send(pick).await {
+            Ok(r) => r,
+            Err(e) if self.shields.len() > 1 => {
+                if e.is_connect() {
+                    self.down[pick].store(true, Ordering::Relaxed);
+                }
+                self.retries.fetch_add(1, Ordering::Relaxed);
+                let next = (1..self.shields.len())
+                    .map(|d| (pick + d) % self.shields.len())
+                    .find(|&i| !self.down[i].load(Ordering::Relaxed))
+                    .unwrap_or((pick + 1) % self.shields.len());
+                send(next).await.map_err(|e| e.to_string())?
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         self.latencies_us
             .lock()
             .unwrap()
@@ -423,43 +466,55 @@ async fn main() -> anyhow::Result<()> {
             "tessera-shield"
         })
     });
-    let mut shield = tokio::process::Command::new(&shield_bin)
-        .args([
-            "--listen",
-            &format!("127.0.0.1:{}", args.shield_port),
-            "--origin",
-            &format!("http://127.0.0.1:{}", args.origin_port),
-            "--slice-kib",
-            &slice_kib.to_string(),
-            "--cache-mib",
-            &cache_mib.to_string(),
-            "--prefetch",
-            &args.prefetch.to_string(),
-            "--threads",
-            &args.shield_threads.to_string(),
-        ])
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| anyhow::anyhow!("starting {}: {e}", shield_bin.display()))?;
-    let shield_url = format!("http://127.0.0.1:{}", args.shield_port);
+    let peers: Vec<String> = (0..args.nodes.max(1))
+        .map(|i| format!("s{i}=http://127.0.0.1:{}", args.shield_port + i as u16))
+        .collect();
+    let mut shields = vec![];
+    for i in 0..args.nodes.max(1) {
+        let child = tokio::process::Command::new(&shield_bin)
+            .args([
+                "--node-id",
+                &format!("s{i}"),
+                "--listen",
+                &format!("127.0.0.1:{}", args.shield_port + i as u16),
+                "--peers",
+                &peers.join(","),
+                "--origin",
+                &format!("http://127.0.0.1:{}", args.origin_port),
+                "--slice-kib",
+                &slice_kib.to_string(),
+                "--cache-mib",
+                &cache_mib.to_string(),
+                "--prefetch",
+                &args.prefetch.to_string(),
+                "--threads",
+                &args.shield_threads.to_string(),
+            ])
+            .env("TESSERA_SHIELD_KEY", CLUSTER_KEY)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| anyhow::anyhow!("starting {}: {e}", shield_bin.display()))?;
+        shields.push(Some(child));
+    }
+    let shield_urls: Vec<String> = (0..args.nodes.max(1))
+        .map(|i| format!("http://127.0.0.1:{}", args.shield_port + i as u16))
+        .collect();
     let http = reqwest::Client::builder()
         .pool_max_idle_per_host(1024)
+        .connect_timeout(Duration::from_millis(500))
         .timeout(Duration::from_secs(30))
         .build()?;
-    let mut up = false;
-    for _ in 0..100 {
-        if http
-            .get(format!("{shield_url}/_stats"))
-            .send()
-            .await
-            .is_ok()
-        {
-            up = true;
-            break;
+    for u in &shield_urls {
+        let mut up = false;
+        for _ in 0..100 {
+            if http.get(format!("{u}/_health")).send().await.is_ok() {
+                up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        anyhow::ensure!(up, "shield {u} did not start");
     }
-    anyhow::ensure!(up, "shield did not start");
 
     // Viewers.
     let mut rng = StdRng::seed_from_u64(args.seed);
@@ -518,7 +573,9 @@ async fn main() -> anyhow::Result<()> {
     let load = Arc::new(Load {
         cat: cat.clone(),
         http,
-        shield: shield_url.clone(),
+        shields: shield_urls.clone(),
+        down: shield_urls.iter().map(|_| AtomicBool::new(false)).collect(),
+        retries: AtomicU64::new(0),
         edges: (0..args.edges).map(|_| Arc::new(Edge::default())).collect(),
         viewer_requests: AtomicU64::new(0),
         edge_hits: AtomicU64::new(0),
@@ -580,22 +637,56 @@ async fn main() -> anyhow::Result<()> {
             }
         })
     };
+    let mut killed = None;
+    let kill = args.kill_node_at.map(|at| {
+        let victim = shields.len() - 1;
+        let mut child = shields[victim].take().expect("node running");
+        killed = Some(victim);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(at)).await;
+            let _ = child.kill().await;
+            eprintln!("  t={at}s: killed shield node s{victim}");
+        })
+    });
     for t in tasks {
         let _ = t.await;
     }
     progress.abort();
+    if let Some(k) = kill {
+        let _ = k.await;
+    }
     let wall = t0.elapsed().as_secs_f64();
     // Let prefetches settle before reading counters.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let shield_stats: serde_json::Value = load
-        .http
-        .get(format!("{shield_url}/_stats"))
-        .send()
-        .await?
-        .json_value()
-        .await;
-    let _ = shield.kill().await;
+    // Sum the live nodes' counters.
+    let mut agg: HashMap<&str, f64> = HashMap::new();
+    let mut nodes_json = vec![];
+    for (i, u) in shield_urls.iter().enumerate() {
+        if Some(i) == killed {
+            continue;
+        }
+        let v = load
+            .http
+            .get(format!("{u}/_stats"))
+            .header("x-tessera-shield-key", CLUSTER_KEY)
+            .send()
+            .await?
+            .json_value()
+            .await;
+        for k in ["requests", "request_hits", "coalesced", "prefetches", "ram_evictions", "origin_requests", "stale_served", "errors"] {
+            *agg.entry(k).or_default() += v["shield"][k].as_f64().unwrap_or(0.0);
+        }
+        nodes_json.push(v);
+    }
+    let shield_stats = serde_json::json!({
+        "requests": agg["requests"], "request_hits": agg["request_hits"], "coalesced": agg["coalesced"],
+        "prefetches": agg["prefetches"], "evictions": agg["ram_evictions"], "origin_requests": agg["origin_requests"],
+        "stale_served": agg["stale_served"], "errors": agg["errors"], "nodes": nodes_json,
+    });
+    for c in shields.iter_mut().flatten() {
+        let _ = c.kill().await;
+    }
 
     // Compulsory floor: distinct slices behind the distinct viewer requests.
     let slice = slice_kib << 10;
@@ -652,7 +743,13 @@ async fn main() -> anyhow::Result<()> {
         "shield_latency_ms": { "p50": pct(&mut lat, 0.5), "p95": pct(&mut lat, 0.95), "p99": pct(&mut lat, 0.99) },
         "errors": load.errors.load(Ordering::Relaxed),
         "bad_bytes": load.bad_bytes.load(Ordering::Relaxed),
+        "nodes": args.nodes.max(1),
+        "killed_node_at_s": args.kill_node_at,
+        "retries_after_node_failure": load.retries.load(Ordering::Relaxed),
         "pass": ratio <= 0.01,
+        "pass_am4": (origin_req as f64) <= 1.05 * floor as f64 && load.errors.load(Ordering::Relaxed) == 0,
+        // Week 16: a node kill costs viewers at most one retry per request, never an error.
+        "pass_failover": args.kill_node_at.map(|_| load.errors.load(Ordering::Relaxed) == 0 && load.bad_bytes.load(Ordering::Relaxed) == 0),
     });
 
     let sh = &report["shield"];
@@ -667,8 +764,9 @@ async fn main() -> anyhow::Result<()> {
          - **Origin / viewer requests: {ratio:.3}%** (spec pass ≤ 1%)\n\
          - Compulsory floor / viewer requests: {floorp:.3}% (no cache can go below this)\n\
          - Origin / floor: {eff:.3} (1.000 = shield fetched each needed slice exactly once)\n\
-         - Shield latency: p50 {p50:.1} ms, p95 {p95:.1} ms, p99 {p99:.1} ms; errors {err}, bad bytes {bad}\n\n\
-         **E5 {verdict}**\n",
+         - Shield latency: p50 {p50:.1} ms, p95 {p95:.1} ms, p99 {p99:.1} ms; errors {err}, bad bytes {bad}\n\
+         - Cluster: {nodes} node(s){killed}; requests retried on another node: {retries}\n\n\
+         **E5 {verdict}** (≤ 1% of viewer requests) · {verdict_line}\n",
         viewers = args.viewers,
         flash = if args.flash > 0 {
             format!(" + {} flash", args.flash)
@@ -715,6 +813,23 @@ async fn main() -> anyhow::Result<()> {
         err = report["errors"],
         bad = report["bad_bytes"],
         verdict = if ratio <= 0.01 { "PASS" } else { "FAIL" },
+        verdict_line = match report["pass_failover"].as_bool() {
+            // AM-4 is a steady-state rule: a kill run loses one node's cache by design.
+            Some(ok) => format!(
+                "**Failover {}** (node killed, no errors beyond one retry; AM-4 judged on steady-state runs)",
+                if ok { "PASS" } else { "FAIL" }
+            ),
+            None => format!(
+                "**AM-4 {}** (origin ≤ 1.05 × floor, no errors)",
+                if report["pass_am4"].as_bool() == Some(true) { "PASS" } else { "FAIL" }
+            ),
+        },
+        nodes = args.nodes.max(1),
+        killed = match args.kill_node_at {
+            Some(t) => format!(", one killed at {t} s"),
+            None => String::new(),
+        },
+        retries = report["retries_after_node_failure"],
     );
     println!("{md}");
     std::fs::create_dir_all(&args.out)?;

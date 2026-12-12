@@ -62,7 +62,7 @@ impl Default for PlanParams {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ChunkSpec {
     pub index: u64,
     /// First frame this chunk contributes to the output (global index).

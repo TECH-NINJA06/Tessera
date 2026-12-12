@@ -20,6 +20,8 @@ pub struct AssetRow {
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,
     pub deleted_at: Option<OffsetDateTime>,
+    /// Lazy and archive: demote on-demand rungs idle this many days (NULL: never).
+    pub demote_after_days: Option<i32>,
 }
 
 pub struct NewAsset<'a> {
@@ -95,6 +97,21 @@ pub async fn set_probe(
     .execute(conn)
     .await
     .map(|_| ())
+}
+
+pub async fn set_demote_after_days(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    id: Uuid,
+    days: Option<i32>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE assets SET demote_after_days = $3, updated_at = now() WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(id)
+        .bind(days)
+        .execute(conn)
+        .await
+        .map(|_| ())
 }
 
 /// Point the asset at a revision (deferred FK: same transaction as the revision).
