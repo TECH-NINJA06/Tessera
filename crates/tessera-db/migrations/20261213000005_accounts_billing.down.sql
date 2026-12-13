@@ -1,0 +1,13 @@
+DROP FUNCTION IF EXISTS tessera_billable_tenants();
+DROP FUNCTION IF EXISTS tessera_tenant_by_stripe_customer(text);
+DROP FUNCTION IF EXISTS tessera_verify_email(bytea);
+DROP FUNCTION IF EXISTS tessera_session_lookup(bytea);
+DROP FUNCTION IF EXISTS tessera_login_lookup(text);
+DROP FUNCTION IF EXISTS tessera_signup(uuid, text, bytea, text, uuid, text, text, bytea, text, bytea);
+DROP INDEX IF EXISTS tenants_stripe_customer;
+ALTER TABLE tenants DROP COLUMN IF EXISTS billing_reported_through;
+ALTER TABLE tenants DROP COLUMN IF EXISTS plan_changed_at;
+ALTER TABLE tenants DROP COLUMN IF EXISTS stripe_subscription_id;
+ALTER TABLE tenants DROP COLUMN IF EXISTS stripe_customer_id;
+DROP TABLE IF EXISTS user_sessions;
+DROP TABLE IF EXISTS users;

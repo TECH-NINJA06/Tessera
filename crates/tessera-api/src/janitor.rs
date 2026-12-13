@@ -84,7 +84,18 @@ pub async fn delete_asset(
     ))
 }
 
+/// Delete a D3 prefix (Tier B pinned renditions), if D3 is configured.
+async fn purge_d3(state: &AppState, prefix: &str) -> Result<(), Problem> {
+    if let Some(d3) = &state.config.d3 {
+        d3.delete_prefix(prefix)
+            .await
+            .map_err(|e| Problem::new(StatusCode::BAD_GATEWAY, "storage.error", "D3 error").detail(e.to_string()))?;
+    }
+    Ok(())
+}
+
 async fn purge_asset(state: &AppState, tenant: Uuid, asset: &assets::AssetRow, in_flight: bool) -> Result<(), Problem> {
+    purge_d3(state, &tessera_connector::d3::D3::asset_prefix(tenant, asset.id)).await?;
     let (conn, root) = open(state, tenant, asset.connection_id).await?;
     let folder = format!("{root}/{}", asset.id);
     // Never the source: it lives outside Tessera's per-asset folders.
@@ -113,6 +124,7 @@ pub struct JanitorReport {
     pub demoted_rungs_deleted: usize,
     pub tokens_checked: usize,
     pub tokens_unhealthy: usize,
+    pub usage_reports: usize,
     pub errors: usize,
 }
 
@@ -127,6 +139,7 @@ pub async fn run_once(state: &AppState) -> Result<JanitorReport, Problem> {
             let mut tx = state.db.tenant_tx(tenant).await?;
             let asset = assets::get(&mut tx, tenant, asset_id).await?;
             tx.commit().await?;
+            purge_d3(state, &tessera_connector::d3::D3::revision_prefix(tenant, asset_id, rev)).await?;
             if let Some(asset) = asset {
                 let (conn, root) = open(state, tenant, asset.connection_id).await?;
                 delete_folder(&conn, &format!("{root}/{asset_id}/{rev}")).await?;
@@ -159,6 +172,13 @@ pub async fn run_once(state: &AppState) -> Result<JanitorReport, Problem> {
     }
     demote_idle_rungs(state, &mut report).await?;
     token_health(state, &mut report).await?;
+    match crate::billing::report_usage(state).await {
+        Ok(n) => report.usage_reports = n,
+        Err(p) => {
+            report.errors += 1;
+            tracing::warn!(error = %p.title, detail = ?p.detail, "usage not reported to Stripe; next pass retries");
+        }
+    }
     Ok(report)
 }
 
@@ -196,6 +216,15 @@ async fn token_health(state: &AppState, report: &mut JanitorReport) -> Result<()
         let ok = health["ok"] == true;
         let mut tx = state.db.tenant_tx(tenant).await?;
         connections::set_health(&mut tx, tenant, id, &health).await?;
+        if !ok {
+            tessera_db::webhooks::emit(
+                &mut tx,
+                tenant,
+                tessera_db::webhooks::CONNECTION_UNHEALTHY,
+                json!({"connection_id": id, "name": row.name, "provider": row.provider, "health": health}),
+            )
+            .await?;
+        }
         tx.commit().await?;
         report.tokens_checked += 1;
         if !ok {
@@ -361,4 +390,35 @@ pub async fn patch_settings(
     tenants::set_grace_days(&mut tx, auth.tenant_id, s.superseded_grace_days).await?;
     tx.commit().await?;
     get_settings(State(state), auth).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewsQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub asset_id: Option<Uuid>,
+}
+
+/// `GET /v1/analytics/views?asset_id=&from=&to=`: viewer QoE from player beacons
+/// (default: last 7 days).
+pub async fn get_views(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    ApiQuery(q): ApiQuery<ViewsQuery>,
+) -> Result<Json<Value>, Problem> {
+    let parse = |v: &Option<String>, field: &str| -> Result<Option<OffsetDateTime>, Problem> {
+        v.as_deref()
+            .map(|s| {
+                OffsetDateTime::parse(s, &Rfc3339)
+                    .map_err(|_| Problem::invalid("analytics.invalid", vec![FieldError::new(field, "must be RFC 3339")]))
+            })
+            .transpose()
+    };
+    let to = parse(&q.to, "to")?.unwrap_or_else(|| OffsetDateTime::now_utc() + time::Duration::minutes(1));
+    let from = parse(&q.from, "from")?.unwrap_or(to - time::Duration::days(7));
+    let mut tx = state.db.tenant_read_tx(auth.tenant_id).await?;
+    let v = tessera_db::qoe::views(&mut tx, auth.tenant_id, q.asset_id, from, to).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"from": crate::ts(from), "to": crate::ts(to), "asset_id": q.asset_id, "views": v})))
 }

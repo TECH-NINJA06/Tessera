@@ -14,6 +14,7 @@ pub mod capability;
 pub mod commit;
 pub mod config;
 pub mod connection;
+pub mod d3;
 pub mod drive;
 pub mod provider;
 pub mod quota;

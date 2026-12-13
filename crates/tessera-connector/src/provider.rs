@@ -37,6 +37,14 @@ pub struct ConnectionOptions {
     /// D1, one file per chunk), so drive behavior is testable without a cloud drive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emulate_drive: Option<bool>,
+    /// gdrive, set by the server: `tessera` (Tessera's OAuth client, drive.file) or
+    /// `customer` (the customer's own client and Cloud project).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client: Option<String>,
+    /// gdrive, set by the server: the scopes Google granted (watch folders need more
+    /// than `drive.file`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_scope: Option<String>,
 }
 
 impl ConnectionOptions {

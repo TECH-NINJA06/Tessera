@@ -68,6 +68,7 @@ async fn logs_never_contain_secrets() {
         proxy: ProxyConfig::default(),
         worker_id: "log-scan".into(),
         media: MediaConfig::default(),
+        d3: None,
     });
     let state = AppState::new(
         t.db.clone(),

@@ -4,6 +4,9 @@
 //! - [`ConnectorOrigin`]: a tenant's own storage through `tessera-connector`, with the
 //!   credentials unsealed from D0 like a worker does. Request paths are
 //!   `/t/<tenant>/<connection>/<object path>`, so cache keys carry the tenant.
+//!   Tier B (drives) is never read this way: its renditions are pinned in D3 and
+//!   served from `/d3/<tenant>/<asset>/<revision>/<path>` (spec: "shield reads Tier B
+//!   from D3 only").
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -119,9 +122,27 @@ pub struct ConnectorOrigin {
     /// Sizes of immutable objects (one stat per object).
     sizes: Mutex<HashMap<String, u64>>,
     budget_wait: Duration,
+    d3: Option<Arc<Connection>>,
 }
 
 impl ConnectorOrigin {
+    /// Serve `/d3/...` paths from D3.
+    pub fn with_d3(mut self, d3: tessera_connector::d3::D3) -> Self {
+        self.d3 = Some(d3.conn);
+        self
+    }
+
+    /// `/d3/<tenant>/<rest>` -> the D3 key `d3/<tenant>/<rest>`.
+    pub fn parse_d3(path: &str) -> Option<String> {
+        let rest = path.strip_prefix("/d3/")?;
+        let (t, object) = rest.split_once('/')?;
+        if object.is_empty() || object.contains("..") || object.starts_with('/') {
+            return None;
+        }
+        Uuid::parse_str(t).ok()?;
+        Some(format!("{}/{rest}", tessera_connector::d3::PREFIX))
+    }
+
     /// The database pool is opened lazily on the serving runtime.
     pub fn new(database_url: &str, keys: KeyWrapper, budget_wait: Duration) -> Self {
         ConnectorOrigin {
@@ -131,6 +152,7 @@ impl ConnectorOrigin {
             conns: Mutex::new(HashMap::new()),
             sizes: Mutex::new(HashMap::new()),
             budget_wait,
+            d3: None,
         }
     }
 
@@ -157,6 +179,10 @@ impl ConnectorOrigin {
         let err = |e: tessera_db::sqlx::Error| FetchError::Origin(format!("database: {e}"));
         let mut tx = db.tenant_read_tx(tenant).await.map_err(err)?;
         let row = connections::get(&mut tx, tenant, id).await.map_err(err)?.ok_or(FetchError::NotFound)?;
+        if row.tier == "B" {
+            // Drives are ingest sources and archives, never delivery origins.
+            return Err(FetchError::BadPath);
+        }
         let t = tenants::get(&mut tx, tenant).await.map_err(err)?.ok_or(FetchError::NotFound)?;
         tx.commit().await.map_err(err)?;
         let dek = self
@@ -195,8 +221,15 @@ fn map_err(e: ConnectorError) -> FetchError {
 #[async_trait]
 impl Origin for ConnectorOrigin {
     async fn read(&self, path: &str, start: u64, len: u64, mutable: bool) -> Result<(Bytes, u64), FetchError> {
-        let (tenant, conn_id, object) = Self::parse(path).ok_or(FetchError::BadPath)?;
-        let conn = self.connection(tenant, conn_id).await?;
+        let (conn, object) = match (Self::parse_d3(path), &self.d3) {
+            (Some(key), Some(d3)) => (d3.clone(), key),
+            (Some(_), None) => return Err(FetchError::NotFound),
+            (None, _) => {
+                let (tenant, conn_id, object) = Self::parse(path).ok_or(FetchError::BadPath)?;
+                (self.connection(tenant, conn_id).await?, object.to_string())
+            }
+        };
+        let object = object.as_str();
         let known = if mutable { None } else { self.sizes.lock().unwrap().get(path).copied() };
         let size = match known {
             Some(s) => s,
@@ -229,5 +262,21 @@ mod tests {
         assert_eq!(ConnectorOrigin::parse(&format!("/t/{t}/{c}/")), None);
         assert_eq!(ConnectorOrigin::parse(&format!("/t/{t}/{c}/a/../../x")), None);
         assert_eq!(ConnectorOrigin::parse("/t/x/y/z"), None);
+        assert_eq!(ConnectorOrigin::parse_d3(&format!("/d3/{t}/a/r/cmaf/720p/chunk_00001.mp4")), Some(format!("d3/{t}/a/r/cmaf/720p/chunk_00001.mp4")));
+        assert_eq!(ConnectorOrigin::parse_d3(&format!("/d3/{t}/a/../../x")), None);
+        assert_eq!(ConnectorOrigin::parse_d3("/d3/not-a-uuid/a"), None);
+    }
+
+    #[tokio::test]
+    async fn d3_paths_read_from_d3() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Uuid::now_v7();
+        let file = dir.path().join(format!("d3/{t}/a/r/cmaf/720p/chunk_00001.mp4"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"0123456789").unwrap();
+        let o = ConnectorOrigin::new("postgres://unused", KeyWrapper::Local(tessera_core::vault::MasterKey::from_base64(&tessera_core::vault::MasterKey::generate_base64()).unwrap()), Duration::from_secs(1))
+            .with_d3(tessera_connector::d3::D3::fs(dir.path()).unwrap());
+        let (b, total) = o.read(&format!("/d3/{t}/a/r/cmaf/720p/chunk_00001.mp4"), 2, 4, false).await.unwrap();
+        assert_eq!((&b[..], total), (&b"2345"[..], 10));
     }
 }

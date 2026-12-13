@@ -70,7 +70,7 @@ pub fn normalize_source_path(p: &str) -> Result<String, String> {
     Ok(p.to_string())
 }
 
-fn ladder_spec(rungs: Option<&[String]>) -> Result<Value, FieldError> {
+pub(crate) fn ladder_spec(rungs: Option<&[String]>) -> Result<Value, FieldError> {
     let names: Vec<String> = match rungs {
         None => ladder::default_ladder()
             .into_iter()
@@ -140,6 +140,7 @@ fn asset_view(a: &AssetRow, current: Option<&RevisionRow>) -> Value {
         "path": a.source_path,
         "storage_policy": a.storage_policy,
         "demote_after_days": a.demote_after_days,
+        "watch_folder_id": a.watch_folder_id,
         "rungs_materialized": current.map(|r| &r.rungs_materialized),
         "rungs_pending": current.map(|r| crate::demand::pending_rungs(a, r)).unwrap_or_default(),
         "state": current.map(|r| r.state.as_str()),
@@ -227,7 +228,7 @@ pub async fn create(
     Ok((StatusCode::CREATED, headers, Json(v)))
 }
 
-fn engine(state: &AppState) -> Result<tessera_workflow::Orchestrator, Problem> {
+pub(crate) fn engine(state: &AppState) -> Result<tessera_workflow::Orchestrator, Problem> {
     state.orchestrator.clone().ok_or_else(|| {
         Problem::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -256,6 +257,8 @@ pub async fn register(
     spec: &Value,
 ) -> Result<(AssetRow, RevisionRow), Problem> {
     let orchestrator = engine(state)?;
+    crate::accounts::require_verified(state, tenant).await?;
+    crate::billing::check_encode(state, tenant).await?;
     let mut tx = state.db.tenant_tx(tenant).await?;
     let conn = connections::get(&mut tx, tenant, connection_id)
         .await?
@@ -309,6 +312,13 @@ pub async fn register(
     }
     let rev = revisions::insert(&mut tx, revision_id, tenant, asset_id, spec).await?;
     assets::set_current_revision(&mut tx, tenant, asset_id, revision_id).await?;
+    tessera_db::webhooks::emit(
+        &mut tx,
+        tenant,
+        tessera_db::webhooks::ASSET_CREATED,
+        json!({"asset_id": asset_id, "revision_id": revision_id, "connection_id": conn.id, "source": path, "storage_policy": policy.as_str()}),
+    )
+    .await?;
     tx.commit().await?;
     start_graph(state, &orchestrator, tenant, asset_id, revision_id).await?;
     let asset = AssetRow {
@@ -354,9 +364,14 @@ pub async fn check_source(
     auth: AuthContext,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Problem> {
-    let tenant = auth.tenant_id;
     let id = path_id(&id, "asset")?;
-    let orchestrator = engine(&state)?;
+    Ok(Json(reprocess_if_changed(&state, auth.tenant_id, id).await?))
+}
+
+/// If the asset's source changed, start a new revision (the current one keeps serving
+/// until it commits). Used by `check-source` and by watch folders.
+pub async fn reprocess_if_changed(state: &AppState, tenant: Uuid, id: Uuid) -> Result<Value, Problem> {
+    let orchestrator = engine(state)?;
     let mut tx = state.db.tenant_tx(tenant).await?;
     let asset = assets::get(&mut tx, tenant, id)
         .await?
@@ -367,7 +382,7 @@ pub async fn check_source(
         Some(r.id) != asset.current_revision_id
             && r.state().is_some_and(|s| !s.is_terminal() && s != RevisionState::Committed)
     }) {
-        return Ok(Json(json!({"changed": true, "revision_id": r.id, "state": r.state, "in_progress": true})));
+        return Ok(json!({"changed": true, "revision_id": r.id, "state": r.state, "in_progress": true}));
     }
     let conn_row = connections::get(&mut tx, tenant, asset.connection_id)
         .await?
@@ -385,15 +400,22 @@ pub async fn check_source(
         Err(e) => return Err(Problem::new(StatusCode::BAD_GATEWAY, "storage.error", "Storage error").detail(e.to_string())),
     };
     if !changed {
-        return Ok(Json(json!({"changed": false})));
+        return Ok(json!({"changed": false}));
     }
     let spec = asset.ladder.as_ref().map(|l| l.0.clone()).unwrap_or_else(default_ladder_spec);
     let revision_id = ids::new_id();
     let mut tx = state.db.tenant_tx(tenant).await?;
     let rev = revisions::insert(&mut tx, revision_id, tenant, id, &spec).await?;
+    tessera_db::webhooks::emit(
+        &mut tx,
+        tenant,
+        tessera_db::webhooks::ASSET_SOURCE_CHANGED,
+        json!({"asset_id": id, "revision_id": revision_id, "source": asset.source_path}),
+    )
+    .await?;
     tx.commit().await?;
-    start_graph(&state, &orchestrator, tenant, id, revision_id).await?;
-    Ok(Json(json!({"changed": true, "revision_id": rev.id, "state": rev.state, "in_progress": true})))
+    start_graph(state, &orchestrator, tenant, id, revision_id).await?;
+    Ok(json!({"changed": true, "revision_id": rev.id, "state": rev.state, "in_progress": true}))
 }
 
 /// `POST /v1/assets/{id}/rungs`: "Force materialization of named rungs" on the

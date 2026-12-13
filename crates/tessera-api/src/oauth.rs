@@ -13,6 +13,14 @@
 //!    `POST /v1/assets {connection_id, drive_file_id}`. `/drive/picker` is a page
 //!    that does exactly this.
 //!
+//! **Customer-owned client** (spec: "Watch-folder mode, customer-owned client"): the
+//! authorize call may carry the customer's own `client_id` and `client_secret` (a
+//! Google Cloud project of theirs, Internal user type on Workspace: no 100-user cap,
+//! no 7-day token limit) and a broader `scope` (`drive.readonly` or `drive`, for
+//! watch folders). Quotas and any Drive charges then sit on their project; their
+//! connections spend from their own project budget. They must add Tessera's
+//! callback URL to the client's authorized redirect URIs.
+//!
 //! Pending authorizations live in this API process for 10 minutes (one API node; a
 //! multi-node deployment needs them in D0, like tus sessions).
 
@@ -46,7 +54,17 @@ pub struct Pending {
     root: Option<String>,
     verifier: SecretString,
     created: Instant,
+    /// The customer's own OAuth client, if they brought one.
+    client: Option<(String, SecretString)>,
+    scope: String,
 }
+
+/// Scopes a customer-owned client may ask for (Tessera's own client: `drive.file` only).
+const CUSTOMER_SCOPES: &[(&str, &str)] = &[
+    ("drive.file", "https://www.googleapis.com/auth/drive.file"),
+    ("drive.readonly", "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"),
+    ("drive", "https://www.googleapis.com/auth/drive"),
+];
 
 fn google(state: &AppState) -> Result<&GoogleConfig, Problem> {
     state.config.google.as_ref().ok_or_else(|| {
@@ -65,6 +83,14 @@ pub struct Authorize {
     pub name: String,
     #[serde(default)]
     pub root: Option<String>,
+    /// Customer-owned client mode.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<SecretString>,
+    /// `drive.file` (default), or with a customer-owned client `drive.readonly` / `drive`.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 pub async fn authorize(
@@ -82,6 +108,34 @@ pub async fn authorize(
     {
         return Err(Problem::invalid("connection.invalid_options", vec![FieldError::new("root", m)]));
     }
+    let client = match (req.client_id.as_deref().map(str::trim), req.client_secret) {
+        (None, None) => None,
+        (Some(id), Some(secret)) if id.ends_with(".apps.googleusercontent.com") && !secret.is_empty() => {
+            Some((id.to_string(), secret))
+        }
+        _ => {
+            return Err(Problem::invalid(
+                "connection.invalid_options",
+                vec![FieldError::new("client_id", "pass both client_id (…apps.googleusercontent.com) and client_secret, or neither")],
+            ));
+        }
+    };
+    let scope = match (req.scope.as_deref().unwrap_or("drive.file"), &client) {
+        ("drive.file", _) => SCOPE.to_string(),
+        (s, Some(_)) => match CUSTOMER_SCOPES.iter().find(|(name, _)| *name == s) {
+            Some((_, full)) => full.to_string(),
+            None => {
+                return Err(Problem::invalid("connection.invalid_options", vec![FieldError::new("scope", "drive.file, drive.readonly or drive")]));
+            }
+        },
+        (_, None) => {
+            return Err(Problem::invalid(
+                "connection.invalid_options",
+                vec![FieldError::new("scope", "Tessera's own client uses drive.file only; broader scopes need your own OAuth client (client_id, client_secret)")],
+            ));
+        }
+    };
+    let client_id = client.as_ref().map(|(id, _)| id.clone()).unwrap_or_else(|| g.client_id.clone());
     let nonce = tessera_core::ids::random_token(24);
     let verifier = tessera_core::ids::random_token(48);
     let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -93,15 +147,23 @@ pub async fn authorize(
         }
         pending.insert(
             nonce.clone(),
-            Pending { tenant: auth.tenant_id, name, root: req.root, verifier: SecretString::new(verifier), created: Instant::now() },
+            Pending {
+                tenant: auth.tenant_id,
+                name,
+                root: req.root,
+                verifier: SecretString::new(verifier),
+                created: Instant::now(),
+                client,
+                scope: scope.clone(),
+            },
         );
     }
     let mut url = url::Url::parse(&g.auth_url).map_err(|_| Problem::internal("google auth url"))?;
     url.query_pairs_mut()
-        .append_pair("client_id", &g.client_id)
+        .append_pair("client_id", &client_id)
         .append_pair("redirect_uri", &redirect_uri(g))
         .append_pair("response_type", "code")
-        .append_pair("scope", SCOPE)
+        .append_pair("scope", &scope)
         // A refresh token, every time (Drive connections must outlive the session).
         .append_pair("access_type", "offline")
         .append_pair("prompt", "consent")
@@ -111,7 +173,8 @@ pub async fn authorize(
     Ok(Json(json!({
         "authorize_url": url.as_str(),
         "redirect_uri": redirect_uri(g),
-        "scope": SCOPE,
+        "scope": scope,
+        "oauth_client": if client_id == g.client_id { "tessera" } else { "customer" },
         "expires_in": PENDING_FOR.as_secs(),
     })))
 }
@@ -151,7 +214,11 @@ pub async fn callback(State(state): State<AppState>, Query(q): Query<Callback>) 
     let Ok(g) = google(&state) else {
         return page(StatusCode::SERVICE_UNAVAILABLE, "Not connected", "Google Drive is not configured on this Tessera.");
     };
-    let refresh = match exchange(g, code, &p.verifier).await {
+    let (client_id, client_secret) = match &p.client {
+        Some((id, secret)) => (id.clone(), secret.clone()),
+        None => (g.client_id.clone(), g.client_secret.clone()),
+    };
+    let (refresh, granted) = match exchange(g, &client_id, &client_secret, code, &p.verifier).await {
         Ok(r) => r,
         Err(msg) => return page(StatusCode::BAD_GATEWAY, "Not connected", &esc(&msg)),
     };
@@ -165,7 +232,13 @@ pub async fn callback(State(state): State<AppState>, Query(q): Query<Callback>) 
         account_id: None,
         path: None,
         emulate_drive: None,
-        credentials: Credentials { refresh_token: Some(refresh), ..Default::default() },
+        oauth_scope: Some(granted.unwrap_or_else(|| p.scope.clone())),
+        credentials: Credentials {
+            refresh_token: Some(refresh),
+            client_id: Some(SecretString::new(client_id)),
+            client_secret: Some(client_secret),
+            ..Default::default()
+        },
     };
     match create_connection(&state, p.tenant, req).await {
         Ok(row) => page(
@@ -183,14 +256,20 @@ pub async fn callback(State(state): State<AppState>, Query(q): Query<Callback>) 
 }
 
 /// Authorization code -> refresh token (PKCE).
-async fn exchange(g: &GoogleConfig, code: &str, verifier: &SecretString) -> Result<SecretString, String> {
+async fn exchange(
+    g: &GoogleConfig,
+    client_id: &str,
+    client_secret: &SecretString,
+    code: &str,
+    verifier: &SecretString,
+) -> Result<(SecretString, Option<String>), String> {
     let resp = reqwest::Client::new()
         .post(&g.token_url)
         .timeout(Duration::from_secs(20))
         .form(&[
             ("code", code),
-            ("client_id", g.client_id.as_str()),
-            ("client_secret", g.client_secret.expose()),
+            ("client_id", client_id),
+            ("client_secret", client_secret.expose()),
             ("redirect_uri", redirect_uri(g).as_str()),
             ("grant_type", "authorization_code"),
             ("code_verifier", verifier.expose()),
@@ -203,10 +282,11 @@ async fn exchange(g: &GoogleConfig, code: &str, verifier: &SecretString) -> Resu
     if !status.is_success() {
         return Err(format!("Google refused the code: {}", v["error"].as_str().unwrap_or("unknown error")));
     }
+    let granted = v["scope"].as_str().map(str::to_string);
     v["refresh_token"]
         .as_str()
         .filter(|t| !t.is_empty())
-        .map(SecretString::new)
+        .map(|t| (SecretString::new(t), granted))
         .ok_or_else(|| {
             "Google returned no refresh token. Remove Tessera at myaccount.google.com/permissions and connect again.".into()
         })
@@ -230,6 +310,10 @@ pub async fn picker(State(state): State<AppState>, auth: AuthContext, Path(id): 
     }
     let dek = state.tenant_dek(&mut tx, auth.tenant_id).await?;
     tx.commit().await?;
+    if row.options.0.get("oauth_client").and_then(|v| v.as_str()) == Some("customer") {
+        return Err(Problem::new(StatusCode::CONFLICT, "google.picker_tessera_client_only", "Picker unavailable")
+            .detail("the Picker runs in Tessera's Google project; a connection with your own OAuth client registers files by drive_file_id (or, from week 21, watch folders)"));
+    }
     let (conn, _) = crate::verify::open_row(&row, &dek, false)?;
     drop(dek);
     let token = conn

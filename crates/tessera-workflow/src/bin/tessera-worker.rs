@@ -38,7 +38,16 @@ struct Args {
 
 fn main() -> anyhow::Result<()> {
     let secrets = Secrets::load(SECRETS_FILE)?;
-    for key in ["TESSERA_MASTER_KEY", "TESSERA_DATABASE_URL", "TESSERA_TEMPORAL_URL"] {
+    for key in [
+        "TESSERA_MASTER_KEY",
+        "TESSERA_DATABASE_URL",
+        "TESSERA_TEMPORAL_URL",
+        "TESSERA_D3",
+        "TESSERA_D3_REGION",
+        "TESSERA_D3_ENDPOINT",
+        "TESSERA_D3_ACCESS_KEY_ID",
+        "TESSERA_D3_SECRET_ACCESS_KEY",
+    ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
         {
@@ -78,6 +87,7 @@ fn main() -> anyhow::Result<()> {
                     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "worker".into()),
                     std::process::id()
                 ),
+                d3: tessera_connector::d3::D3::from_env()?,
             });
             tracing::info!(temporal = %args.temporal_url, queue = %args.task_queue, "worker starting");
             temporal::run_worker(deps, args.temporal_url, &args.namespace, &args.task_queue).await

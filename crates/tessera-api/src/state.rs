@@ -34,6 +34,10 @@ pub struct ApiConfig {
     /// Tessera's own Google OAuth client: Drive's default mode (`drive.file` plus
     /// the Google Picker).
     pub google: Option<GoogleConfig>,
+    /// D3: Tier B assets are delivered from here, never from the drive.
+    pub d3: Option<tessera_connector::d3::D3>,
+    /// Stripe (test mode during the beta); `None`: billing endpoints answer 503.
+    pub stripe: Option<crate::billing::StripeConfig>,
 }
 
 /// Tessera's Google OAuth client and Picker settings.
@@ -85,6 +89,8 @@ impl Default for ApiConfig {
             edge_base_url: None,
             cdn: None,
             google: None,
+            d3: None,
+            stripe: None,
         }
     }
 }
@@ -111,6 +117,10 @@ pub struct Inner {
     pub(crate) edge_cache: crate::edge::EdgeCache,
     /// Google connect flows waiting for their callback: state nonce -> pending.
     pub(crate) google_pending: Mutex<HashMap<String, crate::oauth::Pending>>,
+    /// Sign-up and login rate limits.
+    pub(crate) signup_limiter: crate::accounts::Limiter,
+    /// Free-tier delivery check per tenant: (checked at, over the limit).
+    pub(crate) delivery_gate: Mutex<HashMap<Uuid, (Instant, bool)>>,
 }
 
 impl Deref for AppState {
@@ -139,6 +149,8 @@ impl AppState {
             delivery: Mutex::new(HashMap::new()),
             edge_cache: Default::default(),
             google_pending: Mutex::new(HashMap::new()),
+            signup_limiter: Default::default(),
+            delivery_gate: Mutex::new(HashMap::new()),
         }))
     }
 

@@ -1,0 +1,16 @@
+[project]
+name = "tessera-sdk"
+version = "0.1.0"
+description = "Tessera server SDK: REST API, viewer tokens, webhook verification"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+tokens = ["cryptography>=41"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["tessera_sdk"]

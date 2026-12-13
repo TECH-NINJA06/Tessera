@@ -3,136 +3,361 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Tessera dashboard</title>
+<title>Tessera</title>
 <style>
   :root { --fg:#1d2330; --muted:#667085; --line:#e4e7ec; --bg:#f8f9fb; --accent:#3559e0; --ok:#12805c; --warn:#b54708; --bad:#b42318; }
   * { box-sizing: border-box; }
-  body { margin:0; font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:var(--fg); background:var(--bg); }
-  header { display:flex; gap:12px; align-items:center; padding:12px 20px; background:#fff; border-bottom:1px solid var(--line); }
-  header h1 { font-size:16px; margin:0 12px 0 0; }
-  input, select, button { font:inherit; padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:#fff; }
+  body { margin:0; font:14px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:var(--fg); background:var(--bg); }
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:10px 20px; background:#fff; border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0 10px 0 0; }
+  input, select, button, textarea { font:inherit; padding:6px 10px; border:1px solid var(--line); border-radius:6px; background:#fff; }
   button { cursor:pointer; } button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
   nav button.active { border-color:var(--accent); color:var(--accent); }
-  main { padding:20px; max-width:1200px; margin:0 auto; }
+  main { padding:20px; max-width:1100px; margin:0 auto; }
   section { background:#fff; border:1px solid var(--line); border-radius:8px; padding:16px; margin-bottom:16px; }
-  h2 { font-size:15px; margin:0 0 12px; }
+  h2 { font-size:15px; margin:0 0 12px; } h3 { font-size:14px; margin:14px 0 6px; }
   table { width:100%; border-collapse:collapse; }
   th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { color:var(--muted); font-weight:600; font-size:12px; }
   tr.click { cursor:pointer; } tr.click:hover { background:#f2f4f7; }
   .pill { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; background:#eef2ff; }
   .s-active,.s-committed,.s-succeeded { background:#e7f6ef; color:var(--ok); }
-  .s-verifying,.s-probing,.s-encoding,.s-pending,.s-running,.s-fast_start_ready { background:#fff4e5; color:var(--warn); }
+  .s-verifying,.s-probing,.s-encoding,.s-pending,.s-running,.s-fast_start_ready,.s-queued { background:#fff4e5; color:var(--warn); }
   .s-failed,.s-deleted { background:#fdecea; color:var(--bad); }
-  .muted { color:var(--muted); } .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; }
-  .grid { display:grid; grid-template-columns: 1fr 1fr; gap:16px; }
-  video { width:100%; background:#000; border-radius:6px; }
+  .muted { color:var(--muted); } .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; word-break:break-all; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  .form { display:grid; grid-template-columns:180px 1fr; gap:8px 12px; align-items:center; max-width:640px; }
+  .banner { padding:10px 14px; border-radius:8px; margin-bottom:16px; background:#fff4e5; border:1px solid #fedf89; }
+  .banner.ok { background:#e7f6ef; border-color:#a6e9c9; }
+  .step { display:flex; gap:10px; align-items:baseline; } .step b { width:24px; }
   #err { color:var(--bad); }
+  [hidden] { display:none !important; }
+  @media (max-width: 800px) { .grid { grid-template-columns:1fr; } .form { grid-template-columns:1fr; } }
 </style>
+<script type="module" src="/player.js"></script>
 </head>
 <body>
 <header>
   <h1>Tessera</h1>
-  <input id="key" type="password" size="44" placeholder="API key: ak_… id.secret">
-  <button class="primary" onclick="saveKey()">Use key</button>
-  <nav>
-    <button data-tab="assets" class="active">Assets</button>
+  <nav id="tabs" hidden>
+    <button data-tab="start">Get started</button>
+    <button data-tab="assets">Assets</button>
     <button data-tab="connections">Connections</button>
-    <button data-tab="usage">Usage</button>
+    <button data-tab="webhooks">Webhooks</button>
+    <button data-tab="keys">API keys</button>
+    <button data-tab="billing">Plan &amp; usage</button>
   </nav>
-  <span id="err"></span>
+  <span id="who" class="muted"></span>
+  <button id="signout" hidden onclick="signOut()">Sign out</button>
+  <span id="err" role="alert"></span>
 </header>
 <main>
-  <div id="assets">
+  <!-- Signed out -->
+  <div id="auth">
+    <section>
+      <h2>Create an account</h2>
+      <p class="muted">Free tier: 1,000 encoded minutes and 100,000 delivered minutes a month. Your video stays in your own storage.</p>
+      <div class="form">
+        <label for="su-email">Email</label><input id="su-email" type="email" autocomplete="email">
+        <label for="su-org">Organization</label><input id="su-org" autocomplete="organization">
+        <label for="su-pw">Password (10+ characters)</label><input id="su-pw" type="password" autocomplete="new-password">
+        <span></span><button class="primary" onclick="signUp()">Create account</button>
+      </div>
+    </section>
+    <section>
+      <h2>Sign in</h2>
+      <div class="form">
+        <label for="li-email">Email</label><input id="li-email" type="email" autocomplete="username">
+        <label for="li-pw">Password</label><input id="li-pw" type="password" autocomplete="current-password">
+        <span></span><button class="primary" onclick="signIn()">Sign in</button>
+        <label for="key">Or an API key</label><span><input id="key" type="password" size="40" placeholder="ak_….secret"> <button onclick="useKey()">Use key</button></span>
+      </div>
+    </section>
+  </div>
+
+  <div id="banners"></div>
+
+  <!-- Get started: connect storage, register a video, watch it -->
+  <div id="start" hidden>
+    <section>
+      <h2>1. Connect your storage</h2>
+      <p class="muted">Tessera reads your videos where they are and writes renditions into one folder (the root) of the same bucket. Give it a key scoped to that bucket.</p>
+      <div class="form">
+        <label for="c-provider">Provider</label>
+        <select id="c-provider" onchange="providerFields()">
+          <option value="r2">Cloudflare R2</option><option value="s3">Amazon S3</option><option value="b2">Backblaze B2</option>
+          <option value="s3_compatible">Other S3-compatible</option><option value="gcs">Google Cloud Storage</option>
+          <option value="fs">Local folder (development)</option>
+        </select>
+        <label for="c-name">Name</label><input id="c-name" value="my-storage">
+        <label class="f-bucket" for="c-bucket">Bucket</label><input class="f-bucket" id="c-bucket">
+        <label class="f-account" for="c-account">Cloudflare account ID</label><input class="f-account" id="c-account" placeholder="32 hex characters">
+        <label class="f-region" for="c-region">Region</label><input class="f-region" id="c-region" placeholder="us-east-1">
+        <label class="f-endpoint" for="c-endpoint">Endpoint</label><input class="f-endpoint" id="c-endpoint" placeholder="https://s3.us-east-005.backblazeb2.com">
+        <label class="f-keys" for="c-akid">Access key ID</label><input class="f-keys" id="c-akid">
+        <label class="f-keys" for="c-secret">Secret access key</label><input class="f-keys" id="c-secret" type="password">
+        <label class="f-gcs" for="c-sa">Service account JSON</label><textarea class="f-gcs" id="c-sa" rows="3"></textarea>
+        <label class="f-path" for="c-path">Folder path</label><input class="f-path" id="c-path" placeholder="D:\media">
+        <label for="c-root">Tessera folder (root)</label><input id="c-root" value="tessera">
+        <span></span><button class="primary" onclick="connect()">Connect</button>
+      </div>
+      <p id="c-status" class="muted"></p>
+    </section>
+    <section>
+      <h2>2. Register a video</h2>
+      <div class="form">
+        <label for="a-conn">Connection</label><select id="a-conn"></select>
+        <label for="a-path">Path in the bucket</label><input id="a-path" placeholder="videos/launch.mp4">
+        <span></span><button class="primary" onclick="register()">Process it</button>
+      </div>
+      <p id="a-status" class="muted"></p>
+    </section>
+    <section>
+      <h2>3. Watch it</h2>
+      <div id="w-player"><p class="muted">Your video appears here as soon as its first rendition is ready.</p></div>
+    </section>
+  </div>
+
+  <div id="assets" hidden>
     <section><h2>Assets</h2><table id="asset-table"></table></section>
     <div id="asset-detail"></div>
   </div>
   <div id="connections" hidden><section><h2>Connections</h2><table id="conn-table"></table></section></div>
-  <div id="usage" hidden><section><h2>Usage, last 30 days</h2><table id="usage-table"></table></section></div>
+  <div id="webhooks" hidden>
+    <section><h2>Webhook endpoints</h2>
+      <p><input id="wh-url" size="50" placeholder="https://example.com/tessera-webhooks"> <button class="primary" onclick="addWebhook()">Add endpoint</button></p>
+      <p id="wh-secret" class="mono"></p><table id="wh-table"></table></section>
+    <section><h2>Delivery log</h2><p><select id="wh-state" onchange="loadWebhooks()"><option value="">All</option><option value="failed">Dead letters</option><option value="pending">Retrying</option><option value="succeeded">Delivered</option></select></p>
+      <table id="wd-table"></table></section>
+  </div>
+  <div id="keys" hidden><section><h2>API keys</h2><p><input id="k-name" placeholder="name"> <button class="primary" onclick="addKey()">Create key</button></p>
+    <p id="k-secret" class="mono"></p><table id="k-table"></table></section></div>
+  <div id="billing" hidden><section><h2>Plan</h2><div id="b-plan"></div></section>
+    <section><h2>Usage, last 30 days</h2><table id="usage-table"></table></section>
+    <section><h2>Viewers, last 7 days</h2><div id="views"></div></section></div>
 </main>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
 <script>
 const $ = (s) => document.querySelector(s);
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pill = (s) => `<span class="pill s-${esc(s)}">${esc(s)}</span>`;
-let key = sessionStorage.getItem('tessera-key') || '';
-$('#key').value = key;
-function saveKey() { key = $('#key').value.trim(); sessionStorage.setItem('tessera-key', key); refresh(); }
+let token = sessionStorage.getItem('tessera-key') || '';
+let me = null;
+const TABS = ['start', 'assets', 'connections', 'webhooks', 'keys', 'billing'];
+
 async function api(path, opts = {}) {
-  const r = await fetch(path, { ...opts, headers: { authorization: 'Bearer ' + key, ...(opts.headers || {}) } });
-  const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(body.detail || body.title || r.status);
+  const headers = { ...(opts.headers || {}) };
+  if (token) headers.authorization = 'Bearer ' + token;
+  if (opts.body) headers['content-type'] = 'application/json';
+  const r = await fetch(path, { ...opts, headers });
+  const body = r.status === 204 ? {} : await r.json().catch(() => ({}));
+  if (r.status === 401 && token) { signOut(); }
+  if (!r.ok) { const e = new Error(body.detail || body.title || ('HTTP ' + r.status)); e.code = body.code; e.body = body; throw e; }
   return body;
 }
+const post = (path, body) => api(path, { method: 'POST', body: body ? JSON.stringify(body) : undefined });
+const say = (m) => { $('#err').textContent = m || ''; };
+
+async function signUp() {
+  say();
+  try {
+    const r = await post('/v1/signup', { email: $('#su-email').value, password: $('#su-pw').value, organization: $('#su-org').value || undefined });
+    token = r.session.token; sessionStorage.setItem('tessera-key', token);
+    sessionStorage.setItem('tessera-new-key', r.api_key.secret);
+    if (r.verification_url) sessionStorage.setItem('tessera-verify', r.verification_url);
+    await enter('start');
+  } catch (e) { say(e.body && e.body.errors ? e.body.errors.map(x => `${x.field}: ${x.message}`).join('; ') : e.message); }
+}
+async function signIn() {
+  say();
+  try {
+    const r = await post('/v1/login', { email: $('#li-email').value, password: $('#li-pw').value });
+    token = r.session.token; sessionStorage.setItem('tessera-key', token);
+    await enter('assets');
+  } catch (e) { say(e.message); }
+}
+async function useKey() { token = $('#key').value.trim(); sessionStorage.setItem('tessera-key', token); await enter('assets'); }
+async function signOut() {
+  if (token.startsWith('ses_')) await fetch('/v1/logout', { method: 'POST', headers: { authorization: 'Bearer ' + token } }).catch(() => {});
+  token = ''; me = null; sessionStorage.clear();
+  $('#auth').hidden = false; $('#tabs').hidden = true; $('#signout').hidden = true; $('#who').textContent = ''; $('#banners').innerHTML = '';
+  for (const t of TABS) $('#' + t).hidden = true;
+}
+
+async function enter(tab) {
+  try { me = await api('/v1/me'); } catch (e) { say(e.message); return; }
+  $('#auth').hidden = true; $('#tabs').hidden = false; $('#signout').hidden = false;
+  $('#who').textContent = `${me.organization} · ${me.plan}`;
+  banners();
+  show(tab);
+}
+function banners() {
+  const out = [];
+  const newKey = sessionStorage.getItem('tessera-new-key');
+  if (newKey) out.push(`<div class="banner ok">Your API key (shown once, copy it now): <span class="mono">${esc(newKey)}</span> <button onclick="sessionStorage.removeItem('tessera-new-key'); banners()">Done</button></div>`);
+  if (!me.email_verified) {
+    const link = sessionStorage.getItem('tessera-verify');
+    out.push(`<div class="banner">Verify your email to process and publish video. ${link ? `<a href="${esc(link)}" target="_blank" onclick="setTimeout(() => enter('start'), 1500)">Verify now</a> (development)` : 'Check your inbox for the link.'} <button onclick="enter('start')">I verified</button></div>`);
+  }
+  $('#banners').innerHTML = out.join('');
+}
 function show(tab) {
-  for (const b of document.querySelectorAll('nav button')) b.classList.toggle('active', b.dataset.tab === tab);
-  for (const id of ['assets', 'connections', 'usage']) $('#' + id).hidden = id !== tab;
+  for (const b of document.querySelectorAll('#tabs button')) b.classList.toggle('active', b.dataset.tab === tab);
+  for (const t of TABS) $('#' + t).hidden = t !== tab;
   refresh();
 }
-for (const b of document.querySelectorAll('nav button')) b.onclick = () => show(b.dataset.tab);
+for (const b of document.querySelectorAll('#tabs button')) b.onclick = () => show(b.dataset.tab);
+
 async function refresh() {
-  $('#err').textContent = '';
-  if (!key) { $('#err').textContent = 'Paste an API key to start.'; return; }
+  say();
   try {
+    if (!$('#start').hidden) await loadStart();
     if (!$('#assets').hidden) await loadAssets();
     if (!$('#connections').hidden) await loadConnections();
-    if (!$('#usage').hidden) await loadUsage();
-  } catch (e) { $('#err').textContent = e.message; }
+    if (!$('#webhooks').hidden) await loadWebhooks();
+    if (!$('#keys').hidden) await loadKeys();
+    if (!$('#billing').hidden) await loadBilling();
+  } catch (e) { say(e.message); }
 }
+
+// Get started
+function providerFields() {
+  const p = $('#c-provider').value;
+  const on = { bucket: p !== 'fs', account: p === 'r2', region: p === 's3' || p === 'b2', endpoint: p === 'b2' || p === 's3_compatible', keys: ['r2', 's3', 'b2', 's3_compatible'].includes(p), gcs: p === 'gcs', path: p === 'fs' };
+  for (const [k, v] of Object.entries(on)) for (const el of document.querySelectorAll('.f-' + k)) el.hidden = !v;
+}
+providerFields();
+async function loadStart() {
+  const { data } = await api('/v1/connections?limit=100');
+  const active = data.filter(c => c.state === 'active');
+  $('#a-conn').innerHTML = active.map(c => `<option value="${esc(c.id)}">${esc(c.name)} (${esc(c.provider)})</option>`).join('') || '<option value="">connect storage first</option>';
+}
+async function connect() {
+  const p = $('#c-provider').value;
+  const body = { name: $('#c-name').value.trim(), provider: p, root: $('#c-root').value.trim() || undefined };
+  const v = (id) => $(id).value.trim() || undefined;
+  if (p !== 'fs') body.bucket = v('#c-bucket');
+  if (p === 'r2') body.account_id = v('#c-account');
+  if (p === 's3' || p === 'b2') body.region = v('#c-region');
+  if (p === 'b2' || p === 's3_compatible') body.endpoint = v('#c-endpoint');
+  if (['r2', 's3', 'b2', 's3_compatible'].includes(p)) body.credentials = { access_key_id: v('#c-akid'), secret_access_key: v('#c-secret') };
+  if (p === 'gcs') body.credentials = { service_account_json: v('#c-sa') };
+  if (p === 'fs') body.path = v('#c-path');
+  $('#c-status').textContent = 'Checking the connection (reads, writes, ranges, permissions)…';
+  try {
+    let c = await post('/v1/connections', body);
+    while (c.state === 'verifying') { await new Promise(r => setTimeout(r, 1500)); c = await api('/v1/connections/' + c.id); }
+    $('#c-status').innerHTML = c.state === 'active' ? `${pill('active')} Connected.` : `${pill(c.state)} ${esc(c.last_error ? c.last_error.detail || c.last_error.code : '')}`;
+    await loadStart();
+  } catch (e) { $('#c-status').textContent = e.message; }
+}
+async function register() {
+  const conn = $('#a-conn').value; const path = $('#a-path').value.trim();
+  if (!conn || !path) { $('#a-status').textContent = 'Choose a connection and a path.'; return; }
+  try {
+    let a = await post('/v1/assets', { connection_id: conn, path });
+    const steps = { pending: 'queued', probing: 'reading the file', fast_start_ready: 'first rendition ready, building the ladder', encoding: 'encoding', committed: 'ready', failed: 'failed' };
+    let pb = null;
+    for (;;) {
+      a = await api('/v1/assets/' + a.id);
+      $('#a-status').innerHTML = `${pill(a.state)} ${esc(steps[a.state] || a.state)} ${a.error ? esc(a.error.detail || a.error.code) : ''}`;
+      if (!pb && ['fast_start_ready', 'encoding', 'committed'].includes(a.state)) {
+        pb = await post('/v1/playback-ids', { asset_id: a.id, policy: 'public' });
+        mountPlayer($('#w-player'), pb);
+      }
+      if (a.state === 'committed' || a.state === 'failed') break;
+      await new Promise(r => setTimeout(r, 2000));
+    }
+  } catch (e) { $('#a-status').textContent = e.code === 'account.unverified' ? 'Verify your email first (see the banner above).' : e.message; }
+}
+function mountPlayer(el, pb) {
+  const edge = pb.hls_url.slice(0, pb.hls_url.lastIndexOf('/'));
+  el.innerHTML = `<tessera-player edge="${esc(edge)}" playback-id="${esc(pb.id)}" label="Your video"></tessera-player>
+    <p class="muted">HLS: <span class="mono">${esc(pb.hls_url)}</span></p>`;
+}
+
+// Assets
 async function loadAssets() {
   const { data } = await api('/v1/assets?limit=100');
-  $('#asset-table').innerHTML = '<tr><th>Asset</th><th>Path</th><th>State</th><th>Duration</th><th>Created</th></tr>' +
-    data.slice().reverse().map(a => `<tr class="click" onclick="loadAsset('${esc(a.id)}')"><td class="mono">${esc(a.id)}</td>
-      <td>${esc(a.path)}</td><td>${pill(a.state)}</td><td>${a.duration_s ? a.duration_s.toFixed(1) + ' s' : ''}</td>
-      <td class="muted">${esc(a.created_at)}</td></tr>`).join('');
+  $('#asset-table').innerHTML = '<tr><th>Path</th><th>State</th><th>Policy</th><th>Duration</th><th>Created</th></tr>' +
+    data.slice().reverse().map(a => `<tr class="click" onclick="loadAsset('${esc(a.id)}')"><td>${esc(a.path)}</td><td>${pill(a.state)}</td>
+      <td>${esc(a.storage_policy)}</td><td>${a.duration_s ? a.duration_s.toFixed(1) + ' s' : ''}</td><td class="muted">${esc(a.created_at)}</td></tr>`).join('');
 }
 async function loadAsset(id) {
   const a = await api('/v1/assets/' + id);
   const rev = a.revisions[0] || { jobs: [] };
   const jobs = (rev.jobs || []).map(j => `<tr><td>${esc(j.kind)}</td><td>${pill(j.state)}</td><td>${esc(j.attempts)}</td>
       <td class="muted">${esc(j.started_at)}</td><td class="mono">${esc(JSON.stringify(j.error || j.detail || {})).slice(0, 160)}</td></tr>`).join('');
-  const pids = (a.playback_ids || []).map(p => `<tr><td class="mono">${esc(p.id)}</td><td>${esc(p.policy)}</td>
-      <td>${p.policy === 'public' ? `<button onclick="play('${esc(p.hls_url)}')">Play</button>` : '<span class="muted">needs a signed token</span>'}</td></tr>`).join('');
+  const pub = (a.playback_ids || []).find(p => p.policy === 'public');
   $('#asset-detail').innerHTML = `<div class="grid">
     <section><h2>${esc(a.path)} ${pill(a.state)}</h2>
-      <p class="muted">Revision <span class="mono">${esc(rev.id)}</span>, rungs: ${esc((rev.rungs_materialized || []).join(', '))}</p>
-      ${a.error ? `<p id="err">${esc(a.error.code)}: ${esc(a.error.detail)}</p>` : ''}
-      <h2>Job timeline</h2><table><tr><th>Step</th><th>State</th><th>Attempts</th><th>Started</th><th>Detail</th></tr>${jobs}</table>
-      <h2 style="margin-top:12px">Playback IDs</h2><table>${pids || '<tr><td class="muted">none</td></tr>'}</table>
-      <p><button onclick="newPlayback('${esc(a.id)}')">Create public playback ID</button>
-         <button onclick="removeAsset('${esc(a.id)}')">Delete asset</button></p></section>
-    <section><h2>Player</h2><video id="player" controls playsinline></video>
-      <p class="muted mono">${esc(JSON.stringify(a.metadata && a.metadata.video ? {codec: a.metadata.video.codec, size: a.metadata.video.width + 'x' + a.metadata.video.height, fps: a.metadata.video.fps} : {}))}</p></section></div>`;
+      <p class="muted">Rungs: ${esc((a.rungs_materialized || []).join(', '))}${(a.rungs_pending || []).length ? ` · on demand: ${esc(a.rungs_pending.join(', '))}` : ''}</p>
+      ${a.error ? `<p style="color:var(--bad)">${esc(a.error.code)}: ${esc(a.error.detail)}</p>` : ''}
+      <h3>Job timeline</h3><table><tr><th>Step</th><th>State</th><th>Attempts</th><th>Started</th><th>Detail</th></tr>${jobs}</table>
+      <p><button onclick="newPlayback('${esc(a.id)}')">Create public playback ID</button> <button onclick="removeAsset('${esc(a.id)}')">Delete asset</button></p></section>
+    <section><h2>Player</h2><div id="d-player">${pub ? '' : '<p class="muted">Create a public playback ID to watch here.</p>'}</div></section></div>`;
+  if (pub) mountPlayer($('#d-player'), pub);
 }
-function play(url) {
-  const v = $('#player');
-  if (v.canPlayType('application/vnd.apple.mpegurl')) { v.src = url; }
-  else if (window.Hls && Hls.isSupported()) { const h = new Hls(); h.loadSource(url); h.attachMedia(v); }
-  v.play().catch(() => {});
-}
-async function newPlayback(asset) {
-  await api('/v1/playback-ids', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ asset_id: asset, policy: 'public' }) });
-  loadAsset(asset);
-}
+async function newPlayback(asset) { await post('/v1/playback-ids', { asset_id: asset, policy: 'public' }); loadAsset(asset); }
 async function removeAsset(asset) {
   if (!confirm('Delete this asset and its Tessera folders? The source file is kept.')) return;
-  await api('/v1/assets/' + asset, { method: 'DELETE' });
-  $('#asset-detail').innerHTML = ''; loadAssets();
+  await api('/v1/assets/' + asset, { method: 'DELETE' }); $('#asset-detail').innerHTML = ''; loadAssets();
 }
+
+// Connections
 async function loadConnections() {
   const { data } = await api('/v1/connections?limit=100');
-  $('#conn-table').innerHTML = '<tr><th>Name</th><th>Provider</th><th>Bucket</th><th>Root</th><th>State</th><th>Last error</th></tr>' +
-    data.map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.provider)}</td><td>${esc(c.bucket || c.path)}</td><td class="mono">${esc(c.root)}</td>
-      <td>${pill(c.state)}</td><td class="muted">${esc(c.last_error ? c.last_error.code : '')}</td></tr>`).join('');
+  $('#conn-table').innerHTML = '<tr><th>Name</th><th>Provider</th><th>Bucket</th><th>Root</th><th>State</th><th>Health</th></tr>' +
+    data.map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.provider)}</td><td>${esc(c.bucket || c.path || '')}</td><td class="mono">${esc(c.root)}</td>
+      <td>${pill(c.state)}</td><td class="muted">${esc(c.last_error ? c.last_error.code : c.health && !c.health.ok ? c.health.code : '')}</td></tr>`).join('');
 }
-async function loadUsage() {
+
+// Webhooks
+async function addWebhook() {
+  try { const e = await post('/v1/webhook-endpoints', { url: $('#wh-url').value.trim() }); $('#wh-secret').textContent = `Signing secret (shown once): ${e.secret}`; loadWebhooks(); }
+  catch (e) { say(e.message); }
+}
+async function loadWebhooks() {
+  const { data } = await api('/v1/webhook-endpoints');
+  $('#wh-table').innerHTML = '<tr><th>URL</th><th>Events</th><th></th></tr>' + data.map(e => `<tr><td class="mono">${esc(e.url)}</td>
+    <td>${esc(e.event_types.join(', ') || 'all')}</td><td><button onclick="post('/v1/webhook-endpoints/${esc(e.id)}/test').then(loadWebhooks)">Send test</button>
+    <button onclick="api('/v1/webhook-endpoints/${esc(e.id)}', {method: 'DELETE'}).then(loadWebhooks)">Delete</button></td></tr>`).join('');
+  const st = $('#wh-state').value;
+  const d = await api('/v1/webhook-deliveries' + (st ? '?state=' + st : ''));
+  $('#wd-table').innerHTML = '<tr><th>Event</th><th>State</th><th>Attempts</th><th>Last</th><th></th></tr>' + d.data.map(x => `<tr><td>${esc(x.type)} <span class="mono muted">${esc(x.event_id)}</span></td>
+    <td>${pill(x.state)}</td><td>${esc(x.attempts)}</td><td class="muted">${esc(x.last_status || '')} ${esc(x.last_error || '')}</td>
+    <td>${x.state !== 'pending' ? `<button onclick="post('/v1/webhook-deliveries/${esc(x.event_id)}/${esc(x.endpoint_id)}/replay').then(loadWebhooks)">Replay</button>` : ''}</td></tr>`).join('');
+}
+
+// API keys
+async function addKey() {
+  try { const k = await post('/v1/api-keys', { name: $('#k-name').value.trim() || 'key' }); $('#k-secret').textContent = `New key (shown once): ${k.token}`; loadKeys(); }
+  catch (e) { say(e.message); }
+}
+async function loadKeys() {
+  const { data } = await api('/v1/api-keys');
+  $('#k-table').innerHTML = '<tr><th>Name</th><th>ID</th><th>Last used</th><th></th></tr>' + data.map(k => `<tr><td>${esc(k.name)}</td><td class="mono">${esc(k.id)}</td>
+    <td class="muted">${esc(k.last_used_at || '')}</td><td>${k.revoked_at ? pill('revoked') : `<button onclick="api('/v1/api-keys/${esc(k.id)}', {method: 'DELETE'}).then(loadKeys)">Revoke</button>`}</td></tr>`).join('');
+}
+
+// Plan, usage, viewers
+async function loadBilling() {
+  const b = await api('/v1/billing');
+  const pct = (u, l) => l ? ` (${Math.round(100 * u / l)}% of ${l.toLocaleString()})` : '';
+  $('#b-plan').innerHTML = `<p>Plan: <b>${esc(b.plan)}</b></p>
+    <p>This month: ${Math.round(b.month.encoded_minutes).toLocaleString()} encoded minutes${pct(b.month.encoded_minutes, b.limits && b.limits.encoded_minutes)},
+       ${Math.round(b.month.delivered_minutes).toLocaleString()} delivered minutes${pct(b.month.delivered_minutes, b.limits && b.limits.delivered_minutes)}</p>
+    ${b.plan === 'free' ? (b.stripe.configured ? '<button class="primary" onclick="upgrade()">Upgrade to Pro</button>' : '<p class="muted">Billing is not configured on this Tessera.</p>') : ''}`;
   const u = await api('/v1/usage');
   const fmt = (k, q) => k.endsWith('bytes') || k.endsWith('written') ? (q / 1e6).toFixed(2) + ' MB' : (Math.round(q * 1000) / 1000).toString();
   $('#usage-table').innerHTML = '<tr><th>Kind</th><th>Quantity</th><th>Events</th></tr>' +
     u.usage.map(l => `<tr><td>${esc(l.kind)}</td><td>${fmt(l.kind, l.quantity)}</td><td>${esc(l.events)}</td></tr>`).join('');
+  const v = (await api('/v1/analytics/views')).views;
+  $('#views').innerHTML = `<p>${esc(v.sessions)} sessions · startup ${v.avg_startup_ms ? Math.round(v.avg_startup_ms) + ' ms avg' : 'n/a'} ·
+    rebuffering ${v.rebuffer_ratio != null ? (100 * v.rebuffer_ratio).toFixed(2) + '%' : 'n/a'} · ${esc(v.sessions_with_errors)} with errors</p>`;
 }
-refresh();
-setInterval(() => { if (!$('#assets').hidden && !$('#asset-detail').innerHTML) loadAssets().catch(() => {}); }, 5000);
+async function upgrade() { try { const c = await post('/v1/billing/checkout', { plan: 'pro' }); location.href = c.url; } catch (e) { say(e.message); } }
+
+if (token) enter(new URLSearchParams(location.search).get('billing') ? 'billing' : 'assets');
 </script>
 </body>
 </html>

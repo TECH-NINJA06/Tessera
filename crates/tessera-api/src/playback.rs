@@ -78,6 +78,7 @@ pub async fn create(
     if !errs.is_empty() {
         return Err(Problem::invalid("playback_id.invalid", errs));
     }
+    crate::accounts::require_verified(&state, auth.tenant_id).await?;
     let mut tx = state.db.tenant_tx(auth.tenant_id).await?;
     if assets::get(&mut tx, auth.tenant_id, req.asset_id).await?.is_none() {
         return Err(Problem::invalid(

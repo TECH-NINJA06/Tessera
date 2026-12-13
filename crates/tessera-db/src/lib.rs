@@ -13,6 +13,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Postgres};
 use uuid::Uuid;
 
+pub mod accounts;
 pub mod api_keys;
 pub mod assets;
 pub mod bootstrap;
@@ -21,10 +22,13 @@ pub mod demand;
 pub mod idempotency;
 pub mod jobs;
 pub mod playback;
+pub mod qoe;
 pub mod revisions;
 pub mod tenants;
 pub mod uploads;
 pub mod usage;
+pub mod watch;
+pub mod webhooks;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -115,4 +119,18 @@ pub fn is_unique_violation(e: &sqlx::Error, constraint: &str) -> bool {
 /// Page size bounds for list endpoints.
 pub fn clamp_limit(limit: Option<i64>) -> i64 {
     limit.unwrap_or(50).clamp(1, 100)
+}
+
+/// Service-wide health numbers for the status page (aggregates, no tenant data).
+#[derive(Debug, Clone, serde::Serialize, sqlx::FromRow)]
+pub struct ServiceStatus {
+    pub webhooks_pending: i64,
+    pub webhook_oldest_seconds: Option<f64>,
+    pub watch_folders_stale: i64,
+    pub revisions_in_flight: i64,
+    pub oldest_in_flight_seconds: Option<f64>,
+}
+
+pub async fn service_status(conn: &mut sqlx::PgConnection) -> Result<ServiceStatus, sqlx::Error> {
+    sqlx::query_as("SELECT * FROM tessera_status()").fetch_one(conn).await
 }

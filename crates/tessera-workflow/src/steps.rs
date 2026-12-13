@@ -37,6 +37,17 @@ pub struct Deps {
     /// Recorded on job rows.
     pub worker_id: String,
     pub media: crate::media::MediaConfig,
+    /// D3: where Tier B renditions are pinned for delivery (`None`: not configured;
+    /// Tier B media is then only in the drive).
+    pub d3: Option<tessera_connector::d3::D3>,
+}
+
+/// A second copy of everything a revision writes (Tier B: D3).
+#[derive(Clone)]
+pub struct Mirror {
+    pub conn: Arc<Connection>,
+    /// `d3/<tenant>/<asset>/<revision>`
+    pub prefix: String,
 }
 
 /// A revision with everything a step needs to work on it.
@@ -46,6 +57,8 @@ pub struct Loaded {
     pub conn: Arc<Connection>,
     /// Tessera root prefix of the connection.
     pub root: String,
+    /// Tier B with D3 configured: every object written also goes to D3.
+    pub mirror: Option<Mirror>,
 }
 
 impl Loaded {
@@ -94,12 +107,19 @@ pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> 
     );
     drop(dek);
     match opened {
-        Ok((c, _)) => Ok(Loaded {
-            rev,
-            asset,
-            conn: Arc::new(c),
-            root: conn_row.root,
-        }),
+        Ok((c, _)) => {
+            let mirror = deps.d3.as_ref().filter(|_| c.tier() == tessera_connector::Tier::B).map(|d3| Mirror {
+                conn: d3.conn.clone(),
+                prefix: tessera_connector::d3::D3::revision_prefix(t, asset.id, rev.id),
+            });
+            Ok(Loaded {
+                rev,
+                asset,
+                conn: Arc::new(c),
+                root: conn_row.root,
+                mirror,
+            })
+        }
         Err(e) => Err(fatal(deps, job, "connection.invalid", e.to_string()).await),
     }
 }
@@ -197,7 +217,17 @@ pub async fn fail_revision(
         .await
         .map_err(retry)?
     {
-        Transition::Applied | Transition::AlreadyThere | Transition::NotFound => {}
+        Transition::Applied => {
+            tessera_db::webhooks::emit(
+                &mut tx,
+                t,
+                tessera_db::webhooks::ASSET_FAILED,
+                json!({"asset_id": job.asset_id, "revision_id": job.revision_id, "error": err}),
+            )
+            .await
+            .map_err(retry)?;
+        }
+        Transition::AlreadyThere | Transition::NotFound => {}
         // Committed or superseded: a late failure report must not undo it.
         Transition::Refused(_) => {}
     }
@@ -395,6 +425,14 @@ pub async fn probe(
             revisions::transition(&mut tx, t, rev.id, RevisionState::Failed, Some(&err))
                 .await
                 .map_err(retry)?;
+            tessera_db::webhooks::emit(
+                &mut tx,
+                t,
+                tessera_db::webhooks::ASSET_FAILED,
+                json!({"asset_id": asset.id, "revision_id": rev.id, "error": err}),
+            )
+            .await
+            .map_err(retry)?;
             jobs::finish(&mut tx, t, job_row.id, JobState::Failed, Some(&detail), Some(&err))
                 .await
                 .map_err(retry)?;

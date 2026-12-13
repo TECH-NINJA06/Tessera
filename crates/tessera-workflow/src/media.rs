@@ -241,11 +241,23 @@ fn rendition_from(
     (r, files)
 }
 
+/// Write `files` under `prefix` (recorded for the commit verifier), and to the
+/// mirror (D3) when the revision has one.
 async fn upload(
     conn: &Connection,
     prefix: &str,
     files: Vec<(String, Bytes)>,
+    mirror: Option<&crate::steps::Mirror>,
 ) -> Result<Vec<ObjectRecord>, StepError> {
+    if let Some(m) = mirror {
+        let copies = files.iter().map(|(rel, data)| {
+            let path = format!("{}/{rel}", m.prefix);
+            async move { m.conn.write(&path, data.clone()).await }
+        });
+        for r in futures::future::join_all(copies).await {
+            r.map_err(retry)?;
+        }
+    }
     let mut out = Vec::with_capacity(files.len());
     let mut files = files.into_iter().peekable();
     while files.peek().is_some() {
@@ -337,6 +349,18 @@ fn commit_body(
         "objects": objects,
         "tessera": env!("CARGO_PKG_VERSION"),
     })
+}
+
+/// The commit record, also in the mirror (written after the drive's commit, so D3
+/// never claims a generation the drive does not have).
+async fn mirror_commit(l: &Loaded, body: &Value) -> Result<(), StepError> {
+    if let Some(m) = &l.mirror {
+        m.conn
+            .write(&format!("{}/{}", m.prefix, commit::COMMIT_FILE), commit::seal(body))
+            .await
+            .map_err(retry)?;
+    }
+    Ok(())
 }
 
 fn commit_err(e: CommitError) -> StepError {
@@ -600,11 +624,11 @@ pub async fn fast_start(
     }
     let prefix = l.revision_prefix();
     // Media first, manifests last: nothing references an object before it exists.
-    let mut records = upload(&l.conn, &prefix, files).await?;
+    let mut records = upload(&l.conn, &prefix, files, l.mirror.as_ref()).await?;
     let (mfiles, index) = manifests(job.asset_id, job.revision_id, &renditions, &captions);
     let index_sha = sha256_hex(&serde_json::to_vec_pretty(&index).expect("index serializes"));
     let bytes_out: u64 = records.iter().map(|r| r.size).sum::<u64>();
-    records.extend(upload(&l.conn, &prefix, mfiles).await?);
+    records.extend(upload(&l.conn, &prefix, mfiles, l.mirror.as_ref()).await?);
     let source_version = l.asset.source_version.as_ref().map(|v| v.0.clone()).unwrap_or(Value::Null);
     let body = commit_body(
         1,
@@ -620,6 +644,7 @@ pub async fn fast_start(
     commit::commit_generation(&l.conn, &prefix, &records, &body, 1)
         .await
         .map_err(commit_err)?;
+    mirror_commit(&l, &body).await?;
     let checksum = sha256_hex(&commit::seal(&body));
 
     let ids: Vec<String> = renditions.iter().map(|r| r.id.clone()).collect();
@@ -646,6 +671,14 @@ pub async fn fast_start(
     revisions::record_commit(&mut tx, t, l.rev.id, 1, &checksum, &[FAST_START_RUNG.to_string()])
         .await
         .map_err(retry)?;
+    tessera_db::webhooks::emit(
+        &mut tx,
+        t,
+        tessera_db::webhooks::ASSET_FAST_START_READY,
+        json!({"asset_id": l.asset.id, "revision_id": l.rev.id, "generation": 1, "renditions": ids}),
+    )
+    .await
+    .map_err(retry)?;
     // Metered in the same transaction as the state change: exactly once per step.
     let minutes = info.duration_s / 60.0;
     let video_renditions = renditions
@@ -921,7 +954,14 @@ fn chunk_timeout(deps: &Deps) -> Duration {
 }
 
 /// Upload a chunk's segments and describe them.
-async fn upload_chunk(conn: &Connection, prefix: &str, index: u64, out: ChunkOut, layout: Layout) -> Result<ChunkResult, StepError> {
+async fn upload_chunk(
+    conn: &Connection,
+    prefix: &str,
+    index: u64,
+    out: ChunkOut,
+    layout: Layout,
+    mirror: Option<&crate::steps::Mirror>,
+) -> Result<ChunkResult, StepError> {
     let mut files = vec![];
     let mut rungs = vec![];
     for (id, init, track, segs) in out.rungs {
@@ -929,7 +969,7 @@ async fn upload_chunk(conn: &Connection, prefix: &str, index: u64, out: ChunkOut
         files.extend(fl);
         rungs.push(ChunkRung { id, init: init.to_vec(), track, segments: refs });
     }
-    let records = upload(conn, prefix, files).await?;
+    let records = upload(conn, prefix, files, mirror).await?;
     Ok(ChunkResult { index, encode_s: out.encode_s, records, rungs })
 }
 
@@ -1034,6 +1074,7 @@ async fn add_rungs(
                     last_index: chunk_plan.chunks.last().map(|c| c.index).unwrap_or(0),
                 });
                 let conn = l.conn.clone();
+                let mirror_all = l.mirror.clone();
                 let layout = Layout::for_connection(deps, &l.conn);
                 let rev_id = l.rev.id;
                 let worker = deps.worker_id.clone();
@@ -1046,11 +1087,11 @@ async fn add_rungs(
                     deps.media.chunk_parallelism,
                     deps.media.straggler_factor,
                     |c, out| {
-                        let (conn, prefix, db, worker, wf) =
-                            (conn.clone(), prefix_c.clone(), db.clone(), worker.clone(), wf.clone());
+                        let (conn, prefix, db, worker, wf, mirror) =
+                            (conn.clone(), prefix_c.clone(), db.clone(), worker.clone(), wf.clone(), mirror_all.clone());
                         async move {
                             let encode_s = out.encode_s;
-                            let r = upload_chunk(&conn, &prefix, c.index, out, layout).await?;
+                            let r = upload_chunk(&conn, &prefix, c.index, out, layout, mirror.as_ref()).await?;
                             if chunk_rows {
                                 // Job row per chunk: the job timeline shows the ladder's progress.
                                 let mut tx = db.tenant_tx(t).await.map_err(retry)?;
@@ -1133,7 +1174,7 @@ async fn add_rungs(
         });
     }
     drop_unused_low_audio(&mut renditions);
-    records.extend(upload(&l.conn, &prefix, init_files).await?);
+    records.extend(upload(&l.conn, &prefix, init_files, l.mirror.as_ref()).await?);
     let (index, index_sha, manifest_records) = write_manifests(l, &renditions, &base.captions).await?;
     records.extend(manifest_records);
     Ok(Layered {
@@ -1162,7 +1203,7 @@ async fn write_manifests(
 ) -> Result<(Index, String, Vec<ObjectRecord>), StepError> {
     let (mfiles, index) = manifests(l.asset.id, l.rev.id, renditions, captions);
     let index_sha = sha256_hex(&serde_json::to_vec_pretty(&index).expect("index serializes"));
-    let records = upload(&l.conn, &l.revision_prefix(), mfiles).await?;
+    let records = upload(&l.conn, &l.revision_prefix(), mfiles, l.mirror.as_ref()).await?;
     Ok((index, index_sha, records))
 }
 
@@ -1244,6 +1285,7 @@ pub async fn encode_ladder(
     commit::commit_generation(&l.conn, &prefix, &layered.records, &body, 2)
         .await
         .map_err(commit_err)?;
+    mirror_commit(&l, &body).await?;
     let checksum = sha256_hex(&commit::seal(&body));
 
     let encode_s = started.elapsed().as_secs_f64();
@@ -1255,6 +1297,14 @@ pub async fn encode_ladder(
     revisions::record_commit(&mut tx, t, l.rev.id, 2, &checksum, &rungs)
         .await
         .map_err(retry)?;
+    tessera_db::webhooks::emit(
+        &mut tx,
+        t,
+        tessera_db::webhooks::ASSET_READY,
+        json!({"asset_id": l.asset.id, "revision_id": l.rev.id, "generation": 2, "rungs": rungs, "duration_s": info.duration_s}),
+    )
+    .await
+    .map_err(retry)?;
     let written: u64 = layered.records.iter().map(|r| r.size).sum();
     for (kind, qty) in [
         (usage::ENCODE_RENDITION_MINUTES, info.duration_s / 60.0 * encoded as f64),
@@ -1466,7 +1516,8 @@ pub async fn rung_chunk(deps: &Deps, task: &ChunkTask) -> Result<ChunkDone, Step
     });
     let out = encode_chunk(env, task.chunk, 0).await;
     proxy.shutdown().await;
-    let result = upload_chunk(&l.conn, &prefix, task.chunk.index, out?, Layout::for_connection(deps, &l.conn)).await?;
+    let result =
+        upload_chunk(&l.conn, &prefix, task.chunk.index, out?, Layout::for_connection(deps, &l.conn), l.mirror.as_ref()).await?;
     let bytes = Bytes::from(serde_json::to_vec(&result).expect("chunk result serializes"));
     let sha256 = sha256_hex(&bytes);
     l.conn.write(&format!("{prefix}/{path}"), bytes).await.map_err(retry)?;
@@ -1555,6 +1606,7 @@ pub async fn rung_job(
             commit::commit_generation(&l.conn, &prefix, &lay.records, &body, next)
                 .await
                 .map_err(commit_err)?;
+            mirror_commit(&l, &body).await?;
             let detail = json!({"chunks": lay.chunks, "speculative_attempts": lay.speculative, "chunk_encode_s": lay.chunk_times});
             tracing::info!(revision = %l.rev.id, generation = next, ?added, ?removed, "rungs changed");
             (next, sha256_hex(&commit::seal(&body)), lay.renditions, vec![(lay.records, detail)])
@@ -1585,6 +1637,16 @@ pub async fn rung_job(
                 .collect();
             demand::rungs_materialized(&mut tx, t, l.rev.id, &built).await.map_err(retry)?;
             demand::clear(&mut tx, t, l.rev.id).await.map_err(retry)?;
+            if !built.is_empty() {
+                tessera_db::webhooks::emit(
+                    &mut tx,
+                    t,
+                    tessera_db::webhooks::ASSET_RUNG_ADDED,
+                    json!({"asset_id": l.asset.id, "revision_id": l.rev.id, "generation": generation, "added": built, "rungs": rungs}),
+                )
+                .await
+                .map_err(retry)?;
+            }
         }
         _ => {
             let gone: Vec<String> = wanted.iter().filter(|r| !rungs.contains(r)).cloned().collect();

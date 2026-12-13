@@ -379,6 +379,13 @@ async fn patch(
     };
     let mut tx = state.db.tenant_tx(tenant).await?;
     uploads::finish(&mut tx, tenant, id, "completed", asset).await?;
+    tessera_db::webhooks::emit(
+        &mut tx,
+        tenant,
+        tessera_db::webhooks::UPLOAD_COMPLETED,
+        serde_json::json!({"upload_id": id, "connection_id": row.connection_id, "path": row.path, "size": size, "asset_id": asset}),
+    )
+    .await?;
     tessera_db::usage::record(&mut tx, tenant, tessera_db::usage::UPLOAD_BYTES, size as f64, asset, None, None).await?;
     tx.commit().await?;
     Ok(tus_status(StatusCode::NO_CONTENT, Some(offset), None))

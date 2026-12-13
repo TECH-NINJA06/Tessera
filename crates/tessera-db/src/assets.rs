@@ -22,6 +22,8 @@ pub struct AssetRow {
     pub deleted_at: Option<OffsetDateTime>,
     /// Lazy and archive: demote on-demand rungs idle this many days (NULL: never).
     pub demote_after_days: Option<i32>,
+    /// The watch folder that registered this asset, if any.
+    pub watch_folder_id: Option<Uuid>,
 }
 
 pub struct NewAsset<'a> {

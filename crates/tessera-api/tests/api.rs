@@ -78,7 +78,7 @@ impl Env {
         mode: Mode,
         media: MediaConfig,
     ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
-        Self::build_full(dev_mode, mode, media, None).await
+        Self::build_full(dev_mode, mode, media, None, None).await
     }
 
     async fn build_full(
@@ -86,6 +86,7 @@ impl Env {
         mode: Mode,
         media: MediaConfig,
         google: Option<tessera_api::GoogleConfig>,
+        d3: Option<tessera_connector::d3::D3>,
     ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
         let t = TestDb::create().await?;
         let keys_b64 = MasterKey::generate_base64();
@@ -97,6 +98,7 @@ impl Env {
             proxy: ProxyConfig::default(),
             worker_id: "test".into(),
             media,
+            d3: d3.clone(),
         });
         let mut rx = None;
         let orchestrator = match mode {
@@ -118,6 +120,7 @@ impl Env {
                 verify_timeout: Duration::from_secs(300),
                 max_concurrent_verifications: 4,
                 google,
+                d3,
                 ..Default::default()
             },
             orchestrator,
@@ -1641,6 +1644,7 @@ async fn temporal_rung_chunks_fan_out_across_workers() {
             proxy: ProxyConfig::default(),
             worker_id: name.into(),
             media,
+            d3: None,
         });
         let (url, queue) = (url.clone(), queue.clone());
         std::thread::spawn(move || {
@@ -1711,6 +1715,7 @@ async fn temporal_tier_b_steps_stay_with_the_d1_copy() {
             proxy: ProxyConfig::default(),
             worker_id: name.into(),
             media,
+            d3: None,
         });
         let (url, queue) = (url.clone(), queue.clone());
         std::thread::spawn(move || {
@@ -2462,11 +2467,25 @@ async fn fake_google_token(
     let bad = |e: &str| (StatusCode::BAD_REQUEST, axum::Json(json!({"error": e}))).into_response();
     match f.get("grant_type").map(String::as_str) {
         Some("authorization_code") => {
-            if f.get("code").map(String::as_str) != Some("good-code") {
-                return bad("invalid_grant");
-            }
             g.verifiers.lock().unwrap().push(f.get("code_verifier").cloned().unwrap_or_default());
-            axum::Json(json!({"access_token": "at", "refresh_token": "1//fake-refresh", "expires_in": 3599})).into_response()
+            match (f.get("code").map(String::as_str), f.get("client_id").map(String::as_str)) {
+                (Some("good-code"), Some("tessera-client.apps.googleusercontent.com")) => axum::Json(json!({
+                    "access_token": "at", "refresh_token": "1//fake-refresh", "expires_in": 3599,
+                    "scope": "https://www.googleapis.com/auth/drive.file"
+                }))
+                .into_response(),
+                // The customer's own client, broader scope.
+                (Some("customer-code"), Some("acme-client.apps.googleusercontent.com"))
+                    if f.get("client_secret").map(String::as_str) == Some("acme-secret") =>
+                {
+                    axum::Json(json!({
+                        "access_token": "at", "refresh_token": "1//acme-refresh", "expires_in": 3599,
+                        "scope": "https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.file"
+                    }))
+                    .into_response()
+                }
+                _ => bad("invalid_grant"),
+            }
         }
         Some("refresh_token") if f.get("refresh_token").map(String::as_str) == Some("revoked") => bad("invalid_grant"),
         Some("refresh_token") => axum::Json(json!({"access_token": "at2", "expires_in": 3599})).into_response(),
@@ -2493,7 +2512,7 @@ async fn google_connect_flow_and_token_health() {
     google.token_url = format!("{fake}/token");
     google.picker_api_key = Some("picker-key".into());
     google.app_id = Some("123456789".into());
-    let Some((env, _, _)) = Env::build_full(true, Mode::None, test_media(), Some(google)).await else { return };
+    let Some((env, _, _)) = Env::build_full(true, Mode::None, test_media(), Some(google), None).await else { return };
     let t = env.tenant("a").await;
 
     let (s, _, a) = env.call(Some(&t), Method::POST, "/v1/connections/google/authorize", Some(json!({"name": "My Drive"})), None).await;
@@ -2572,4 +2591,1251 @@ async fn google_connect_flow_and_token_health() {
     assert_eq!(s, StatusCode::OK, "{p}");
     assert_eq!((p["access_token"].as_str(), p["developer_key"].as_str(), p["app_id"].as_str()), (Some("at2"), Some("picker-key"), Some("123456789")));
     env.t.cleanup().await;
+}
+
+/// Week 20 acceptance through drive emulation: "A Tier B asset plays with the source
+/// drive disconnected". Every object is pinned in D3 as it is written; the edge
+/// serves Tier B from D3 only, so deleting the drive's folder and destroying the
+/// connection's credentials changes nothing for viewers.
+#[tokio::test]
+async fn tier_b_plays_from_d3_with_the_drive_disconnected() {
+    let d3_dir = tempfile::tempdir().unwrap();
+    let d3 = tessera_connector::d3::D3::fs(d3_dir.path()).unwrap();
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None, Some(d3)).await else { return };
+    let t = env.tenant("a").await;
+    let drive = tempfile::tempdir().unwrap();
+    if !make_av_clip(&drive.path().join("in/b.mp4"), "1280x720", 20).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let mut body = fs_body("drive", drive.path());
+    body["emulate_drive"] = json!(true);
+    let (_, _, c) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body), None).await;
+    let conn = c["id"].as_str().unwrap().to_string();
+    assert_eq!(env.settled(&t, &conn).await["state"], "active");
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/b.mp4"})), None).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &id, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let rev = v["revisions"][0]["id"].as_str().unwrap().to_string();
+    let tenant: uuid::Uuid = tessera_db::sqlx::query_scalar("SELECT tenant_id FROM assets").fetch_one(&env.t.owner).await.unwrap();
+
+    // Pinned: D3 holds the same revision, commit record included.
+    let pinned = d3_dir.path().join("d3").join(tenant.to_string()).join(&id).join(&rev);
+    let archive = drive.path().join("tessera").join(&id).join(&rev);
+    for f in ["tessera.json", "index.json", "hls/master.m3u8", "dash/manifest.mpd", "cmaf/720p/init.mp4", "cmaf/720p/chunk_00001.mp4", "thumbs/poster.jpg"] {
+        let (a, b) = (std::fs::read(archive.join(f)).unwrap(), std::fs::read(pinned.join(f)).unwrap_or_default());
+        assert_eq!(tessera_packager::sha256_hex(&a), tessera_packager::sha256_hex(&b), "{f} pinned in D3");
+    }
+
+    // Disconnect the drive: its files are gone and the connection's credentials
+    // destroyed (what a revoke or a DELETE leaves).
+    std::fs::remove_dir_all(drive.path()).unwrap();
+    tessera_db::sqlx::query("UPDATE connections SET state = 'failed', credentials = NULL")
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+
+    // A new viewer plays the whole asset, from D3.
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"}))
+        , None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let base = serve_edge(&env).await;
+    let (st, master) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert_eq!(st, 200, "{master}");
+    let url = format!("{base}/{pid}.m3u8");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 500, "plays with the drive gone");
+    let r = reqwest::get(format!("{base}/{pid}/thumbnail.jpg")).await.unwrap();
+    assert_eq!(r.status(), 200);
+
+    // Deleting the asset removes the pinned copy too.
+    let (s, _, _) = env.call(Some(&t), Method::DELETE, &format!("/v1/assets/{id}"), None, None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while d3_dir.path().join("d3").join(tenant.to_string()).join(&id).exists() {
+        assert!(Instant::now() < deadline, "D3 copy not deleted");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    env.t.cleanup().await;
+}
+
+
+/// Week 20: customer-owned OAuth client mode. The customer's client and a broader
+/// scope go into the consent URL and the code exchange; the connection records it;
+/// Tessera's own client stays at drive.file; the Picker is for Tessera's client only.
+#[tokio::test]
+async fn google_customer_owned_client_mode() {
+    let g = Arc::new(FakeGoogle::default());
+    let app = axum::Router::new().route("/token", axum::routing::post(fake_google_token)).with_state(g.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let mut google = tessera_api::GoogleConfig::new(
+        "tessera-client.apps.googleusercontent.com".into(),
+        tessera_core::SecretString::new("client-secret"),
+        "https://tessera.example".into(),
+    );
+    google.token_url = format!("{fake}/token");
+    google.picker_api_key = Some("picker-key".into());
+    google.app_id = Some("123456789".into());
+    let Some((env, _, _)) = Env::build_full(true, Mode::None, test_media(), Some(google), None).await else { return };
+    let t = env.tenant("a").await;
+    let authorize = |body: Value| env.call(Some(&t), Method::POST, "/v1/connections/google/authorize", Some(body), None);
+
+    // Broad scopes need the customer's own client (no CASA for Tessera's).
+    let (s, _, e) = authorize(json!({"name": "x", "scope": "drive"})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    let (s, _, e) = authorize(json!({"name": "x", "client_id": "acme-client.apps.googleusercontent.com"})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "client_id without a secret: {e}");
+
+    let (s, _, a) = authorize(json!({
+        "name": "Acme watch folders", "scope": "drive.readonly",
+        "client_id": "acme-client.apps.googleusercontent.com", "client_secret": "acme-secret",
+    }))
+    .await;
+    assert_eq!(s, StatusCode::OK, "{a}");
+    assert_eq!(a["oauth_client"], "customer");
+    let url = url::Url::parse(a["authorize_url"].as_str().unwrap()).unwrap();
+    let q: std::collections::HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!(q["client_id"], "acme-client.apps.googleusercontent.com");
+    assert!(q["scope"].contains("drive.readonly"), "{}", q["scope"]);
+    let r = env
+        .app
+        .clone()
+        .oneshot(
+            axum::http::Request::get(format!("/oauth/google/callback?code=customer-code&state={}", q["state"]))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "the exchange used the customer's client and secret");
+
+    let (_, _, list) = env.call(Some(&t), Method::GET, "/v1/connections", None, None).await;
+    let c = list["data"].as_array().unwrap().iter().find(|c| c["provider"] == "gdrive").unwrap().clone();
+    assert_eq!(c["oauth_client"], "customer", "{c:#}");
+    assert!(c["oauth_scope"].as_str().unwrap().contains("drive.readonly"), "{c:#}");
+    let id = c["id"].as_str().unwrap().to_string();
+    env.settled(&t, &id).await;
+    tessera_db::sqlx::query("UPDATE connections SET state = 'active', last_error = NULL").execute(&env.t.owner).await.unwrap();
+    let (s, _, e) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{id}/picker"), None, None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("google.picker_tessera_client_only")), "{e}");
+    env.t.cleanup().await;
+}
+
+/// Week 20 acceptance on real Google Drive: "A Tier B asset plays with the source
+/// drive disconnected". A Drive file is processed with D3 configured; then the
+/// connection's credentials are destroyed in D0 (what a revoke or a DELETE leaves)
+/// and the asset plays through the edge from D3 alone.
+///
+/// ```text
+/// TESSERA_DRIVE_FILE_ID=<id> cargo test --release -p tessera-api --test api drive_real_plays_from_d3 -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "acceptance: real Google Drive"]
+async fn drive_real_plays_from_d3_disconnected() {
+    let Ok(file_id) = std::env::var("TESSERA_DRIVE_FILE_ID") else {
+        eprintln!("SKIPPED: set TESSERA_DRIVE_FILE_ID");
+        return;
+    };
+    let secrets = tessera_connector::config::Secrets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../secrets.local.env"),
+    )
+    .unwrap();
+    let (Some(id), Some(secret), Some(refresh)) =
+        (secrets.get("GDRIVE_CLIENT_ID"), secrets.get("GDRIVE_CLIENT_SECRET"), secrets.get("GDRIVE_REFRESH_TOKEN"))
+    else {
+        eprintln!("SKIPPED: GDRIVE_* secrets not set");
+        return;
+    };
+    let work = std::path::PathBuf::from("D:/tessera-media/e20").join(format!("run-{}", time::OffsetDateTime::now_utc().unix_timestamp()));
+    std::fs::create_dir_all(&work).unwrap();
+    let d3 = tessera_connector::d3::D3::fs(&work.join("d3")).unwrap();
+    let mut media = MediaConfig::default();
+    media.scratch_dir = work.join("scratch");
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, media, None, Some(d3)).await else { return };
+    let t = env.tenant("drive").await;
+    let (s, _, c) = env
+        .call(Some(&t), Method::POST, "/v1/connections", Some(json!({
+            "name": "drive", "provider": "gdrive", "root": "tessera-out",
+            "credentials": {"refresh_token": refresh, "client_id": id, "client_secret": secret},
+        })), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let conn = c["id"].as_str().unwrap().to_string();
+    assert_eq!(env.settled(&t, &conn).await["state"], "active");
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "drive_file_id": file_id})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let asset = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &asset, &["committed"], 3600).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    // Frames in the original: from a local copy of the same file, if given.
+    let frames_expected = std::env::var("TESSERA_DRIVE_LOCAL_COPY").ok().map(|p| ffprobe_frames(&p));
+    eprintln!("committed: rungs {}", v["rungs_materialized"]);
+
+    // Disconnect the drive.
+    tessera_db::sqlx::query("UPDATE connections SET state = 'failed', credentials = NULL")
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{pid}.m3u8");
+    let frames = tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap();
+    eprintln!("played from D3 with the drive disconnected: {frames} frames (source metadata: {frames_expected:?})");
+    assert!(frames > 0);
+    if let Some(n) = frames_expected {
+        assert_eq!(frames, n);
+    }
+    let report = json!({"file_id": file_id, "asset": asset, "rungs": v["rungs_materialized"], "frames_played": frames, "work": work});
+    std::fs::write(work.join("report.json"), serde_json::to_vec_pretty(&report).unwrap()).unwrap();
+    env.t.cleanup().await;
+}
+
+/// Week 21 acceptance: "A file dropped in a watched folder becomes a playable asset
+/// without an API call". Only the watcher runs; nobody calls POST /v1/assets.
+#[tokio::test]
+async fn watch_folder_turns_dropped_files_into_assets() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("incoming/old.mp4"), "640x360", 8).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (s, _, w) = env
+        .call(Some(&t), Method::POST, "/v1/watch-folders",
+              Some(json!({"connection_id": conn, "path": "incoming", "settle_seconds": 1, "storage_policy": "eager"})), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{w}");
+    assert_eq!((w["feed"].as_str(), w["baseline_files"].as_u64()), (Some("listing"), Some(1)), "{w:#}");
+    let wid = w["id"].as_str().unwrap().to_string();
+    tokio::spawn(tessera_api::watch::background(env.state.clone(), Duration::from_secs(1)));
+
+    // Drop a new file (written elsewhere, then moved in: a finished upload) and a non-video.
+    assert!(make_av_clip(&dir.path().join("staging/new.mp4"), "640x360", 12).await);
+    std::fs::rename(dir.path().join("staging/new.mp4"), dir.path().join("incoming/new.mp4")).unwrap();
+    std::fs::write(dir.path().join("incoming/notes.txt"), "not a video").unwrap();
+
+    // It becomes a committed asset by itself.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let asset = loop {
+        let (_, _, list) = env.call(Some(&t), Method::GET, "/v1/assets", None, None).await;
+        if let Some(a) = list["data"].as_array().unwrap().iter().find(|a| a["path"] == "incoming/new.mp4" && a["state"] == "committed") {
+            break a.clone();
+        }
+        assert!(Instant::now() < deadline, "not ingested: {list:#}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    assert_eq!(asset["watch_folder_id"], wid);
+    let id = asset["id"].as_str().unwrap().to_string();
+    let rev = asset["current_revision_id"].as_str().unwrap().to_string();
+    let media = dir.path().join("tessera").join(&id).join(&rev).join("hls/360p/media.m3u8");
+    assert_eq!(ffprobe_frames(media.to_str().unwrap()), 300, "playable");
+
+    // The baseline file, the text file and Tessera's own outputs were not ingested.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (_, _, list) = env.call(Some(&t), Method::GET, "/v1/assets", None, None).await;
+    let paths: Vec<&str> = list["data"].as_array().unwrap().iter().map(|a| a["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["incoming/new.mp4"], "{list:#}");
+    let (_, _, w) = env.call(Some(&t), Method::GET, &format!("/v1/watch-folders/{wid}"), None, None).await;
+    let files = w["files"].as_array().unwrap();
+    assert!(files.iter().any(|f| f["source"] == "incoming/old.mp4" && f["baseline"] == true && f["asset_id"].is_null()), "{w:#}");
+    assert!(files.iter().all(|f| !f["source"].as_str().unwrap().starts_with("tessera/")), "{w:#}");
+
+    // A changed file is reprocessed as a new revision of the same asset.
+    assert!(make_av_clip(&dir.path().join("staging/v2.mp4"), "640x360", 6).await);
+    std::fs::rename(dir.path().join("staging/v2.mp4"), dir.path().join("incoming/new.mp4")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        let (_, _, a) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+        let revs = a["revisions"].as_array().unwrap();
+        if revs.len() == 2 && a["state"] == "committed" && a["current_revision_id"] != json!(rev) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "change not reprocessed: {a:#}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Stop watching: nothing new is picked up.
+    let (s, _, _) = env.call(Some(&t), Method::DELETE, &format!("/v1/watch-folders/{wid}"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    env.t.cleanup().await;
+}
+
+/// Week 21 on real Google Drive: a watch folder fed by Drive's change feed. The test
+/// makes an empty folder, starts watching it, uploads a clip into it, and waits for
+/// the watcher to produce a committed asset (no POST /v1/assets), then plays it.
+///
+/// ```text
+/// TESSERA_DRIVE_CLIP=D:/tessera-media/e20/tos_30s.mp4 cargo test -p tessera-api --test api drive_real_watch_folder -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "acceptance: real Google Drive"]
+async fn drive_real_watch_folder() {
+    let Ok(clip) = std::env::var("TESSERA_DRIVE_CLIP") else {
+        eprintln!("SKIPPED: set TESSERA_DRIVE_CLIP");
+        return;
+    };
+    let secrets = tessera_connector::config::Secrets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../secrets.local.env"),
+    )
+    .unwrap();
+    let (Some(cid), Some(secret), Some(refresh)) =
+        (secrets.get("GDRIVE_CLIENT_ID"), secrets.get("GDRIVE_CLIENT_SECRET"), secrets.get("GDRIVE_REFRESH_TOKEN"))
+    else {
+        eprintln!("SKIPPED: GDRIVE_* secrets not set");
+        return;
+    };
+    let drive = tessera_connector::drive::DriveClient::new(tessera_connector::drive::DriveCredentials {
+        client_id: cid.clone(),
+        client_secret: tessera_core::SecretString::new(secret.clone()),
+        refresh_token: tessera_core::SecretString::new(refresh.clone()),
+    });
+    let http = reqwest::Client::new();
+    let token = drive.access_token().await.unwrap();
+    let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
+    let folder: Value = http
+        .post("https://www.googleapis.com/drive/v3/files?fields=id")
+        .bearer_auth(&token)
+        .json(&json!({"name": format!("tessera-watch-{stamp}"), "mimeType": "application/vnd.google-apps.folder"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let folder_id = folder["id"].as_str().unwrap().to_string();
+
+    let work = std::path::PathBuf::from("D:/tessera-media/e21").join(format!("run-{stamp}"));
+    std::fs::create_dir_all(&work).unwrap();
+    let d3 = tessera_connector::d3::D3::fs(&work.join("d3")).unwrap();
+    let mut media = MediaConfig::default();
+    media.scratch_dir = work.join("scratch");
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, media, None, Some(d3)).await else { return };
+    let t = env.tenant("drive").await;
+    let (_, _, c) = env
+        .call(Some(&t), Method::POST, "/v1/connections", Some(json!({
+            "name": "drive", "provider": "gdrive", "root": "tessera-out",
+            "credentials": {"refresh_token": refresh, "client_id": cid, "client_secret": secret},
+        })), None)
+        .await;
+    let conn = c["id"].as_str().unwrap().to_string();
+    assert_eq!(env.settled(&t, &conn).await["state"], "active");
+    let (s, _, w) = env
+        .call(Some(&t), Method::POST, "/v1/watch-folders", Some(json!({"connection_id": conn, "drive_folder_id": folder_id, "settle_seconds": 0, "rungs": ["360p", "720p"]})), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{w}");
+    assert_eq!(w["feed"], "drive_changes");
+    let wid = w["id"].as_str().unwrap().to_string();
+    tokio::spawn(tessera_api::watch::background(env.state.clone(), Duration::from_secs(5)));
+
+    // Upload into the watched folder (multipart; the clip is small).
+    let started = Instant::now();
+    let bytes = std::fs::read(&clip).unwrap();
+    let meta = json!({"name": "dropped.mp4", "parents": [folder_id]}).to_string();
+    let boundary = "tessera-boundary-7d2f";
+    let mut body = format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{meta}\r\n--{boundary}\r\nContent-Type: video/mp4\r\n\r\n").into_bytes();
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let up: Value = http
+        .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
+        .bearer_auth(drive.access_token().await.unwrap())
+        .header("content-type", format!("multipart/related; boundary={boundary}"))
+        .body(body)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let file_id = up["id"].as_str().unwrap().to_string();
+    eprintln!("uploaded {file_id} into the watched folder");
+
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    let asset = loop {
+        let (_, _, list) = env.call(Some(&t), Method::GET, "/v1/assets", None, None).await;
+        if let Some(a) = list["data"].as_array().unwrap().iter().find(|a| a["watch_folder_id"] == json!(wid)) {
+            if a["state"] == "committed" || a["state"] == "failed" {
+                break a.clone();
+            }
+        }
+        assert!(Instant::now() < deadline, "not ingested: {list:#}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    };
+    assert_eq!(asset["state"], "committed", "{asset:#}");
+    assert_eq!(asset["path"], format!("drive:{file_id}"));
+    let dropped_to_committed = started.elapsed().as_secs_f64();
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset["id"], "policy": "public"})), None).await;
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{}.m3u8", pb["id"].as_str().unwrap());
+    let frames = tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap();
+    eprintln!("dropped -> committed in {dropped_to_committed:.0} s; plays {frames} frames");
+    assert_eq!(frames, ffprobe_frames(&clip));
+    // Leave Drive tidy: the test folder goes to the trash.
+    let _ = http
+        .patch(format!("https://www.googleapis.com/drive/v3/files/{folder_id}"))
+        .bearer_auth(drive.access_token().await.unwrap())
+        .json(&json!({"trashed": true}))
+        .send()
+        .await;
+    env.t.cleanup().await;
+}
+
+/// A webhook receiver for tests: records every request; `/fail` answers 503 until
+/// `healthy` is set.
+#[derive(Default)]
+struct Receiver {
+    got: std::sync::Mutex<Vec<(String, axum::http::HeaderMap, bytes::Bytes)>>,
+    healthy: std::sync::atomic::AtomicBool,
+}
+
+async fn receive(
+    axum::extract::State(r): axum::extract::State<Arc<Receiver>>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: bytes::Bytes,
+) -> StatusCode {
+    let path = uri.path().to_string();
+    r.got.lock().unwrap().push((path.clone(), headers, body));
+    if path == "/fail" && !r.healthy.load(std::sync::atomic::Ordering::SeqCst) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::NO_CONTENT
+    }
+}
+
+/// Week 22: webhooks are signed per Standard Webhooks (verified with the official
+/// `standardwebhooks` library), emitted with the state changes, retried with
+/// backoff, dead-lettered after 72 h, and replayable.
+#[tokio::test]
+async fn webhooks_are_signed_retried_and_dead_lettered() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let rx = Arc::new(Receiver::default());
+    let app = axum::Router::new().fallback(receive).with_state(rx.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let (s, _, ok_ep) = env.call(Some(&t), Method::POST, "/v1/webhook-endpoints", Some(json!({"url": format!("{hook_base}/ok")})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{ok_ep}");
+    let secret = ok_ep["secret"].as_str().unwrap().to_string();
+    assert!(secret.starts_with("whsec_"));
+    let (_, _, fail_ep) = env
+        .call(Some(&t), Method::POST, "/v1/webhook-endpoints", Some(json!({"url": format!("{hook_base}/fail"), "event_types": ["asset.ready"]})), None)
+        .await;
+    let fail_id = fail_ep["id"].as_str().unwrap().to_string();
+    let (s, _, e) = env.call(Some(&t), Method::POST, "/v1/webhook-endpoints", Some(json!({"url": "ftp://x", "event_types": ["nope"]})), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    let (_, _, list) = env.call(Some(&t), Method::GET, "/v1/webhook-endpoints", None, None).await;
+    assert!(list["data"].as_array().unwrap().iter().all(|e| e.get("secret").is_none()), "secrets are shown once");
+
+    // An asset's life produces its events, delivered and verifiable.
+    tokio::spawn(tessera_api::webhooks::background(env.state.clone(), Duration::from_millis(200)));
+    let dir = tempfile::tempdir().unwrap();
+    assert!(make_av_clip(&dir.path().join("in/v.mp4"), "640x360", 6).await);
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/v.mp4"})), None).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    env.until_state(&t, &id, &["committed"], 300).await;
+    let wh = standardwebhooks::Webhook::new(&secret).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let types = loop {
+        let got = rx.got.lock().unwrap().clone();
+        let mut types = vec![];
+        for (path, headers, body) in got.iter().filter(|(p, ..)| p == "/ok") {
+            wh.verify(body, headers).unwrap_or_else(|e| panic!("{path}: official verification failed: {e:?}"));
+            let v: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(v["data"]["asset_id"], json!(id));
+            types.push(v["type"].as_str().unwrap().to_string());
+        }
+        if types.len() >= 3 {
+            break types;
+        }
+        assert!(Instant::now() < deadline, "events not delivered: {types:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    for want in ["asset.created", "asset.fast_start_ready", "asset.ready"] {
+        assert!(types.iter().any(|t| t == want), "{want} missing from {types:?}");
+    }
+    // A tampered body does not verify.
+    let (_, headers, body) = rx.got.lock().unwrap().iter().find(|(p, ..)| p == "/ok").unwrap().clone();
+    let mut bad = body.to_vec();
+    bad[0] = b' ';
+    assert!(wh.verify(&bad, &headers).is_err());
+
+    // The failing endpoint got only asset.ready, and keeps retrying with backoff.
+    let (_, _, d) = env.call(Some(&t), Method::GET, "/v1/webhook-deliveries?state=pending", None, None).await;
+    let pending: Vec<&Value> = d["data"].as_array().unwrap().iter().filter(|x| x["endpoint_id"] == json!(fail_id)).collect();
+    assert_eq!(pending.len(), 1, "{d:#}");
+    assert_eq!((pending[0]["type"].as_str(), pending[0]["last_status"].as_i64()), (Some("asset.ready"), Some(503)));
+    let event = pending[0]["event_id"].as_str().unwrap().to_string();
+
+    // 72 h later, the next failure dead-letters it.
+    tessera_db::sqlx::query("UPDATE webhook_events SET created_at = now() - interval '73 hours' WHERE id = $1")
+        .bind(&event)
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    tessera_db::sqlx::query("UPDATE webhook_deliveries SET next_attempt_at = now() WHERE event_id = $1")
+        .bind(&event)
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, _, d) = env.call(Some(&t), Method::GET, "/v1/webhook-deliveries?state=failed", None, None).await;
+        if d["data"].as_array().unwrap().iter().any(|x| x["event_id"] == json!(event)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not dead-lettered: {d:#}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Replay after the receiver is fixed: delivered, and it verifies.
+    rx.healthy.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, _, _) = env.call(Some(&t), Method::POST, &format!("/v1/webhook-deliveries/{event}/{fail_id}/replay"), None, None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (_, _, d) = env.call(Some(&t), Method::GET, "/v1/webhook-deliveries?state=succeeded", None, None).await;
+        if d["data"].as_array().unwrap().iter().any(|x| x["event_id"] == json!(event) && x["endpoint_id"] == json!(fail_id)) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "replay not delivered");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let fail_secret_ok = rx.got.lock().unwrap().iter().filter(|(p, ..)| p == "/fail").count();
+    assert!(fail_secret_ok >= 3, "first try, the dead-lettering try, the replay");
+    // A test event goes to one endpoint only.
+    let ok_id = ok_ep["id"].as_str().unwrap();
+    let (s, _, _) = env.call(Some(&t), Method::POST, &format!("/v1/webhook-endpoints/{ok_id}/test"), None, None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    env.t.cleanup().await;
+}
+
+/// Week 22: the TypeScript, Python and Go SDKs against a live API and edge: each
+/// registers a source, waits for it, signs a viewer token that the edge accepts,
+/// and verifies a webhook signed by the server. A missing toolchain skips that SDK.
+#[tokio::test]
+async fn sdks_work_against_a_live_api() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("sdk").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/clip.mp4"), "640x360", 4).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let serve = |router: axum::Router| async move {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        base
+    };
+    let api = serve(env.app.clone()).await;
+    let edge = serve(env.edge.clone()).await;
+    let secret = format!("whsec_{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]));
+    let ts = time::OffsetDateTime::now_utc().unix_timestamp();
+    let body = json!({"type": "asset.ready", "timestamp": "2026-12-13T00:00:00Z", "data": {"asset_id": "a"}}).to_string();
+    let sig = tessera_api::webhooks::sign(&secret, "msg_sdk_smoke_0001", ts, body.as_bytes()).unwrap();
+    let sdks = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdks");
+    let runs: [(&str, &str, Vec<&str>, &str); 3] = [
+        ("typescript", "node", vec!["--no-warnings", "examples/smoke.ts"], "typescript"),
+        ("python", if cfg!(windows) { "python" } else { "python3" }, vec!["examples/smoke.py"], "python"),
+        ("go", "go", vec!["run", "./examples/smoke"], "go"),
+    ];
+    let mut ran = 0;
+    for (name, bin, args, dir_name) in runs {
+        let out = tokio::process::Command::new(bin)
+            .args(&args)
+            .current_dir(sdks.join(dir_name))
+            .env("TESSERA_BASE_URL", &api)
+            .env("TESSERA_EDGE_URL", &edge)
+            .env("TESSERA_API_KEY", t.token.trim_start_matches("Bearer "))
+            .env("TESSERA_FS_DIR", dir.path())
+            .env("TESSERA_SOURCE", "in/clip.mp4")
+            .env("WEBHOOK_SECRET", &secret)
+            .env("WEBHOOK_ID", "msg_sdk_smoke_0001")
+            .env("WEBHOOK_TS", ts.to_string())
+            .env("WEBHOOK_BODY", &body)
+            .env("WEBHOOK_SIG", &sig)
+            .output()
+            .await;
+        let Ok(out) = out else {
+            eprintln!("SKIPPED {name}: `{bin}` not available");
+            continue;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && stdout.contains(&format!("OK {name}")), "{name} SDK failed:\n{stdout}\n{stderr}");
+        eprintln!("{}", stdout.trim());
+        ran += 1;
+    }
+    assert!(ran > 0, "no SDK toolchain available");
+    env.t.cleanup().await;
+}
+
+/// Week 22: the sample app (SDK + player) against a live API and edge, and QoE
+/// beacons from a player session showing up in /v1/analytics/views.
+#[tokio::test]
+async fn sample_app_and_player_beacons() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("sample").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/trailer.mp4"), "640x360", 4).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let serve = |router: axum::Router| async move {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        base
+    };
+    let api = serve(env.app.clone()).await;
+    let edge = serve(env.edge.clone()).await;
+    tokio::spawn(tessera_api::webhooks::background(env.state.clone(), Duration::from_millis(200)));
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, a) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/trailer.mp4"})), None).await;
+    let asset = a["id"].as_str().unwrap().to_string();
+    env.until_state(&t, &asset, &["committed"], 300).await;
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let app = format!("http://127.0.0.1:{port}");
+    let (_, _, ep) = env.call(Some(&t), Method::POST, "/v1/webhook-endpoints", Some(json!({"url": format!("{app}/webhooks")})), None).await;
+    let state_file = dir.path().join("sample-state.json");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let child = tokio::process::Command::new("node")
+        .args(["--no-warnings", "examples/sample-app/server.ts"])
+        .current_dir(&root)
+        .env("TESSERA_API_KEY", t.token.trim_start_matches("Bearer "))
+        .env("TESSERA_BASE_URL", &api)
+        .env("TESSERA_EDGE_URL", &edge)
+        .env("WEBHOOK_SECRET", ep["secret"].as_str().unwrap())
+        .env("PORT", port.to_string())
+        .env("SAMPLE_STATE", &state_file)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .spawn();
+    let Ok(mut child) = child else {
+        eprintln!("SKIPPED: node not available");
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let index = loop {
+        if let Ok(r) = reqwest::get(format!("{app}/")).await {
+            break r.text().await.unwrap();
+        }
+        assert!(Instant::now() < deadline, "sample app did not start");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(index.contains("in/trailer.mp4") && index.contains(&format!("/watch/{asset}")), "{index}");
+
+    // The watch page: a signed playback ID, a viewer token the edge accepts, the player.
+    let (st, html) = http_text(&format!("{app}/watch/{asset}")).await;
+    assert_eq!(st, 200, "{html}");
+    let attr = |name: &str| {
+        let i = html.find(&format!("{name}=\"")).unwrap_or_else(|| panic!("{name} missing: {html}")) + name.len() + 2;
+        html[i..i + html[i..].find('"').unwrap()].to_string()
+    };
+    let (pid, token) = (attr("playback-id"), attr("token"));
+    assert_eq!(http_text(&format!("{edge}/{pid}.m3u8?token={token}")).await.0, 200);
+    assert_eq!(http_text(&format!("{edge}/{pid}.m3u8")).await.0, 403, "signed: no token, no playback");
+    let (_, fresh) = http_text(&format!("{app}/token/{pid}")).await;
+    let fresh: Value = serde_json::from_str(&fresh).unwrap();
+    assert_eq!(http_text(&format!("{edge}/{pid}.m3u8?token={}", fresh["token"].as_str().unwrap())).await.0, 200);
+    let (st, js) = http_text(&format!("{app}/tessera-player.js")).await;
+    assert!(st == 200 && js.contains("customElements.define(\"tessera-player\""));
+
+    // Webhooks reach the app, which checks their signature.
+    let ep_id = ep["id"].as_str().unwrap();
+    env.call(Some(&t), Method::POST, &format!("/v1/webhook-endpoints/{ep_id}/test"), None, None).await;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (_, _, d) = env.call(Some(&t), Method::GET, "/v1/webhook-deliveries?state=succeeded", None, None).await;
+        if d["data"].as_array().unwrap().iter().any(|x| x["type"] == "webhook.test") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the app did not accept the signed webhook: {d:#}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let forged = reqwest::Client::new()
+        .post(format!("{app}/webhooks"))
+        .header("webhook-id", "msg_forged_00000000")
+        .header("webhook-timestamp", time::OffsetDateTime::now_utc().unix_timestamp().to_string())
+        .header("webhook-signature", "v1,AAAA")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forged.status(), 400, "a forged webhook is refused");
+
+    // A player session's beacons (as <tessera-player> sends them: text/plain).
+    let session = "sess-sample-0001";
+    for b in [
+        json!({"session_id": session, "event": "start", "startup_ms": 850, "watch_ms": 0, "rebuffer_count": 0, "rebuffer_ms": 0, "rung": "360p"}),
+        json!({"session_id": session, "event": "rebuffer", "startup_ms": 850, "watch_ms": 9000, "rebuffer_count": 1, "rebuffer_ms": 0}),
+        json!({"session_id": session, "event": "heartbeat", "startup_ms": 850, "watch_ms": 18000, "rebuffer_count": 1, "rebuffer_ms": 2000, "dropped_frames": 3}),
+        json!({"session_id": session, "event": "end", "startup_ms": 850, "watch_ms": 18000, "rebuffer_count": 1, "rebuffer_ms": 2000, "secret_field": "dropped"}),
+    ] {
+        let r = reqwest::Client::new()
+            .post(format!("{edge}/{pid}/beacon"))
+            .header("content-type", "text/plain")
+            .body(b.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 204);
+    }
+    let bad = reqwest::Client::new().post(format!("{edge}/{pid}/beacon")).body("{\"event\":\"start\"}").send().await.unwrap();
+    assert_eq!(bad.status(), 400, "a beacon needs a session id");
+    let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/analytics/views?asset_id={asset}"), None, None).await;
+    let views = &v["views"];
+    assert_eq!(views["sessions"], 1, "{v:#}");
+    assert_eq!(views["avg_startup_ms"], 850.0);
+    assert_eq!((views["watch_seconds"].as_f64(), views["rebuffer_seconds"].as_f64()), (Some(18.0), Some(2.0)));
+    assert!((views["rebuffer_ratio"].as_f64().unwrap() - 0.1).abs() < 1e-9);
+    child.kill().await.ok();
+    env.t.cleanup().await;
+}
+
+/// Call the API with an explicit Authorization value (or none): what the dashboard does.
+async fn call_as(env: &Env, auth: Option<&str>, method: Method, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let mut req = axum::http::Request::builder().method(method).uri(path);
+    if let Some(a) = auth {
+        req = req.header("authorization", format!("Bearer {a}"));
+    }
+    let req = match body {
+        Some(b) => req.header("content-type", "application/json").body(axum::body::Body::from(b.to_string())).unwrap(),
+        None => req.body(axum::body::Body::empty()).unwrap(),
+    };
+    let r = env.app.clone().oneshot(req).await.unwrap();
+    let status = r.status();
+    let bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// Week 23 acceptance, the path a stranger takes in the dashboard: sign up, verify
+/// the email, connect storage, register a video, play it. Plus sign-in and out,
+/// the free tier's limits, and nothing done without verification.
+#[tokio::test]
+async fn stranger_signs_up_connects_storage_and_plays() {
+    let Some(env) = Env::new(true).await else { return };
+    let page = env.app.clone().oneshot(axum::http::Request::get("/dashboard").body(axum::body::Body::empty()).unwrap()).await.unwrap();
+    let html = String::from_utf8(axum::body::to_bytes(page.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    assert!(html.contains("Create an account") && html.contains("/player.js"));
+
+    let (s, e) = call_as(&env, None, Method::POST, "/v1/signup", Some(json!({"email": "ana@example.com", "password": "short"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{e}");
+    let (s, me) = call_as(&env, None, Method::POST, "/v1/signup", Some(json!({"email": "Ana@Example.com", "password": "correct horse battery", "organization": "Ana Films"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{me}");
+    let session = me["session"]["token"].as_str().unwrap().to_string();
+    let api_key = me["api_key"]["secret"].as_str().unwrap().to_string();
+    let (s, _) = call_as(&env, None, Method::POST, "/v1/signup", Some(json!({"email": "ana@example.com", "password": "another long one"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT, "one account per email");
+
+    let (s, who) = call_as(&env, Some(&session), Method::GET, "/v1/me", None).await;
+    assert_eq!(s, StatusCode::OK, "{who}");
+    assert_eq!((who["organization"].as_str(), who["plan"].as_str(), who["email_verified"].as_bool()), (Some("Ana Films"), Some("free"), Some(false)));
+    assert_eq!(call_as(&env, Some(&api_key), Method::GET, "/v1/me", None).await.1["auth"], "api_key");
+
+    // Connect storage (a dev folder here; the same form takes R2, S3, B2 or GCS).
+    let dir = tempfile::tempdir().unwrap();
+    assert!(make_av_clip(&dir.path().join("videos/launch.mp4"), "640x360", 6).await);
+    let (s, c) = call_as(&env, Some(&session), Method::POST, "/v1/connections", Some(json!({"name": "my-storage", "provider": "fs", "path": dir.path()}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let conn = c["id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while call_as(&env, Some(&session), Method::GET, &format!("/v1/connections/{conn}"), None).await.1["state"] == "verifying" {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Nothing is processed before the email is verified.
+    let asset_body = json!({"connection_id": conn, "path": "videos/launch.mp4"});
+    let (s, e) = call_as(&env, Some(&session), Method::POST, "/v1/assets", Some(asset_body.clone())).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::FORBIDDEN, Some("account.unverified")), "{e}");
+    let link = url::Url::parse(me["verification_url"].as_str().unwrap()).unwrap();
+    let verify = |q: String| {
+        let app = env.app.clone();
+        async move {
+            let r = app.oneshot(axum::http::Request::get(format!("/verify-email?{q}")).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            r.status()
+        }
+    };
+    assert_eq!(verify(link.query().unwrap().to_string()).await, StatusCode::OK);
+    assert_eq!(verify(link.query().unwrap().to_string()).await, StatusCode::BAD_REQUEST, "a link works once");
+
+    // Register, wait, publish, play: as the Get started page does.
+    let (s, a) = call_as(&env, Some(&session), Method::POST, "/v1/assets", Some(asset_body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{a}");
+    let id = a["id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        let (_, a) = call_as(&env, Some(&session), Method::GET, &format!("/v1/assets/{id}"), None).await;
+        if a["state"] == "committed" {
+            break;
+        }
+        assert!(a["state"] != "failed" && Instant::now() < deadline, "{a:#}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let (s, pb) = call_as(&env, Some(&session), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{pb}");
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{}.m3u8", pb["id"].as_str().unwrap());
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 150, "it plays");
+
+    // Sign in again, sign out.
+    let (s, _) = call_as(&env, None, Method::POST, "/v1/login", Some(json!({"email": "ana@example.com", "password": "wrong password!"}))).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, l) = call_as(&env, None, Method::POST, "/v1/login", Some(json!({"email": "ANA@example.com", "password": "correct horse battery"}))).await;
+    assert_eq!((s, l["email_verified"].as_bool()), (StatusCode::OK, Some(true)), "{l}");
+    let s2 = l["session"]["token"].as_str().unwrap().to_string();
+    assert_eq!(call_as(&env, Some(&s2), Method::POST, "/v1/logout", None).await.0, StatusCode::NO_CONTENT);
+    let (s, e) = call_as(&env, Some(&s2), Method::GET, "/v1/me", None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::UNAUTHORIZED, Some("auth.session_expired")));
+
+    // The free tier: 1,000 encoded minutes, then registration is refused (402).
+    let (_, b) = call_as(&env, Some(&session), Method::GET, "/v1/billing", None).await;
+    assert_eq!((b["plan"].as_str(), b["limits"]["encoded_minutes"].as_f64()), (Some("free"), Some(1000.0)), "{b}");
+    let tenant: uuid::Uuid = me["tenant_id"].as_str().unwrap().parse().unwrap();
+    tessera_db::sqlx::query("INSERT INTO usage_events (tenant_id, kind, quantity) VALUES ($1, 'encode.source_minutes', 1000)")
+        .bind(tenant)
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let (s, e) = call_as(&env, Some(&session), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "videos/launch.mp4"}))).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::PAYMENT_REQUIRED, Some("plan.limit_reached")), "{e}");
+    env.t.cleanup().await;
+}
+
+#[derive(Default)]
+struct FakeStripe {
+    calls: std::sync::Mutex<Vec<(String, std::collections::HashMap<String, String>)>>,
+}
+
+async fn fake_stripe(
+    axum::extract::State(s): axum::extract::State<Arc<FakeStripe>>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    axum::Form(f): axum::Form<std::collections::HashMap<String, String>>,
+) -> axum::response::Response {
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let want = format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "sk_test_fake:"));
+    if auth != want {
+        return (StatusCode::UNAUTHORIZED, axum::Json(json!({"error": {"message": "bad key"}}))).into_response();
+    }
+    s.calls.lock().unwrap().push((uri.path().to_string(), f));
+    match uri.path() {
+        "/v1/checkout/sessions" => axum::Json(json!({"id": "cs_test_1", "url": "https://checkout.stripe.test/cs_test_1"})).into_response(),
+        "/v1/billing/meter_events" => axum::Json(json!({"object": "billing.meter_event"})).into_response(),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+fn stripe_sign(secret: &str, body: &str) -> String {
+    use hmac::Mac;
+    let t = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("{t}.{body}").as_bytes());
+    format!("t={t},v1={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Week 23: billing in test mode against a fake Stripe: Checkout, the signed
+/// webhook switching the plan, usage reported to Stripe meters, cancellation.
+#[tokio::test]
+async fn stripe_test_mode_billing() {
+    let s = Arc::new(FakeStripe::default());
+    let app = axum::Router::new().fallback(fake_stripe).with_state(s.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    // Build an Env whose config carries Stripe.
+    let t = match TestDb::create().await {
+        Some(t) => t,
+        None => return,
+    };
+    let keys_b64 = MasterKey::generate_base64();
+    let keys = KeyWrapper::Local(MasterKey::from_base64(&keys_b64).unwrap());
+    let state = AppState::new(
+        t.db.clone(),
+        keys,
+        ApiConfig {
+            dev_mode: true,
+            stripe: Some(tessera_api::billing::StripeConfig {
+                secret_key: tessera_core::SecretString::new("sk_test_fake"),
+                webhook_secret: tessera_core::SecretString::new("whsec_stripe_test"),
+                price_pro: "price_pro_test".into(),
+                api_base: fake.clone(),
+                return_url: "http://127.0.0.1:8080/dashboard".into(),
+            }),
+            ..Default::default()
+        },
+        None,
+    );
+    let api = router(state.clone());
+    let call = |auth: Option<String>, method: Method, path: &str, body: Option<Value>, extra: Option<(&str, String)>| {
+        let (api, path) = (api.clone(), path.to_string());
+        let extra = extra.map(|(k, v)| (k.to_string(), v));
+        async move {
+            let mut req = axum::http::Request::builder().method(method).uri(path);
+            if let Some(a) = auth {
+                req = req.header("authorization", format!("Bearer {a}"));
+            }
+            if let Some((k, v)) = extra {
+                req = req.header(k, v);
+            }
+            let raw = body.map(|b| b.to_string()).unwrap_or_default();
+            let req = req.header("content-type", "application/json").body(axum::body::Body::from(raw)).unwrap();
+            let r = api.oneshot(req).await.unwrap();
+            let st = r.status();
+            let b = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            (st, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+        }
+    };
+    let (_, me) = call(None, Method::POST, "/v1/signup", Some(json!({"email": "bo@example.com", "password": "a long password"})), None).await;
+    let session = me["session"]["token"].as_str().unwrap().to_string();
+    let tenant = me["tenant_id"].as_str().unwrap().to_string();
+
+    let (st, c) = call(Some(session.clone()), Method::POST, "/v1/billing/checkout", Some(json!({"plan": "pro"})), None).await;
+    assert_eq!(st, StatusCode::CREATED, "{c}");
+    assert_eq!(c["url"], "https://checkout.stripe.test/cs_test_1");
+    let calls = s.calls.lock().unwrap().clone();
+    let (path, form) = &calls[0];
+    assert_eq!(path, "/v1/checkout/sessions");
+    assert_eq!((form["mode"].as_str(), form["line_items[0][price]"].as_str()), ("subscription", "price_pro_test"));
+    assert_eq!((form["client_reference_id"].as_str(), form["customer_email"].as_str()), (tenant.as_str(), "bo@example.com"));
+
+    // Stripe calls back: a forged event is refused, a signed one makes the tenant pro.
+    let event = json!({"type": "checkout.session.completed", "data": {"object": {"client_reference_id": tenant, "customer": "cus_test_1", "subscription": "sub_test_1"}}}).to_string();
+    let (st, _) = call(None, Method::POST, "/stripe/webhook", Some(serde_json::from_str(&event).unwrap()), Some(("stripe-signature", "t=1,v1=00".into()))).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let raw_post = |body: String, sig: String| {
+        let api = api.clone();
+        async move {
+            api.oneshot(
+                axum::http::Request::post("/stripe/webhook").header("stripe-signature", sig).body(axum::body::Body::from(body)).unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    assert_eq!(raw_post(event.clone(), stripe_sign("whsec_stripe_test", &event)).await, StatusCode::NO_CONTENT);
+    let (_, b) = call(Some(session.clone()), Method::GET, "/v1/billing", None, None).await;
+    assert_eq!((b["plan"].as_str(), b["stripe"]["customer"].as_str()), (Some("pro"), Some("cus_test_1")), "{b}");
+    assert!(b["limits"].is_null(), "no free-tier limits on pro");
+
+    // Usage since the upgrade goes to Stripe's meters, once.
+    let tid: uuid::Uuid = tenant.parse().unwrap();
+    tessera_db::sqlx::query("INSERT INTO usage_events (tenant_id, kind, quantity, occurred_at) VALUES ($1, 'encode.source_minutes', 42.2, now()), ($1, 'delivery.bytes', $2, now())")
+        .bind(tid)
+        .bind(tessera_api::billing::BYTES_PER_DELIVERED_MINUTE * 10.0)
+        .execute(&t.owner)
+        .await
+        .unwrap();
+    tessera_db::sqlx::query("UPDATE tenants SET billing_reported_through = now() - interval '1 minute' WHERE id = $1")
+        .bind(tid)
+        .execute(&t.owner)
+        .await
+        .unwrap();
+    let r = tessera_api::janitor::run_once(&state).await.unwrap();
+    assert_eq!(r.usage_reports, 2, "{r:?}");
+    let meters: Vec<_> = s.calls.lock().unwrap().iter().filter(|(p, _)| p == "/v1/billing/meter_events").cloned().collect();
+    let value = |name: &str| meters.iter().find(|(_, f)| f["event_name"] == name).map(|(_, f)| f["payload[value]"].clone());
+    assert_eq!(value("tessera_encoded_minutes").as_deref(), Some("43"), "{meters:?}");
+    assert_eq!(value("tessera_delivered_minutes").as_deref(), Some("10"));
+    assert!(meters.iter().all(|(_, f)| f["payload[stripe_customer_id]"] == "cus_test_1"));
+    assert_eq!(tessera_api::janitor::run_once(&state).await.unwrap().usage_reports, 0, "reported once");
+
+    // Cancellation: back to free.
+    let ended = json!({"type": "customer.subscription.deleted", "data": {"object": {"customer": "cus_test_1", "status": "canceled"}}}).to_string();
+    assert_eq!(raw_post(ended.clone(), stripe_sign("whsec_stripe_test", &ended)).await, StatusCode::NO_CONTENT);
+    let (_, b) = call(Some(session), Method::GET, "/v1/billing", None, None).await;
+    assert_eq!(b["plan"], "free", "{b}");
+    t.cleanup().await;
+}
+
+/// Week 23 acceptance on real storage: a stranger signs up, connects Backblaze B2
+/// through its S3 API (R2 is the spec's example; same protocol, R2 account
+/// pending), registers a video in the bucket and plays it. Needs B2_* secrets.
+///
+/// ```text
+/// TESSERA_STRANGER_CLIP=D:/tessera-media/e20/tos_30s.mp4 cargo test -p tessera-api --test api stranger_on_b2 -- --ignored --nocapture
+/// ```
+#[tokio::test]
+#[ignore = "acceptance: real Backblaze B2"]
+async fn stranger_on_b2() {
+    let Ok(clip) = std::env::var("TESSERA_STRANGER_CLIP") else {
+        eprintln!("SKIPPED: set TESSERA_STRANGER_CLIP");
+        return;
+    };
+    let secrets = tessera_connector::config::Secrets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../secrets.local.env"),
+    )
+    .unwrap();
+    let (Some(bucket), Some(key_id), Some(app_key)) = (secrets.get("B2_BUCKET"), secrets.get("B2_KEY_ID"), secrets.get("B2_APP_KEY")) else {
+        eprintln!("SKIPPED: B2_* secrets not set");
+        return;
+    };
+    // B2 tells us its S3 endpoint.
+    let auth: Value = reqwest::Client::new()
+        .get("https://api.backblazeb2.com/b2api/v3/b2_authorize_account")
+        .basic_auth(&key_id, Some(&app_key))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let endpoint = auth["apiInfo"]["storageApi"]["s3ApiUrl"].as_str().expect("s3ApiUrl").to_string();
+    let region = endpoint.trim_start_matches("https://s3.").split('.').next().unwrap().to_string();
+
+    // The stranger's video is already in their bucket.
+    let source = format!("tessera/sources/stranger-{}.mp4", time::OffsetDateTime::now_utc().unix_timestamp());
+    let uploader = tessera_connector::Connection::open(
+        "b2-upload",
+        tessera_connector::ConnectionConfig {
+            scheme: "s3".into(),
+            tier: None,
+            options: [
+                ("root", "/"), ("bucket", bucket.as_str()), ("endpoint", endpoint.as_str()), ("region", region.as_str()),
+                ("access_key_id", key_id.as_str()), ("secret_access_key", app_key.as_str()), ("disable_config_load", "true"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+            quota: None,
+            outside_probe: None,
+        },
+    )
+    .unwrap();
+    uploader.write(&source, bytes::Bytes::from(std::fs::read(&clip).unwrap())).await.unwrap();
+
+    let Some(env) = Env::new(false).await else { return };
+    let (_, me) = call_as(&env, None, Method::POST, "/v1/signup", Some(json!({"email": "stranger@example.com", "password": "a stranger's password"}))).await;
+    let session = me["session"]["token"].as_str().unwrap().to_string();
+    // Production mode returns no link (mail); verify the way the link would.
+    let tenant: uuid::Uuid = me["tenant_id"].as_str().unwrap().parse().unwrap();
+    tessera_db::sqlx::query("UPDATE users SET email_verified_at = now() WHERE tenant_id = $1").bind(tenant).execute(&env.t.owner).await.unwrap();
+
+    let started = Instant::now();
+    let (s, c) = call_as(&env, Some(&session), Method::POST, "/v1/connections", Some(json!({
+        "name": "my-b2", "provider": "b2", "bucket": bucket, "endpoint": endpoint, "region": region, "root": "tessera",
+        "credentials": {"access_key_id": key_id, "secret_access_key": app_key},
+    }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let conn = c["id"].as_str().unwrap().to_string();
+    let c = loop {
+        let (_, c) = call_as(&env, Some(&session), Method::GET, &format!("/v1/connections/{conn}"), None).await;
+        if c["state"] != "verifying" {
+            break c;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    };
+    assert_eq!(c["state"], "active", "{c:#}");
+    let (s, a) = call_as(&env, Some(&session), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": source}))).await;
+    assert_eq!(s, StatusCode::CREATED, "{a}");
+    let id = a["id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    loop {
+        let (_, a) = call_as(&env, Some(&session), Method::GET, &format!("/v1/assets/{id}"), None).await;
+        if a["state"] == "committed" {
+            break;
+        }
+        assert!(a["state"] != "failed" && Instant::now() < deadline, "{a:#}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let (_, pb) = call_as(&env, Some(&session), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"}))).await;
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{}.m3u8", pb["id"].as_str().unwrap());
+    let frames = tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap();
+    eprintln!("stranger on B2: signed up -> playing in {:.0} s; {frames} frames", started.elapsed().as_secs_f64());
+    assert_eq!(frames, ffprobe_frames(&clip));
+
+    // Tidy the bucket: the asset's folder and the source.
+    call_as(&env, Some(&session), Method::DELETE, &format!("/v1/assets/{id}"), None).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let _ = uploader.delete(&source).await;
+    env.t.cleanup().await;
+}
+
+/// Week 24 acceptance: "every endpoint has an example request and response tested in
+/// CI". Every operation in the OpenAPI document has an example
+/// (`tessera_api::examples`), and running them in order against a live API returns
+/// each example's status with every field of its example response.
+#[tokio::test]
+async fn every_endpoint_has_a_tested_example() {
+    use tessera_api::examples::{examples, fill_json, fill_path};
+    // Coverage first: no endpoint without an example.
+    let doc = tessera_api::openapi::document();
+    let ex = examples();
+    for (path, ops) in doc["paths"].as_object().unwrap() {
+        for m in ["get", "post", "patch", "delete"] {
+            if ops.get(m).is_some() {
+                assert!(
+                    ex.iter().any(|e| e.path == path && e.method.eq_ignore_ascii_case(m)),
+                    "{} {path} has no example",
+                    m.to_uppercase()
+                );
+                assert!(ops[m]["x-codeSamples"].is_array(), "{m} {path}: no curl sample");
+            }
+        }
+    }
+
+    // A live API: inline jobs, a webhook receiver, a fake Google and a fake Stripe.
+    let g = Arc::new(FakeGoogle::default());
+    let st = Arc::new(FakeStripe::default());
+    let rx = Arc::new(Receiver::default());
+    let serve = |router: axum::Router| async move {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        base
+    };
+    let google_base = serve(axum::Router::new().route("/token", axum::routing::post(fake_google_token)).with_state(g.clone())).await;
+    let stripe_base = serve(axum::Router::new().fallback(fake_stripe).with_state(st.clone())).await;
+    let hook_base = serve(axum::Router::new().fallback(receive).with_state(rx.clone())).await;
+    // SAFETY: test-only override, set before any Drive client in this test is built.
+    unsafe { std::env::set_var("TESSERA_GOOGLE_TOKEN_URL", format!("{google_base}/token")) };
+    let Some(t) = TestDb::create().await else { return };
+    let keys = KeyWrapper::Local(MasterKey::from_base64(&MasterKey::generate_base64()).unwrap());
+    let deps = Arc::new(Deps {
+        db: t.db.clone(),
+        keys: keys.clone(),
+        probe: ProbeCommand::default(),
+        proxy: ProxyConfig::default(),
+        worker_id: "examples".into(),
+        media: test_media(),
+        d3: None,
+    });
+    let mut google = tessera_api::GoogleConfig::new(
+        "tessera-client.apps.googleusercontent.com".into(),
+        tessera_core::SecretString::new("client-secret"),
+        "https://api.example".into(),
+    );
+    google.token_url = format!("{google_base}/token");
+    google.picker_api_key = Some("AIza-test".into());
+    google.app_id = Some("123456789012".into());
+    let state = AppState::new(
+        t.db.clone(),
+        keys,
+        ApiConfig {
+            dev_mode: true,
+            google: Some(google),
+            stripe: Some(tessera_api::billing::StripeConfig {
+                secret_key: tessera_core::SecretString::new("sk_test_fake"),
+                webhook_secret: tessera_core::SecretString::new("whsec_stripe_test"),
+                price_pro: "price_pro_test".into(),
+                api_base: stripe_base,
+                return_url: "http://127.0.0.1:8080/dashboard".into(),
+            }),
+            ..Default::default()
+        },
+        Some(tessera_workflow::Orchestrator::Inline(deps)),
+    );
+    tokio::spawn(tessera_api::webhooks::background(state.clone(), Duration::from_millis(200)));
+    let api = router(state.clone());
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/intro.mp4"), "1280x720", 6).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    std::fs::create_dir_all(dir.path().join("incoming")).unwrap();
+
+    let mut vars: HashMap<String, String> = HashMap::new();
+    vars.insert("fs_dir".into(), dir.path().to_string_lossy().into_owned());
+    vars.insert("hook_url".into(), format!("{hook_base}/ok"));
+    let send = |method: &str, path: String, body: Option<Value>, auth: Option<String>| {
+        let (api, method) = (api.clone(), Method::from_bytes(method.as_bytes()).unwrap());
+        async move {
+            let mut req = axum::http::Request::builder().method(method).uri(path);
+            if let Some(a) = auth {
+                req = req.header("authorization", format!("Bearer {a}"));
+            }
+            let req = match body {
+                Some(b) => req.header("content-type", "application/json").body(axum::body::Body::from(b.to_string())).unwrap(),
+                None => req.body(axum::body::Body::empty()).unwrap(),
+            };
+            let r = api.oneshot(req).await.unwrap();
+            let status = r.status().as_u16();
+            let b = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+        }
+    };
+    for e in &ex {
+        if e.path == "/v1/connections/{id}/picker" && !vars.contains_key("gdrive") {
+            // The browser's leg of the connect flow: Google redirects to the callback.
+            let url = url::Url::parse(&vars["google_state"]).unwrap();
+            let state_param = url.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+            let r = api
+                .clone()
+                .oneshot(axum::http::Request::get(format!("/oauth/google/callback?code=good-code&state={state_param}")).body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let (_, list) = send("GET", "/v1/connections".into(), None, vars.get("session").cloned()).await;
+            let id = list["data"].as_array().unwrap().iter().find(|c| c["provider"] == "gdrive").unwrap()["id"].as_str().unwrap().to_string();
+            // Its conformance run cannot reach Drive with a fake token: settle, then mark it active.
+            let deadline = Instant::now() + Duration::from_secs(300);
+            while send("GET", format!("/v1/connections/{id}"), None, vars.get("session").cloned()).await.1["state"] == "verifying" {
+                assert!(Instant::now() < deadline, "the Drive connection's conformance run did not finish");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            tessera_db::sqlx::query("UPDATE connections SET state = 'active', last_error = NULL WHERE provider = 'gdrive'").execute(&t.owner).await.unwrap();
+            vars.insert("gdrive".into(), id);
+        }
+        let path = fill_path(e.path, e.fill, &vars);
+        let auth = match e.auth {
+            Some("") => None,
+            Some(name) => vars.get(name).cloned(),
+            None => vars.get("session").cloned(),
+        };
+        let (status, got) = send(e.method, path.clone(), e.body.as_ref().map(|b| fill_json(b, &vars)), auth).await;
+        assert_eq!(status, e.status, "{} {path}: {got:#}", e.method);
+        if let Some(want) = e.response.as_object() {
+            for k in want.keys() {
+                assert!(got.get(k).is_some(), "{} {}: field {k:?} missing from {got:#}", e.method, e.path);
+            }
+        }
+        for (name, ptr) in e.capture {
+            let v = got.pointer(ptr).unwrap_or_else(|| panic!("{} {}: nothing at {ptr}", e.method, e.path));
+            vars.insert(name.to_string(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+        }
+        if e.path == "/v1/signup" {
+            // The emailed link, followed.
+            tessera_db::sqlx::query("UPDATE users SET email_verified_at = now()").execute(&t.owner).await.unwrap();
+        }
+        if let Some((wpath, wfill, ptr, want)) = &e.wait {
+            let p = fill_path(wpath, wfill, &vars);
+            let deadline = Instant::now() + Duration::from_secs(300);
+            loop {
+                let (_, v) = send("GET", p.clone(), None, vars.get("session").cloned()).await;
+                if v.pointer(ptr) == Some(want) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "waiting for {p}{ptr} == {want}: {v:#}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    eprintln!("{} examples ran against a live API", ex.len());
+    // The docs site renders this document; the status page reports the service.
+    let get = |p: &'static str| {
+        let api = api.clone();
+        async move {
+            let r = api.oneshot(axum::http::Request::get(p).body(axum::body::Body::empty()).unwrap()).await.unwrap();
+            (r.status(), String::from_utf8(axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap())
+        }
+    };
+    let (s, docs) = get("/docs").await;
+    assert!(s == StatusCode::OK && docs.contains("/openapi.json") && docs.contains("x-codeSamples"));
+    let (s, status) = get("/status.json").await;
+    let status: Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(status["status"], "operational", "{status:#}");
+    let names: Vec<&str> = status["components"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["api", "database", "jobs", "webhooks", "watch_folders"], "{status:#}");
+    assert_eq!(get("/status").await.0, StatusCode::OK);
+    t.cleanup().await;
 }

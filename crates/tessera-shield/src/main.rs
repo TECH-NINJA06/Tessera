@@ -10,7 +10,7 @@
 //!   --peers s1=http://127.0.0.1:18081,s2=http://127.0.0.1:18082,s3=http://127.0.0.1:18083 \
 //!   --origin http://127.0.0.1:19100
 //! # tenants' own storage (paths /t/<tenant>/<connection>/<object>)
-//! tessera-shield --origin connector   # uses TESSERA_DATABASE_URL, TESSERA_MASTER_KEY
+//! tessera-shield --origin connector   # uses TESSERA_DATABASE_URL, TESSERA_MASTER_KEY, TESSERA_D3
 //! ```
 //! `TESSERA_SHIELD_KEY` is the cluster key every request must carry.
 
@@ -132,7 +132,16 @@ impl ProxyHttp for ShieldService {
 
 fn main() -> anyhow::Result<()> {
     let secrets = Secrets::load(SECRETS_FILE)?;
-    for key in ["TESSERA_MASTER_KEY", "TESSERA_DATABASE_URL", "TESSERA_SHIELD_KEY"] {
+    for key in [
+        "TESSERA_MASTER_KEY",
+        "TESSERA_DATABASE_URL",
+        "TESSERA_SHIELD_KEY",
+        "TESSERA_D3",
+        "TESSERA_D3_REGION",
+        "TESSERA_D3_ENDPOINT",
+        "TESSERA_D3_ACCESS_KEY_ID",
+        "TESSERA_D3_SECRET_ACCESS_KEY",
+    ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
         {
@@ -145,11 +154,12 @@ fn main() -> anyhow::Result<()> {
     let origin: Arc<dyn Origin> = if args.origin == "connector" {
         let mk = std::env::var("TESSERA_MASTER_KEY")
             .map_err(|_| anyhow::anyhow!("--origin connector needs TESSERA_MASTER_KEY"))?;
-        Arc::new(ConnectorOrigin::new(
-            &args.database_url,
-            KeyWrapper::Local(MasterKey::from_base64(&mk)?),
-            budget_wait,
-        ))
+        let origin = ConnectorOrigin::new(&args.database_url, KeyWrapper::Local(MasterKey::from_base64(&mk)?), budget_wait);
+        // Tier B renditions are served from D3 (`/d3/...` paths).
+        Arc::new(match tessera_connector::d3::D3::from_env()? {
+            Some(d3) => origin.with_d3(d3),
+            None => origin,
+        })
     } else {
         Arc::new(HttpOrigin::new(&args.origin))
     };

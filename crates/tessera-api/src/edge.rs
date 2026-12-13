@@ -41,6 +41,7 @@ use crate::state::AppState;
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/{name}", get(entry))
+        .route("/{pid}/beacon", axum::routing::post(beacon).options(beacon_preflight))
         .route("/{pid}/{*path}", get(object))
         .fallback(|| async { Problem::not_found("route") })
         .with_state(state)
@@ -53,6 +54,8 @@ pub struct EdgeCache {
     revisions: std::sync::Mutex<HashMap<(String, Uuid), std::time::Instant>>,
     /// Last time this node recorded a play of (revision, rung).
     pub plays: std::sync::Mutex<HashMap<(Uuid, String), std::time::Instant>>,
+    /// QoE beacons per session in the current minute (rate limit).
+    beacons: std::sync::Mutex<HashMap<String, (std::time::Instant, u32)>>,
 }
 
 impl EdgeCache {
@@ -147,14 +150,23 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
     let conn_row = connections::get(&mut tx, p.tenant_id, asset.connection_id)
         .await?
         .ok_or_else(|| Problem::not_found("playback ID"))?;
-    let conn = match state.cached_connection(p.tenant_id, conn_row.id) {
-        Some(c) => c,
+    // Tier B (a drive): media is delivered from D3 only; the drive connection is not
+    // even opened, so a revoked, offline or emptied drive does not affect playback.
+    let d3 = state.config.d3.as_ref().filter(|_| conn_row.tier == "B");
+    let (conn, root) = match d3 {
+        Some(d3) => (d3.conn.clone(), tessera_connector::d3::D3::tenant_root(p.tenant_id)),
         None => {
-            let dek = state.tenant_dek(&mut tx, p.tenant_id).await?;
-            let (c, _) = crate::verify::open_row(&conn_row, &dek, false)?;
-            let c = Arc::new(c);
-            state.cache_connection(p.tenant_id, conn_row.id, c.clone());
-            c
+            let conn = match state.cached_connection(p.tenant_id, conn_row.id) {
+                Some(c) => c,
+                None => {
+                    let dek = state.tenant_dek(&mut tx, p.tenant_id).await?;
+                    let (c, _) = crate::verify::open_row(&conn_row, &dek, false)?;
+                    let c = Arc::new(c);
+                    state.cache_connection(p.tenant_id, conn_row.id, c.clone());
+                    c
+                }
+            };
+            (conn, conn_row.root.clone())
         }
     };
     tx.commit().await?;
@@ -171,8 +183,8 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
         signed: p.policy == "signed",
         origins: p.allowed_origins,
         current,
-        bucket: conn_row.options.0.get("bucket").and_then(|b| b.as_str()).map(str::to_string),
-        root: conn_row.root,
+        bucket: conn_row.options.0.get("bucket").and_then(|b| b.as_str()).map(str::to_string).filter(|_| d3.is_none()),
+        root,
         conn,
         duration_s,
     })
@@ -288,6 +300,85 @@ async fn read(t: &Target, revision: Uuid, path: &str) -> Result<Vec<u8>, Problem
     }
 }
 
+/// Beacon fields kept (spec: "startup time, rebuffer count and duration, bitrate
+/// switches, dropped frames, fatal errors, rung and CDN used"). Counters are running
+/// totals for the session.
+const BEACON_FIELDS: &[&str] = &[
+    "startup_ms", "watch_ms", "rebuffer_count", "rebuffer_ms", "bitrate", "bitrate_switches", "rung",
+    "dropped_frames", "error", "cdn", "position_s", "player", "format", "width", "height",
+];
+const BEACONS_PER_SESSION_MINUTE: u32 = 30;
+
+/// `POST /{playback_id}/beacon`: a QoE beacon from the player. Send it as text
+/// (`navigator.sendBeacon`), so browsers need no CORS preflight.
+async fn beacon(
+    State(state): State<AppState>,
+    Path(pid): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, Problem> {
+    let t = target(&state, &pid).await?;
+    let cors = cors(&t, &headers)?;
+    let bad = |m: &str| Problem::new(StatusCode::BAD_REQUEST, "beacon.invalid", "Invalid beacon").detail(m.to_string());
+    if body.len() > 8192 {
+        return Err(bad("larger than 8 KiB"));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body).map_err(|_| bad("not JSON"))?;
+    let session = v["session_id"].as_str().unwrap_or_default();
+    if !(8..=64).contains(&session.len()) || !session.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(bad("session_id: 8-64 letters, digits, - or _"));
+    }
+    let event = v["event"].as_str().unwrap_or_default();
+    if !tessera_db::qoe::EVENTS.contains(&event) {
+        return Err(bad("event: start, heartbeat, rebuffer, bitrate, error or end"));
+    }
+    {
+        let mut m = state.edge_cache.beacons.lock().unwrap();
+        if m.len() > 200_000 {
+            m.clear();
+        }
+        let e = m.entry(session.to_string()).or_insert((std::time::Instant::now(), 0));
+        if e.0.elapsed() > std::time::Duration::from_secs(60) {
+            *e = (std::time::Instant::now(), 0);
+        }
+        e.1 += 1;
+        if e.1 > BEACONS_PER_SESSION_MINUTE {
+            return Err(Problem::new(StatusCode::TOO_MANY_REQUESTS, "beacon.rate_limited", "Too many beacons"));
+        }
+    }
+    let data: serde_json::Map<String, serde_json::Value> = BEACON_FIELDS
+        .iter()
+        .filter_map(|k| {
+            let x = v.get(*k)?;
+            let ok = x.is_number() || x.as_str().is_some_and(|s| s.len() <= 200);
+            ok.then(|| (k.to_string(), x.clone()))
+        })
+        .collect();
+    let mut tx = state.db.tenant_tx(t.tenant).await?;
+    tessera_db::qoe::insert(&mut tx, t.tenant, t.asset, &pid, session, event, &serde_json::Value::Object(data)).await?;
+    tx.commit().await?;
+    let mut r = Response::new(Body::empty());
+    *r.status_mut() = StatusCode::NO_CONTENT;
+    if let Some(o) = cors {
+        r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+    }
+    Ok(r)
+}
+
+async fn beacon_preflight(State(state): State<AppState>, Path(pid): Path<String>, headers: HeaderMap) -> Result<Response, Problem> {
+    let t = target(&state, &pid).await?;
+    let cors = cors(&t, &headers)?;
+    let mut r = Response::new(Body::empty());
+    *r.status_mut() = StatusCode::NO_CONTENT;
+    let h = r.headers_mut();
+    if let Some(o) = cors {
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+    }
+    h.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("POST"));
+    h.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("content-type"));
+    Ok(r)
+}
+
 /// A `Range` request on a media object: 206 with `Content-Range`, or 416.
 async fn read_range(
     state: &AppState,
@@ -367,6 +458,7 @@ async fn entry(
     let t = target(&state, &pid).await?;
     let cors = cors(&t, &headers)?;
     let exp = viewer(&state, &t, &pid, q.get("token"), "v").await?;
+    crate::billing::check_delivery(&state, t.tenant).await?;
     let rev = playable(&t)?;
     if let Some(p) = t.pending.as_ref().filter(|p| p.revision == rev) {
         crate::demand::on_session(&state, p.clone());

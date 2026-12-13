@@ -55,7 +55,7 @@ pub fn document() -> Value {
         o["parameters"] = params.into();
         o
     };
-    json!({
+    let mut doc = json!({
         "openapi": "3.1.0",
         "info": {
             "title": "Tessera API",
@@ -65,7 +65,7 @@ pub fn document() -> Value {
         "servers": [{"url": "/"}],
         "security": [{"bearer": []}, {"basic": []}],
         "tags": [
-            {"name": "connections"}, {"name": "assets"}, {"name": "uploads"}, {"name": "playback"},
+            {"name": "connections"}, {"name": "assets"}, {"name": "uploads"}, {"name": "playback"}, {"name": "webhooks"}, {"name": "account"},
             {"name": "keys"}, {"name": "account"}
         ],
         "paths": {
@@ -99,6 +99,55 @@ pub fn document() -> Value {
             },
             "/v1/assets/{id}/rungs": {
                 "post": with_id(op("Force materialization of named rungs on the committed revision (a new tessera.json generation; new sessions see them)", "assets", Some("AddRungs"), json!({"200": {"description": "Already materialized"}, "202": {"description": "Materialization queued: `{job_id, rungs}`"}}), &[("404", "resource.not_found"), ("409", "asset.not_ready"), ("409", "rungs.busy"), ("422", "rungs.invalid"), ("503", "workflow.unavailable")], true)),
+            },
+            "/v1/signup": {
+                "post": {"summary": "Create an account (no auth): a tenant, its owner, a first API key (secret shown once) and a dashboard session. Processing and publishing wait for email verification", "tags": ["account"], "security": [],
+                         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Signup"}}}},
+                         "responses": {"201": {"description": "`{tenant_id, user_id, api_key: {id, secret}, session: {token, expires_at}}`"}, "409": {"description": "signup.email_taken"}, "422": {"description": "signup.invalid"}, "429": {"description": "signup.rate_limited"}}},
+            },
+            "/v1/login": {
+                "post": {"summary": "Sign in (no auth): a session token (`ses_…`, 7 days) that authenticates like an API key", "tags": ["account"], "security": [],
+                         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Login"}}}},
+                         "responses": {"200": {"description": "`{tenant_id, user_id, email_verified, session: {token, expires_at}}`"}, "401": {"description": "login.invalid"}, "429": {"description": "login.rate_limited"}}},
+            },
+            "/v1/me": {
+                "get": op("The caller: organization, plan, user and whether the email is verified", "account", None, json!({"200": {"description": "`{tenant_id, organization, plan, email_verified, user, auth}`"}}), &[], false),
+            },
+            "/v1/logout": {
+                "post": op("Revoke the current dashboard session", "account", None, json!({"204": {"description": "Signed out"}}), &[], false),
+            },
+            "/v1/billing": {
+                "get": op("Plan, this month's encoded and delivered minutes, free-tier limits (1,000 encoded / 100,000 delivered minutes a month)", "account", None, json!({"200": {"description": "`{plan, month, limits, stripe}`"}}), &[], false),
+            },
+            "/v1/billing/checkout": {
+                "post": op("Upgrade: a Stripe Checkout page for the plan (test mode during the beta)", "account", Some("Checkout"), json!({"201": {"description": "`{id, url}`: send the user to url"}}), &[("409", "billing.already_subscribed"), ("503", "billing.not_configured")], true),
+            },
+            "/v1/analytics/views": {
+                "get": op("Viewer QoE from player beacons: sessions, startup time, rebuffer ratio, errors (`?asset_id=&from=&to=`, default last 7 days)", "assets", None, json!({"200": {"description": "`{views: {sessions, avg_startup_ms, p95_startup_ms, watch_seconds, rebuffer_seconds, rebuffer_ratio, sessions_with_errors}}`"}}), &[("422", "analytics.invalid")], false),
+            },
+            "/v1/webhook-endpoints": {
+                "post": op("Add a webhook endpoint (Standard Webhooks signing). The `whsec_` secret is returned once. Events: asset.created, asset.fast_start_ready, asset.ready, asset.rung_added, asset.failed, asset.source_changed, connection.unhealthy, upload.completed", "webhooks", Some("CreateWebhookEndpoint"), ok("201", "Created; includes `secret` once", "WebhookEndpoint"), &[("422", "webhook_endpoint.invalid")], true),
+                "get": list("List webhook endpoints", "webhooks", "WebhookEndpoint"),
+            },
+            "/v1/webhook-endpoints/{id}": {
+                "delete": with_id(op("Delete a webhook endpoint (its pending deliveries are dead-lettered)", "webhooks", None, ok("200", "Deleted", "WebhookEndpoint"), &[("404", "resource.not_found")], true)),
+            },
+            "/v1/webhook-endpoints/{id}/test": {
+                "post": with_id(op("Send a webhook.test event to this endpoint", "webhooks", None, json!({"202": {"description": "`{event_id}`"}}), &[("404", "resource.not_found")], true)),
+            },
+            "/v1/webhook-deliveries": {
+                "get": op("Webhook log; `?state=failed` is the dead-letter view (retries ended after 72 h)", "webhooks", None, json!({"200": {"description": "`{data: [delivery]}`"}}), &[("422", "webhook_delivery.invalid")], false),
+            },
+            "/v1/webhook-deliveries/{event_id}/{endpoint_id}/replay": {
+                "post": op("Replay a delivery (a new 72 h window)", "webhooks", None, json!({"202": {"description": "Pending again"}}), &[("404", "resource.not_found")], true),
+            },
+            "/v1/watch-folders": {
+                "post": op("Watch a path (object stores: a prefix; Drive: a folder id); new files become assets without an API call. Feeds: listing diff, or Drive's change feed", "assets", Some("CreateWatchFolder"), ok("201", "Watching; files already there are the baseline", "WatchFolder"), &[("409", "connection.not_active"), ("409", "watch_folder.scope"), ("422", "watch_folder.invalid"), ("503", "workflow.unavailable")], true),
+                "get": list("List watch folders", "assets", "WatchFolder"),
+            },
+            "/v1/watch-folders/{id}": {
+                "get": with_id(op("A watch folder and the files its feed has seen (with their assets)", "assets", None, ok("200", "The watch folder", "WatchFolder"), &[("404", "resource.not_found")], false)),
+                "delete": with_id(op("Stop watching (assets already made stay)", "assets", None, ok("200", "Stopped", "WatchFolder"), &[("404", "resource.not_found")], true)),
             },
             "/v1/assets/{id}/check-source": {
                 "post": with_id(op("Check the source's version; a change starts a new revision", "assets", None, json!({"200": {"description": "`{changed, revision_id?}`"}}), &[("404", "resource.not_found")], true)),
@@ -188,10 +237,15 @@ pub fn document() -> Value {
                     "state": {"enum": ["verifying", "active", "failed", "deleted"]},
                     "capabilities": {"type": ["object", "null"]}, "conformance": {"type": ["object", "null"]},
                     "last_error": {"type": ["object", "null"]}, "health": {"type": ["object", "null"], "description": "OAuth connections: last daily token check"},
+                    "oauth_client": {"enum": ["tessera", "customer", null], "description": "gdrive: whose OAuth client (and Cloud project quota)"},
+                    "oauth_scope": {"type": ["string", "null"]},
                     "created_at": {"type": "string", "format": "date-time"}
                 }},
                 "GoogleAuthorize": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
-                    "name": {"type": "string"}, "root": {"type": "string", "default": "tessera", "description": "Drive folder for Tessera's archive copy of renditions"}
+                    "name": {"type": "string"}, "root": {"type": "string", "default": "tessera", "description": "Drive folder for Tessera's archive copy of renditions"},
+                    "client_id": {"type": "string", "description": "Customer-owned client mode: your Google OAuth client (your Cloud project; Internal user type on Workspace). Add Tessera's /oauth/google/callback to its redirect URIs."},
+                    "client_secret": {"type": "string", "writeOnly": true},
+                    "scope": {"enum": ["drive.file", "drive.readonly", "drive"], "default": "drive.file", "description": "Broader than drive.file only with your own client (watch folders)"}
                 }},
                 "ConnectionHealth": {"type": "object", "properties": {
                     "state": {"type": "string"}, "credentials": {"type": "object"}, "quota": {"type": ["array", "null"]},
@@ -207,6 +261,39 @@ pub fn document() -> Value {
                     "rungs": {"type": "array", "items": {"enum": ["240p", "360p", "480p", "720p", "1080p", "1440p", "2160p"]}},
                     "demote_after_days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "Lazy and archive: delete rungs built on demand after this many days without plays."}
                 }},
+                "Signup": {"type": "object", "required": ["email", "password"], "additionalProperties": false, "properties": {
+                    "email": {"type": "string", "format": "email"}, "password": {"type": "string", "minLength": 10, "writeOnly": true}, "organization": {"type": "string"}
+                }},
+                "Login": {"type": "object", "required": ["email", "password"], "additionalProperties": false, "properties": {
+                    "email": {"type": "string", "format": "email"}, "password": {"type": "string", "writeOnly": true}
+                }},
+                "Checkout": {"type": "object", "required": ["plan"], "additionalProperties": false, "properties": {"plan": {"enum": ["pro"]}}},
+                "CreateWebhookEndpoint": {"type": "object", "required": ["url"], "additionalProperties": false, "properties": {
+                    "url": {"type": "string", "format": "uri", "description": "https; public address"},
+                    "event_types": {"type": "array", "items": {"type": "string"}, "description": "Empty: every event"}
+                }},
+                "WebhookEndpoint": {"type": "object", "properties": {
+                    "id": {"type": "string", "format": "uuid"}, "url": {"type": "string"},
+                    "event_types": {"type": "array", "items": {"type": "string"}}, "state": {"type": "string"},
+                    "secret": {"type": "string", "description": "Only in the create response"}
+                }},
+                "CreateWatchFolder": {"type": "object", "required": ["connection_id"], "additionalProperties": false, "properties": {
+                    "connection_id": {"type": "string", "format": "uuid"},
+                    "path": {"type": "string", "description": "Object stores and fs: the prefix to watch (\"\" for all); Tessera's own folder is never watched"},
+                    "drive_folder_id": {"type": "string", "description": "Drive: the folder to watch (needs drive.readonly: a customer-owned OAuth client)"},
+                    "recursive": {"type": "boolean", "default": true},
+                    "storage_policy": {"enum": ["eager", "lazy", "archive"]},
+                    "rungs": {"type": "array", "items": {"enum": ["240p", "360p", "480p", "720p", "1080p", "1440p", "2160p"]}},
+                    "settle_seconds": {"type": "integer", "minimum": 0, "maximum": 86400, "default": 10, "description": "A file is ingested once unchanged this long"},
+                    "include_existing": {"type": "boolean", "default": false, "description": "Also ingest files already there"}
+                }},
+                "WatchFolder": {"type": "object", "properties": {
+                    "id": {"type": "string", "format": "uuid"}, "connection_id": {"type": "string", "format": "uuid"},
+                    "path": {"type": ["string", "null"]}, "drive_folder_id": {"type": ["string", "null"]},
+                    "feed": {"enum": ["listing", "drive_changes"]}, "state": {"enum": ["active", "deleted"]},
+                    "last_polled_at": {"type": ["string", "null"]}, "last_error": {"type": ["object", "null"]},
+                    "files": {"type": "array", "items": {"type": "object"}}
+                }},
                 "AddRungs": {"type": "object", "required": ["rungs"], "additionalProperties": false, "properties": {
                     "rungs": {"type": "array", "minItems": 1, "maxItems": 7, "items": {"enum": ["240p", "360p", "480p", "720p", "1080p", "1440p", "2160p"]}}
                 }},
@@ -214,6 +301,7 @@ pub fn document() -> Value {
                     "id": {"type": "string", "format": "uuid"}, "connection_id": {"type": "string", "format": "uuid"},
                     "path": {"type": "string"}, "storage_policy": {"enum": ["eager", "lazy", "archive"]},
                     "demote_after_days": {"type": ["integer", "null"]},
+                    "watch_folder_id": {"type": ["string", "null"], "description": "Set when a watch folder registered the asset"},
                     "rungs_materialized": {"type": ["array", "null"], "items": {"type": "string"}},
                     "rungs_pending": {"type": "array", "items": {"type": "string"}, "description": "Rungs a lazy or archive asset will build on demand"},
                     "state": {"enum": ["pending", "probing", "fast_start_ready", "encoding", "committed", "failed", "superseded"]},
@@ -256,7 +344,31 @@ pub fn document() -> Value {
                 "Settings": {"type": "object", "properties": {"superseded_grace_days": {"type": "integer", "minimum": 0, "maximum": 365}}}
             }
         }
-    })
+    });
+    attach_examples(&mut doc);
+    doc
+}
+
+/// Put every example ([`crate::examples`]) on its operation: request body, response
+/// for its status, and a curl sample.
+fn attach_examples(doc: &mut Value) {
+    for e in crate::examples::examples() {
+        let m = e.method.to_ascii_lowercase();
+        let Some(op) = doc["paths"].get_mut(e.path).and_then(|p| p.get_mut(&m)) else { continue };
+        if let Some(b) = &e.body {
+            op["requestBody"]["content"]["application/json"]["example"] = b.clone();
+        }
+        let status = e.status.to_string();
+        if e.status != 204 {
+            op["responses"][&status]["content"]["application/json"]["example"] = e.response.clone();
+        }
+        if op["responses"][&status]["description"].is_null() {
+            op["responses"][&status]["description"] = json!("Example");
+        }
+        let auth = if e.auth == Some("") { String::new() } else { " \\\n  -H \"Authorization: Bearer $TESSERA_API_KEY\"".to_string() };
+        let body = e.body.as_ref().map(|b| format!(" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{b}'")).unwrap_or_default();
+        op["x-codeSamples"] = json!([{"lang": "curl", "source": format!("curl -X {} \"https://api.tessera.example{}\"{auth}{body}", e.method, e.path)}]);
+    }
 }
 
 #[cfg(test)]

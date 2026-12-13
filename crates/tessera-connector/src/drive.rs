@@ -66,7 +66,23 @@ pub struct DriveFile {
     pub modified_time: Option<String>,
     #[serde(default)]
     pub trashed: bool,
+    #[serde(default)]
+    pub parents: Vec<String>,
 }
+
+/// One entry of Drive's change feed (`changes.list`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Change {
+    #[serde(default)]
+    pub file_id: String,
+    #[serde(default)]
+    pub removed: bool,
+    #[serde(default)]
+    pub file: Option<DriveFile>,
+}
+
+const FILE_FIELDS: &str = "id,name,mimeType,size,md5Checksum,headRevisionId,modifiedTime,trashed,parents";
 
 fn num_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     let v = Option::<String>::deserialize(d)?;
@@ -239,10 +255,7 @@ impl DriveClient {
     }
 
     pub async fn file(&self, id: &str) -> Result<DriveFile, Error> {
-        let url = format!(
-            "{}/files/{id}?fields=id,name,mimeType,size,md5Checksum,headRevisionId,modifiedTime,trashed&supportsAllDrives=true",
-            self.api
-        );
+        let url = format!("{}/files/{id}?fields={FILE_FIELDS}&supportsAllDrives=true", self.api);
         let body = self.get(&url, None).await?.text().await.map_err(transport)?;
         let f: DriveFile = serde_json::from_str(&body).map_err(|e| err(ErrorKind::Unexpected, format!("drive: files.get: {e}")))?;
         if f.trashed {
@@ -256,6 +269,66 @@ impl DriveClient {
 
     pub async fn stat(&self, id: &str) -> Result<Metadata, Error> {
         Ok(self.file(id).await?.metadata())
+    }
+
+    /// Change feed: the token to start from (changes after now).
+    pub async fn start_page_token(&self) -> Result<String, Error> {
+        let url = format!("{}/changes/startPageToken?supportsAllDrives=true", self.api);
+        let body = self.get(&url, None).await?.text().await.map_err(transport)?;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        v["startPageToken"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| err(ErrorKind::Unexpected, "drive: no startPageToken"))
+    }
+
+    /// Change feed: every change since `token`, and the token to continue from.
+    pub async fn changes(&self, token: &str) -> Result<(Vec<Change>, String), Error> {
+        let mut out = vec![];
+        let mut page = token.to_string();
+        for _ in 0..1000 {
+            let url = format!(
+                "{}/changes?pageToken={}&pageSize=1000&spaces=drive&includeItemsFromAllDrives=true&supportsAllDrives=true\
+                 &fields=nextPageToken,newStartPageToken,changes(fileId,removed,file({FILE_FIELDS}))",
+                self.api,
+                urlencode(&page)
+            );
+            let body = self.get(&url, None).await?.text().await.map_err(transport)?;
+            let v: serde_json::Value =
+                serde_json::from_str(&body).map_err(|e| err(ErrorKind::Unexpected, format!("drive: changes.list: {e}")))?;
+            out.extend(serde_json::from_value::<Vec<Change>>(v["changes"].clone()).unwrap_or_default());
+            if let Some(next) = v["nextPageToken"].as_str() {
+                page = next.to_string();
+                continue;
+            }
+            let start = v["newStartPageToken"].as_str().unwrap_or(&page).to_string();
+            return Ok((out, start));
+        }
+        Err(err(ErrorKind::Unexpected, "drive: change feed did not end"))
+    }
+
+    /// The files directly in a folder (not trashed).
+    pub async fn list_folder(&self, folder: &str) -> Result<Vec<DriveFile>, Error> {
+        let mut out = vec![];
+        let mut page: Option<String> = None;
+        loop {
+            let q = urlencode(&format!("'{folder}' in parents and trashed = false"));
+            let mut url = format!(
+                "{}/files?q={q}&pageSize=1000&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=nextPageToken,files({FILE_FIELDS})",
+                self.api
+            );
+            if let Some(p) = &page {
+                url.push_str(&format!("&pageToken={}", urlencode(p)));
+            }
+            let body = self.get(&url, None).await?.text().await.map_err(transport)?;
+            let v: serde_json::Value =
+                serde_json::from_str(&body).map_err(|e| err(ErrorKind::Unexpected, format!("drive: files.list: {e}")))?;
+            out.extend(serde_json::from_value::<Vec<DriveFile>>(v["files"].clone()).unwrap_or_default());
+            match v["nextPageToken"].as_str() {
+                Some(p) => page = Some(p.to_string()),
+                None => return Ok(out),
+            }
+        }
     }
 
     /// `len` bytes at `offset` (fewer at the end of the file).
@@ -273,6 +346,10 @@ impl DriveClient {
         // A server that ignored the Range header sent the whole file.
         Ok(if full { body.slice((offset as usize).min(body.len())..((offset + len) as usize).min(body.len())) } else { body })
     }
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
 #[cfg(test)]

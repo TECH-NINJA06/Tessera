@@ -95,6 +95,12 @@ fn classify(e: opendal::Error) -> ConnectorError {
     if is_throttle(&e) {
         return ConnectorError::Throttled(e);
     }
+    // A provider that declares a feature but answers 501 Not Implemented (B2's S3
+    // API with If-Match writes) does not support it: callers fall back.
+    let msg = e.to_string();
+    if msg.contains("status: 501") || msg.contains("NotImplemented") {
+        return ConnectorError::Unsupported(e);
+    }
     match e.kind() {
         ErrorKind::NotFound => ConnectorError::NotFound(e),
         ErrorKind::PermissionDenied => ConnectorError::PermissionDenied(e),
@@ -615,6 +621,8 @@ mod tests {
             "403 Forbidden: insufficient scope",
         );
         assert!(matches!(classify(e), ConnectorError::PermissionDenied(_)));
+        let e = opendal::Error::new(ErrorKind::Unexpected, "PutObject, response: Parts { status: 501, ... } NotImplemented");
+        assert!(matches!(classify(e), ConnectorError::Unsupported(_)), "501 means unsupported");
         // A per-file download lockout is not a throttle: it is a 24 h stop.
         let e = opendal::Error::new(ErrorKind::PermissionDenied, "drive: downloadQuotaExceeded");
         assert!(!is_retryable(&e));

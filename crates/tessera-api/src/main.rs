@@ -180,6 +180,15 @@ fn load_secrets_file() -> anyhow::Result<()> {
         "TESSERA_GOOGLE_PICKER_API_KEY",
         "TESSERA_GOOGLE_APP_ID",
         "TESSERA_PUBLIC_URL",
+        "TESSERA_D3",
+        "TESSERA_D3_REGION",
+        "TESSERA_D3_ENDPOINT",
+        "TESSERA_D3_ACCESS_KEY_ID",
+        "TESSERA_D3_SECRET_ACCESS_KEY",
+        "TESSERA_STRIPE_SECRET_KEY",
+        "TESSERA_STRIPE_WEBHOOK_SECRET",
+        "TESSERA_STRIPE_PRICE_PRO",
+        "TESSERA_STRIPE_API",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -232,6 +241,7 @@ async fn orchestrator(
                 proxy: ProxyConfig::default(),
                 worker_id: format!("api-inline-{}", std::process::id()),
                 media,
+                d3: tessera_connector::d3::D3::from_env()?,
             })))
         }
         #[cfg(feature = "temporal")]
@@ -303,6 +313,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 edge_base_url: edge_base,
                 cdn,
                 google,
+                d3: tessera_connector::d3::D3::from_env()?,
+                stripe: tessera_api::billing::StripeConfig::from_env(),
                 ..Default::default()
             };
             if dev {
@@ -342,6 +354,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 state.clone(),
                 std::time::Duration::from_secs(3600),
             ));
+            // Watch folders: poll each one this often (TESSERA_WATCH_EVERY_S, default 30).
+            let watch_every = std::env::var("TESSERA_WATCH_EVERY_S")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30u64);
+            tokio::spawn(tessera_api::watch::background(state.clone(), std::time::Duration::from_secs(watch_every)));
+            tokio::spawn(tessera_api::webhooks::background(state.clone(), std::time::Duration::from_secs(1)));
             let listener = tokio::net::TcpListener::bind(listen).await?;
             tracing::info!(%listen, "tessera-api listening");
             axum::serve(listener, router(state))

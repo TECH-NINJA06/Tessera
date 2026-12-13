@@ -331,6 +331,16 @@ pub async fn commit_generation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real source's duration (Tears of Steel, 30 s cut) must survive the
+    /// seal/unseal round trip: found on real Drive in week 20.
+    #[test]
+    fn seals_survive_float_round_trips() {
+        for d in [30.021520833333334f64, 3979.076042, 0.1 + 0.2, 1e-7, 123456.789012345678] {
+            let body = serde_json::json!({"generation": 1, "duration_s": d, "nested": {"x": d / 3.0}});
+            assert_eq!(unseal(&seal(&body)).unwrap(), body, "{d}");
+        }
+    }
     use crate::verify::write_recorded;
     use serde_json::json;
 

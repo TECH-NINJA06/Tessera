@@ -3,6 +3,7 @@
 //! One REST API under `/v1`, JSON in and out, authenticated with tenant API keys.
 //! Every mutating call accepts `Idempotency-Key`; errors are RFC 9457 problem
 //! documents with stable codes; list endpoints use cursor pagination.
+#![recursion_limit = "512"]
 
 use std::time::Instant;
 
@@ -17,13 +18,16 @@ use axum::routing::patch;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+pub mod accounts;
 pub mod admin;
 pub mod api_keys;
 pub mod assets;
 pub mod auth;
+pub mod billing;
 pub mod connections;
 pub mod demand;
 pub mod edge;
+pub mod examples;
 pub mod extract;
 pub mod idempotency;
 pub mod janitor;
@@ -32,8 +36,11 @@ pub mod openapi;
 pub mod playback;
 pub mod problem;
 pub mod state;
+pub mod status;
 pub mod uploads;
 pub mod verify;
+pub mod watch;
+pub mod webhooks;
 
 pub use state::{ApiConfig, AppState, CdnConfig, GoogleConfig};
 
@@ -60,7 +67,15 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/{id}/check-source", post(assets::check_source))
         .route("/assets/{id}/rungs", post(assets::add_rungs))
         .route("/usage", get(janitor::get_usage))
+        .route("/analytics/views", get(janitor::get_views))
         .route("/settings", get(janitor::get_settings).patch(janitor::patch_settings))
+        .route("/watch-folders", post(watch::create).get(watch::list))
+        .route("/watch-folders/{id}", get(watch::get).delete(watch::delete))
+        .route("/webhook-endpoints", post(webhooks::create).get(webhooks::list))
+        .route("/webhook-endpoints/{id}", delete(webhooks::delete))
+        .route("/webhook-endpoints/{id}/test", post(webhooks::test))
+        .route("/webhook-deliveries", get(webhooks::deliveries))
+        .route("/webhook-deliveries/{event_id}/{endpoint_id}/replay", post(webhooks::replay))
         .route("/uploads", post(uploads::create))
         .route("/uploads/{id}", get(uploads::get))
         .route("/playback-ids", post(playback::create))
@@ -70,6 +85,10 @@ pub fn router(state: AppState) -> Router {
             post(playback::create_signing_key).get(playback::list_signing_keys),
         )
         .route("/signing-keys/{id}", delete(playback::revoke_signing_key))
+        .route("/me", get(accounts::me))
+        .route("/billing", get(billing::get))
+        .route("/billing/checkout", post(billing::checkout))
+        .route("/logout", post(accounts::logout))
         .route("/api-keys", post(api_keys::create).get(api_keys::list))
         .route("/api-keys/{id}", delete(api_keys::revoke))
         // Layers run outermost-last-added: auth, then idempotency, then the handler.
@@ -81,10 +100,20 @@ pub fn router(state: AppState) -> Router {
 
     Router::new()
         .nest("/v1", v1)
+        // Self-serve: no credentials yet.
+        .route("/v1/signup", post(accounts::signup))
+        .route("/v1/login", post(accounts::login))
+        .route("/verify-email", get(accounts::verify_email))
+        // Stripe's webhook authenticates with its signature.
+        .route("/stripe/webhook", post(billing::stripe_webhook))
         // tus endpoints authenticate with the upload URL's capability, not an API key.
         .nest("/v1/tus", uploads::tus_router())
         .route("/healthz", get(|| async { "ok" }))
         .route("/dashboard", get(dashboard))
+        .route("/player.js", get(player_js))
+        .route("/status", get(status::status_page))
+        .route("/status.json", get(status::status_json))
+        .route("/docs", get(status::docs_page))
         // Google's redirect lands here (a browser, no API key): the state nonce is the capability.
         .route("/oauth/google/callback", get(oauth::callback))
         .route("/drive/picker", get(oauth::picker_page))
@@ -92,14 +121,24 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .fallback(|| async { Problem::not_found("route") })
         .layer(DefaultBodyLimit::max(1 << 20))
+        .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn(request_log))
         .with_state(state)
 }
 
-/// Minimal dashboard (Phase 1 week 13): a static page that calls the API with the
-/// key the operator pastes in (kept in the tab's sessionStorage only).
+/// The dashboard (Phase 2 week 23): sign-up, onboarding (connect storage, register
+/// a video, watch it), assets, connections, webhooks, API keys, plan and usage. The
+/// session token stays in the tab's sessionStorage.
 async fn dashboard() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("dashboard.html"))
+}
+
+/// `<tessera-player>` for the dashboard and for sites that want it from Tessera.
+async fn player_js() -> impl axum::response::IntoResponse {
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (axum::http::header::CACHE_CONTROL, "public, max-age=300")],
+        include_str!("../../../player/tessera-player.js"),
+    )
 }
 
 async fn readyz(State(state): State<AppState>) -> Response {
@@ -119,6 +158,20 @@ async fn readyz(State(state): State<AppState>) -> Response {
 
 /// One log line per request: method, path, status, latency, request id. Never the
 /// query string or headers (they can carry tokens and keys).
+/// Hardening for every API response (the playback edge is separate: players embed it).
+async fn security_headers(req: Request, next: Next) -> Response {
+    use axum::http::{HeaderValue, header};
+    let mut r = next.run(req).await;
+    let h = r.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    if !h.contains_key(header::CACHE_CONTROL) {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    r
+}
+
 async fn request_log(req: Request, next: Next) -> Response {
     let start = Instant::now();
     let method = req.method().clone();

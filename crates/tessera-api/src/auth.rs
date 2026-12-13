@@ -31,7 +31,18 @@ use crate::state::AppState;
 #[derive(Debug, Clone)]
 pub struct AuthContext {
     pub tenant_id: Uuid,
+    /// The API key, or `session` for a dashboard session.
     pub key_id: String,
+    /// The signed-in user (dashboard sessions only).
+    pub user_id: Option<Uuid>,
+}
+
+/// A dashboard session token (`Bearer ses_…`), if that is what was sent.
+pub fn session_token(headers: &HeaderMap) -> Option<String> {
+    let v = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, rest) = v.split_once(' ')?;
+    let t = rest.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && t.starts_with("ses_") && t.len() <= 128).then(|| t.to_string())
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for AuthContext {
@@ -121,6 +132,18 @@ pub async fn layer(State(state): State<AppState>, mut req: Request, next: Next) 
 }
 
 async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthContext, Problem> {
+    if let Some(token) = session_token(headers) {
+        let mut conn = state.db.pool().acquire().await?;
+        let found = tessera_db::accounts::session_lookup(&mut conn, &crate::accounts::sha256(&token)).await?;
+        drop(conn);
+        let Some(s) = found.filter(|s| s.valid) else {
+            return Err(unauthorized("auth.session_expired", "the session expired or was revoked: sign in again"));
+        };
+        if s.tenant_disabled {
+            return Err(Problem::new(StatusCode::FORBIDDEN, "auth.tenant_disabled", "Tenant disabled"));
+        }
+        return Ok(AuthContext { tenant_id: s.tenant_id, key_id: "session".into(), user_id: Some(s.user_id) });
+    }
     let (key_id, secret) = parse_authorization(headers)?;
     let mut conn = state.db.pool().acquire().await?;
     let Some(found) = api_keys::auth_lookup(&mut conn, &key_id).await? else {
@@ -141,6 +164,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<AuthConte
     Ok(AuthContext {
         tenant_id: found.tenant_id,
         key_id,
+        user_id: None,
     })
 }
 

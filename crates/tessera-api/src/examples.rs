@@ -1,0 +1,219 @@
+//! One example request and response per endpoint (Phase 2 week 24; spec: "Docs:
+//! every endpoint has an example request and response tested in CI").
+//!
+//! The list is a scenario: run in order against a live API, each call's response
+//! feeds later calls (`capture`), and some wait for background work (`wait`). The
+//! OpenAPI document embeds every example (so the docs site shows it), and the test
+//! `every_endpoint_has_a_tested_example` runs them all and checks each status and
+//! that every field of the example response is in the real one.
+//!
+//! Placeholders in paths and bodies: `{name}` is a captured value, or one the runner
+//! provides (`{fs_dir}`, `{hook_url}`).
+
+use serde_json::{Value, json};
+
+pub struct Example {
+    pub method: &'static str,
+    /// Path template as in the OpenAPI document; `{id}` and friends are filled from
+    /// `fill` (one placeholder name per path parameter, in order).
+    pub path: &'static str,
+    pub fill: &'static [&'static str],
+    pub body: Option<Value>,
+    pub status: u16,
+    /// A real-looking response; the test checks every top-level field is present.
+    pub response: Value,
+    /// (placeholder, JSON pointer into the response).
+    pub capture: &'static [(&'static str, &'static str)],
+    /// After the call, poll GET `path` (filled with `fill`) until `pointer` equals `value`.
+    pub wait: Option<(&'static str, &'static [&'static str], &'static str, Value)>,
+    /// Authenticate with this captured value instead of the session (`None`: session;
+    /// `Some("")`: no credentials).
+    pub auth: Option<&'static str>,
+}
+
+const UUID: &str = "01a26e8e-eb75-70af-a418-1389a26114fe";
+const TS: &str = "2026-12-13T09:00:00Z";
+
+fn ex(method: &'static str, path: &'static str, fill: &'static [&'static str], body: Option<Value>, status: u16, response: Value) -> Example {
+    Example { method, path, fill, body, status, response, capture: &[], wait: None, auth: None }
+}
+
+pub fn examples() -> Vec<Example> {
+    let connection = json!({"id": UUID, "name": "media", "provider": "fs", "tier": "C", "root": "tessera", "state": "verifying", "created_at": TS});
+    let asset = json!({"id": UUID, "connection_id": UUID, "path": "in/intro.mp4", "storage_policy": "lazy", "state": "pending", "current_revision_id": UUID, "created_at": TS});
+    let playback = json!({"id": "Xb3kT9qLmN2pR7sV4wY6zA1c", "asset_id": UUID, "policy": "public", "hls_url": "https://edge.example/Xb3kT9qLmN2pR7sV4wY6zA1c.m3u8", "dash_url": "https://edge.example/Xb3kT9qLmN2pR7sV4wY6zA1c.mpd", "created_at": TS});
+    let key = json!({"id": "sk_3f9a1c2b7d4e8f0a1b2c", "public_key": "q1Vw3yZ0aB4cD5eF6gH7iJ8kL9mN0oP1qR2sT3uV4wX", "created_at": TS});
+    let api_key = json!({"id": "ak_0123456789abcdef0123", "name": "ci", "created_at": TS});
+    let endpoint = json!({"id": UUID, "url": "https://example.com/tessera-webhooks", "event_types": [], "state": "active", "created_at": TS});
+    let watch = json!({"id": UUID, "connection_id": UUID, "path": "incoming", "feed": "listing", "recursive": true, "settle_seconds": 10, "state": "active"});
+    let list = |item: Value| json!({"data": [item], "next_cursor": null});
+    let mut v = vec![
+        Example {
+            capture: &[("session", "/session/token"), ("api_key", "/api_key/secret")],
+            auth: Some(""),
+            ..ex("POST", "/v1/signup", &[], Some(json!({"email": "dev@example.com", "password": "correct horse battery", "organization": "Example Films"})), 201,
+                json!({"tenant_id": UUID, "user_id": UUID, "email": "dev@example.com", "email_verified": false, "plan": "free",
+                       "api_key": {"id": "ak_0123456789abcdef0123", "secret": "ak_0123456789abcdef0123.s3cr3t"},
+                       "session": {"token": "ses_…", "expires_at": TS}}))
+        },
+        Example {
+            auth: Some(""),
+            ..ex("POST", "/v1/login", &[], Some(json!({"email": "dev@example.com", "password": "correct horse battery"})), 200,
+                json!({"tenant_id": UUID, "user_id": UUID, "email_verified": true, "session": {"token": "ses_…", "expires_at": TS}}))
+        },
+        ex("GET", "/v1/me", &[], None, 200, json!({"tenant_id": UUID, "organization": "Example Films", "plan": "free", "email_verified": true, "user": {"email": "dev@example.com"}, "auth": "session"})),
+        Example {
+            capture: &[("conn", "/id")],
+            wait: Some(("/v1/connections/{id}", &["conn"], "/state", json!("active"))),
+            ..ex("POST", "/v1/connections", &[], Some(json!({"name": "media", "provider": "fs", "path": "{fs_dir}"})), 201, connection.clone())
+        },
+        Example {
+            capture: &[("conn2", "/id")],
+            wait: Some(("/v1/connections/{id}", &["conn2"], "/state", json!("active"))),
+            ..ex("POST", "/v1/connections", &[], Some(json!({"name": "scratch", "provider": "fs", "path": "{fs_dir}", "root": "tessera-scratch"})), 201, connection.clone())
+        },
+        ex("GET", "/v1/connections", &[], None, 200, list(connection.clone())),
+        ex("GET", "/v1/connections/{id}", &["conn"], None, 200, json!({"id": UUID, "provider": "fs", "state": "active", "capabilities": {}, "conformance": {}})),
+        Example {
+            wait: Some(("/v1/connections/{id}", &["conn"], "/state", json!("active"))),
+            ..ex("POST", "/v1/connections/{id}/verify", &["conn"], Some(json!({"profile": "connect"})), 202, json!({"id": UUID, "state": "verifying"}))
+        },
+        ex("GET", "/v1/connections/{id}/health", &["conn"], None, 200, json!({"id": UUID, "state": "active", "credentials": {"valid": true}, "quota": [], "io": {}})),
+        Example {
+            capture: &[("asset", "/id")],
+            wait: Some(("/v1/assets/{id}", &["asset"], "/state", json!("committed"))),
+            ..ex("POST", "/v1/assets", &[], Some(json!({"connection_id": "{conn}", "path": "in/intro.mp4", "storage_policy": "lazy"})), 201, asset.clone())
+        },
+        ex("GET", "/v1/assets", &[], None, 200, list(asset.clone())),
+        ex("GET", "/v1/assets/{id}", &["asset"], None, 200, json!({"id": UUID, "state": "committed", "rungs_materialized": ["360p", "720p"], "rungs_pending": ["240p", "480p"], "revisions": [], "playback_ids": []})),
+        Example {
+            wait: Some(("/v1/assets/{id}", &["asset"], "/rungs_materialized/1", json!("480p"))),
+            ..ex("POST", "/v1/assets/{id}/rungs", &["asset"], Some(json!({"rungs": ["480p"]})), 202, json!({"asset_id": UUID, "revision_id": UUID, "job_id": UUID, "state": "queued", "rungs": ["480p"]}))
+        },
+        ex("POST", "/v1/assets/{id}/check-source", &["asset"], None, 200, json!({"changed": false})),
+        Example {
+            capture: &[("pid", "/id")],
+            ..ex("POST", "/v1/playback-ids", &[], Some(json!({"asset_id": "{asset}", "policy": "public"})), 201, playback.clone())
+        },
+        ex("GET", "/v1/playback-ids/{id}", &["pid"], None, 200, playback.clone()),
+        Example {
+            capture: &[("sk", "/id")],
+            ..ex("POST", "/v1/signing-keys", &[], None, 201, {
+                let mut k = key.clone();
+                k["private_key"] = json!("shown once: keep it on your server");
+                k
+            })
+        },
+        ex("GET", "/v1/signing-keys", &[], None, 200, list(key.clone())),
+        ex("DELETE", "/v1/signing-keys/{id}", &["sk"], None, 200, json!({"id": "sk_3f9a1c2b7d4e8f0a1b2c", "revoked_at": TS})),
+        Example {
+            capture: &[("ak", "/id")],
+            ..ex("POST", "/v1/api-keys", &[], Some(json!({"name": "ci"})), 201, {
+                let mut k = api_key.clone();
+                k["token"] = json!("ak_0123456789abcdef0123.s3cr3t");
+                k
+            })
+        },
+        ex("GET", "/v1/api-keys", &[], None, 200, list(api_key.clone())),
+        ex("DELETE", "/v1/api-keys/{id}", &["ak"], None, 200, json!({"id": "ak_0123456789abcdef0123", "revoked_at": TS})),
+        Example {
+            capture: &[("wh", "/id")],
+            ..ex("POST", "/v1/webhook-endpoints", &[], Some(json!({"url": "{hook_url}", "event_types": []})), 201, {
+                let mut e = endpoint.clone();
+                e["secret"] = json!("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw");
+                e
+            })
+        },
+        ex("GET", "/v1/webhook-endpoints", &[], None, 200, list(endpoint.clone())),
+        Example {
+            capture: &[("event", "/event_id")],
+            ..ex("POST", "/v1/webhook-endpoints/{id}/test", &["wh"], None, 202, json!({"event_id": "msg_2LZv0Qx7fYc1mN8aB3dE5g"}))
+        },
+        ex("GET", "/v1/webhook-deliveries", &[], None, 200, json!({"data": [{"event_id": "msg_2LZv0Qx7fYc1mN8aB3dE5g", "endpoint_id": UUID, "type": "asset.ready", "state": "succeeded", "attempts": 1, "payload": {"type": "asset.ready", "timestamp": TS, "data": {}}}], "next_cursor": null})),
+        ex("POST", "/v1/webhook-deliveries/{event_id}/{endpoint_id}/replay", &["event", "wh"], None, 202, json!({"event_id": "msg_2LZv0Qx7fYc1mN8aB3dE5g", "endpoint_id": UUID, "state": "pending"})),
+        ex("DELETE", "/v1/webhook-endpoints/{id}", &["wh"], None, 200, {
+            let mut e = endpoint.clone();
+            e["state"] = json!("deleted");
+            e
+        }),
+        Example {
+            capture: &[("wf", "/id")],
+            ..ex("POST", "/v1/watch-folders", &[], Some(json!({"connection_id": "{conn}", "path": "incoming", "settle_seconds": 10})), 201, {
+                let mut w = watch.clone();
+                w["baseline_files"] = json!(0);
+                w
+            })
+        },
+        ex("GET", "/v1/watch-folders", &[], None, 200, list(watch.clone())),
+        ex("GET", "/v1/watch-folders/{id}", &["wf"], None, 200, {
+            let mut w = watch.clone();
+            w["files"] = json!([]);
+            w
+        }),
+        ex("DELETE", "/v1/watch-folders/{id}", &["wf"], None, 200, {
+            let mut w = watch.clone();
+            w["state"] = json!("deleted");
+            w
+        }),
+        Example {
+            capture: &[("upload", "/id")],
+            ..ex("POST", "/v1/uploads", &[], Some(json!({"connection_id": "{conn}", "filename": "keynote.mp4", "size": 1048576})), 201,
+                json!({"id": UUID, "connection_id": UUID, "filename": "keynote.mp4", "path": "tessera/uploads/…/keynote.mp4", "size": 1048576, "offset": 0, "state": "open", "url": "https://api.example/v1/tus/…", "expires_at": TS}))
+        },
+        ex("GET", "/v1/uploads/{id}", &["upload"], None, 200, json!({"id": UUID, "state": "open", "offset": 0, "size": 1048576, "url": "https://api.example/v1/tus/…"})),
+        ex("GET", "/v1/usage", &[], None, 200, json!({"from": TS, "to": TS, "usage": [{"kind": "encode.source_minutes", "quantity": 0.1, "events": 1}]})),
+        ex("GET", "/v1/settings", &[], None, 200, json!({"tenant_id": UUID, "name": "Example Films", "superseded_grace_days": 7})),
+        ex("PATCH", "/v1/settings", &[], Some(json!({"superseded_grace_days": 14})), 200, json!({"tenant_id": UUID, "superseded_grace_days": 14})),
+        ex("GET", "/v1/analytics/views", &[], None, 200, json!({"from": TS, "to": TS, "views": {"sessions": 0, "watch_seconds": 0.0, "rebuffer_seconds": 0.0, "sessions_with_errors": 0}})),
+        ex("GET", "/v1/billing", &[], None, 200, json!({"plan": "free", "month": {"encoded_minutes": 0.1, "delivered_minutes": 0.0}, "limits": {"encoded_minutes": 1000.0, "delivered_minutes": 100000.0}, "stripe": {"configured": true}})),
+        ex("POST", "/v1/billing/checkout", &[], Some(json!({"plan": "pro"})), 201, json!({"id": "cs_test_a1B2c3", "url": "https://checkout.stripe.com/c/pay/cs_test_a1B2c3"})),
+        Example {
+            capture: &[("google_state", "/authorize_url")],
+            ..ex("POST", "/v1/connections/google/authorize", &[], Some(json!({"name": "My Drive"})), 200,
+                json!({"authorize_url": "https://accounts.google.com/o/oauth2/v2/auth?client_id=…&scope=…drive.file&state=…", "redirect_uri": "https://api.example/oauth/google/callback", "scope": "https://www.googleapis.com/auth/drive.file", "oauth_client": "tessera", "expires_in": 600}))
+        },
+        ex("GET", "/v1/connections/{id}/picker", &["gdrive"], None, 200, json!({"access_token": "ya29.…", "developer_key": "AIza…", "app_id": "123456789012", "client_id": "…apps.googleusercontent.com", "scope": "https://www.googleapis.com/auth/drive.file"})),
+        ex("DELETE", "/v1/playback-ids/{id}", &["pid"], None, 200, json!({"id": "Xb3kT9qLmN2pR7sV4wY6zA1c", "disabled_at": TS})),
+        ex("DELETE", "/v1/assets/{id}", &["asset"], None, 202, json!({"id": UUID, "state": "deleting"})),
+        ex("DELETE", "/v1/connections/{id}", &["conn2"], None, 200, json!({"id": UUID, "state": "deleted"})),
+        ex("POST", "/v1/logout", &[], None, 204, Value::Null),
+    ];
+    // The connect flow's callback creates `{gdrive}` between authorize and picker
+    // (the test runner does it; it is a browser redirect, not an API call).
+    v.shrink_to_fit();
+    v
+}
+
+/// Fill `{name}` placeholders in a JSON value from `vars`.
+pub fn fill_json(v: &Value, vars: &std::collections::HashMap<String, String>) -> Value {
+    match v {
+        Value::String(s) => Value::String(fill_str(s, vars)),
+        Value::Array(a) => Value::Array(a.iter().map(|x| fill_json(x, vars)).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), fill_json(x, vars))).collect()),
+        other => other.clone(),
+    }
+}
+
+pub fn fill_str(s: &str, vars: &std::collections::HashMap<String, String>) -> String {
+    let mut out = s.to_string();
+    for (k, val) in vars {
+        out = out.replace(&format!("{{{k}}}"), val);
+    }
+    out
+}
+
+/// The path with its parameters filled, in order, from `fill`.
+pub fn fill_path(path: &str, fill: &[&str], vars: &std::collections::HashMap<String, String>) -> String {
+    let mut out = String::new();
+    let mut rest = path;
+    let mut names = fill.iter();
+    while let Some(i) = rest.find('{') {
+        let j = rest[i..].find('}').map(|j| i + j).unwrap_or(rest.len() - 1);
+        out.push_str(&rest[..i]);
+        let name = names.next().copied().unwrap_or("");
+        out.push_str(vars.get(name).map(String::as_str).unwrap_or(name));
+        rest = &rest[j + 1..];
+    }
+    out.push_str(rest);
+    out
+}

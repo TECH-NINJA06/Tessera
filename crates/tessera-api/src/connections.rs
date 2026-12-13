@@ -44,6 +44,9 @@ pub struct CreateConnection {
     /// Development only: an `fs` connection that behaves like a Tier B drive.
     #[serde(default)]
     pub emulate_drive: Option<bool>,
+    /// Set by the connect flow (never by callers): the scopes Google granted.
+    #[serde(skip)]
+    pub oauth_scope: Option<String>,
     #[serde(default)]
     pub credentials: Credentials,
 }
@@ -93,6 +96,7 @@ pub async fn create(
 pub async fn create_connection(state: &AppState, tenant: Uuid, mut req: CreateConnection) -> Result<ConnectionRow, Problem> {
     let mut errs = vec![];
     // Drive without the customer's own OAuth client: Tessera's client (default mode).
+    let tessera_client = state.config.google.as_ref().map(|g| g.client_id.clone());
     if req.provider == Provider::Gdrive && req.credentials.client_id.is_none() && req.credentials.client_secret.is_none() {
         match &state.config.google {
             Some(g) => {
@@ -123,6 +127,11 @@ pub async fn create_connection(state: &AppState, tenant: Uuid, mut req: CreateCo
         account_id: req.account_id,
         path: req.path,
         emulate_drive: req.emulate_drive.filter(|e| *e),
+        oauth_client: (req.provider == Provider::Gdrive).then(|| {
+            let ours = req.credentials.client_id.as_ref().map(|c| c.expose().to_string()) == tessera_client;
+            if ours { "tessera" } else { "customer" }.to_string()
+        }),
+        oauth_scope: req.oauth_scope.clone().filter(|_| req.provider == Provider::Gdrive),
     };
     errs.extend(providers::validate(
         req.provider,

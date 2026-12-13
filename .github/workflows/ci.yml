@@ -27,7 +27,14 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg protobuf-compiler
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Tests (includes the log scanner and the media corpus)
+      # The SDK tests run the TypeScript (Node 22+), Python and Go SDKs against a live API.
+      - uses: actions/setup-node@v4
+        with: { node-version: "22" }
+      - uses: actions/setup-go@v5
+        with: { go-version: "1.22" }
+      - name: SDK toolchains
+        run: python3 -m pip install --quiet cryptography && node player/test.mjs
+      - name: Tests (includes the log scanner, the media corpus, SDKs and every endpoint's example)
         run: cargo test --workspace
       - name: Temporal dev server
         run: |
