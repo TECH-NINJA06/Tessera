@@ -161,6 +161,18 @@ async fn run(state: &AppState, tenant: Uuid, id: Uuid, profile: KitProfile) -> O
         Ok(None) => return None,
         Err(p) => return Some(Verification::failed(&p.code, p.detail.unwrap_or(p.title.into_owned()))),
     };
+    // Tier C: nothing to probe from here. The agent proves itself to the relay with
+    // its token, the relay records its presence, and its folders are confined on
+    // the customer's machine; outputs go to D3 until write-back (week 28).
+    if row.provider == tessera_core::Provider::Agent.as_str() {
+        return Some(Verification {
+            state: ConnectionState::Active,
+            capabilities: None,
+            conformance: Some(json!({"profile": "agent", "checks": [], "note": "agent connections are checked by the relay: token, presence and path confinement"})),
+            last_error: None,
+            connection: None,
+        });
+    }
     if !state.config.dev_mode
         && let Some(e) = row.options.0.get("endpoint").and_then(|v| v.as_str())
         && let Err(m) = provider::check_endpoint_resolves(e).await

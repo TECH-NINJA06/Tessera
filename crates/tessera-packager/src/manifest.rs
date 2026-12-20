@@ -133,6 +133,9 @@ pub struct Caption {
     pub default: bool,
     /// `captions/<id>.vtt`
     pub file: ObjectRef,
+    /// Made by speech recognition, not authored (labelled as such).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_generated: bool,
 }
 
 pub fn caption_path(id: &str) -> String {
@@ -174,6 +177,22 @@ pub fn media_playlist(r: &Rendition) -> String {
     }
     out.push_str("#EXT-X-ENDLIST\n");
     out
+}
+
+/// The codec family of an RFC 6381 string: `avc1`, `av01`, `mp4a`...
+pub fn codec_family(codec: &str) -> &str {
+    codec.split('.').next().unwrap_or(codec)
+}
+
+/// Variant order across codec families: AV1 first, so clients that can decode it
+/// (hls.js and Shaka check `MediaSource.isTypeSupported`; Safari reads CODECS)
+/// start there, and every other client skips to the H.264 variants.
+fn family_rank(codec: &str) -> u8 {
+    match codec_family(codec) {
+        "av01" => 0,
+        "hvc1" | "hev1" => 1,
+        _ => 2,
+    }
 }
 
 fn fps_string(fr: (u64, u64)) -> String {
@@ -235,7 +254,7 @@ pub fn master_playlist(renditions: &[Rendition], captions: &[Caption]) -> String
         }
         return out;
     }
-    video.sort_by_key(|r| (r.track.height, r.track.width));
+    video.sort_by_key(|r| (family_rank(&r.track.codec), r.track.height, r.track.width));
     for v in video {
         let group: Vec<&&Rendition> = v
             .audio_group
@@ -365,12 +384,16 @@ pub fn dash_manifest(renditions: &[Rendition], captions: &[Caption]) -> String {
         iso_duration(max_seg)
     );
     let mut set_id = 0;
+    // One video adaptation set per codec family: players pick a family they can
+    // decode and switch bitrates within it.
     let mut video: Vec<&Rendition> = renditions.iter().filter(|r| r.is_video()).collect();
-    video.sort_by_key(|r| r.track.height);
-    if !video.is_empty() {
+    video.sort_by_key(|r| (family_rank(&r.track.codec), r.track.height));
+    let mut families: Vec<&str> = video.iter().map(|r| codec_family(&r.track.codec)).collect();
+    families.dedup();
+    for fam in families {
         out.push_str(&format!("    <AdaptationSet id=\"{set_id}\" contentType=\"video\" mimeType=\"video/mp4\" segmentAlignment=\"true\" startWithSAP=\"1\">\n"));
         set_id += 1;
-        for v in video {
+        for v in video.iter().filter(|v| codec_family(&v.track.codec) == fam) {
             out.push_str(&representation(v));
         }
         out.push_str("    </AdaptationSet>\n");
@@ -565,6 +588,7 @@ sprite_001.jpg#xywh=160,90,160,90"));
             label: "fra".into(),
             default: false,
             file: ObjectRef { path: caption_path("cc_fra"), size: 10, sha256: "z".into() },
+            auto_generated: false,
         };
         let m = master_playlist(&[v.clone(), eng.clone(), spa.clone()], std::slice::from_ref(&cc));
         assert!(m.contains("GROUP-ID=\"128k\",NAME=\"eng\",LANGUAGE=\"eng\",DEFAULT=YES"), "{m}");
@@ -576,6 +600,28 @@ sprite_001.jpg#xywh=160,90,160,90"));
         let mpd = dash_manifest(&[v, eng, spa], &[cc]);
         assert!(mpd.contains("lang=\"spa\""), "{mpd}");
         assert!(mpd.contains("<BaseURL>../captions/cc_fra.vtt</BaseURL>"), "{mpd}");
+    }
+
+    #[test]
+    fn av1_and_h264_families() {
+        let mut renditions = vec![];
+        for (id, codec, h) in [("360p", "avc1.64001e", 360), ("720p", "avc1.64001f", 720), ("av1_360p", "av01.0.01M.08", 360), ("av1_720p", "av01.0.05M.08", 720)] {
+            let mut v = rendition(id, TrackKind::Video, &[(0, 360_000)]);
+            v.track.codec = codec.into();
+            v.track.height = h;
+            renditions.push(v);
+        }
+        renditions.push(rendition("audio_128k", TrackKind::Audio, &[(0, 192_000)]));
+        let m = master_playlist(&renditions, &[]);
+        let order: Vec<&str> = m.lines().filter(|l| l.ends_with("/media.m3u8") && !l.starts_with('#')).collect();
+        assert_eq!(order, ["av1_360p/media.m3u8", "av1_720p/media.m3u8", "360p/media.m3u8", "720p/media.m3u8"], "{m}");
+        assert!(m.contains("CODECS=\"av01.0.05M.08,mp4a.40.2\",RESOLUTION=640x720"), "{m}");
+        assert!(m.contains("CODECS=\"avc1.64001f,mp4a.40.2\""), "{m}");
+        let mpd = dash_manifest(&renditions, &[]);
+        assert_eq!(mpd.matches("contentType=\"video\"").count(), 2, "{mpd}");
+        let av1_set = mpd.find("codecs=\"av01.0.01M.08\"").unwrap();
+        let second_set = mpd.match_indices("contentType=\"video\"").nth(1).unwrap().0;
+        assert!(av1_set < second_set && mpd[second_set..].contains("codecs=\"avc1.64001e\""), "{mpd}");
     }
 
     #[test]

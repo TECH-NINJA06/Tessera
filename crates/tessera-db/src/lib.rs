@@ -14,6 +14,7 @@ use sqlx::{PgPool, Postgres};
 use uuid::Uuid;
 
 pub mod accounts;
+pub mod agents;
 pub mod api_keys;
 pub mod assets;
 pub mod bootstrap;

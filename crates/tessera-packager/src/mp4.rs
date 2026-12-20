@@ -383,6 +383,13 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
                         p[3]
                     )
                 }
+                b"av01" => {
+                    let av1c = children(d, entry.body + 78, entry.end)?
+                        .into_iter()
+                        .find(|b| &b.kind == b"av1C")
+                        .ok_or(Mp4Error::Missing("av1C"))?;
+                    av1_codec(&d[av1c.body..av1c.end]).ok_or(Mp4Error::Malformed(av1c.start))?
+                }
                 other => {
                     return Err(Mp4Error::Unsupported(format!(
                         "video sample entry {:?}",
@@ -432,6 +439,44 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
             String::from_utf8_lossy(other)
         ))),
     }
+}
+
+/// An init segment made comparable across chunk encodes: `btrt` (bitrate box)
+/// `bufferSizeDB` and `maxBitrate` zeroed. With `delay_moov` (AV1) ffmpeg fills
+/// them from the first fragment it buffered, which differs from chunk to chunk;
+/// both are optional hints (zero means unknown).
+pub fn stable_init(init: &[u8]) -> Vec<u8> {
+    let mut out = init.to_vec();
+    let mut i = 4;
+    while i + 16 <= out.len() {
+        if &out[i..i + 4] == b"btrt" && out[i - 4..i] == [0, 0, 0, 20] {
+            out[i + 4..i + 12].fill(0);
+            i += 16;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// RFC 6381 codec string for AV1 from an `av1C` body (AV1-ISOBMFF section 5,
+/// "Codecs Parameter String"): `av01.<profile>.<level><tier>.<bit depth>`, e.g.
+/// `av01.0.04M.08`. `None` when the record is empty (written before the encoder
+/// produced a sequence header) or not version 1.
+pub fn av1_codec(c: &[u8]) -> Option<String> {
+    if c.len() < 4 || c[0] != 0x81 {
+        return None;
+    }
+    let profile = c[1] >> 5;
+    let level = c[1] & 0x1f;
+    let tier = if c[2] & 0x80 != 0 { 'H' } else { 'M' };
+    let (high, twelve) = (c[2] & 0x40 != 0, c[2] & 0x20 != 0);
+    let depth = match (high, twelve) {
+        (true, true) if profile == 2 => 12,
+        (true, _) => 10,
+        _ => 8,
+    };
+    Some(format!("av01.{profile}.{level:02}{tier}.{depth:02}"))
 }
 
 /// AAC audio object type from an ES descriptor (ES_Descr > DecoderConfigDescr >
@@ -504,6 +549,25 @@ mod tests {
         bad[3] = 200; // size past the end
         assert!(children(&bad, 0, bad.len()).is_err());
         assert!(children(&d[..5], 0, 5).is_err());
+    }
+
+    #[test]
+    fn stable_init_zeroes_btrt_peaks() {
+        let mut b = bx(b"btrt", &[0, 0, 0, 9, 0, 1, 0xd4, 0xc0, 0, 7, 0x53, 0]);
+        b.splice(0..0, bx(b"free", &[]));
+        let s = stable_init(&b);
+        assert_eq!(&s[16..], &[0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 0x53, 0]);
+    }
+
+    #[test]
+    fn av1_codec_strings() {
+        // libaom 640x360: profile 0, level 2.1 (idx 1), main tier, 8-bit 4:2:0.
+        assert_eq!(av1_codec(&[0x81, 0x01, 0x0c, 0x00]).as_deref(), Some("av01.0.01M.08"));
+        // Profile 0, level 4.0 (idx 8), high tier, 10-bit.
+        assert_eq!(av1_codec(&[0x81, 0x08, 0xcc, 0x00]).as_deref(), Some("av01.0.08H.10"));
+        // Profile 2, 12-bit.
+        assert_eq!(av1_codec(&[0x81, 0x4d, 0x60, 0x00]).as_deref(), Some("av01.2.13M.12"));
+        assert_eq!(av1_codec(&[]), None, "empty av1C");
     }
 
     #[test]

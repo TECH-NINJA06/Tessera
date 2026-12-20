@@ -40,9 +40,9 @@ use crate::state::AppState;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        .route("/{name}", get(entry))
+        .route("/{name}", get(entry_logged))
         .route("/{pid}/beacon", axum::routing::post(beacon).options(beacon_preflight))
-        .route("/{pid}/{*path}", get(object))
+        .route("/{pid}/{*path}", get(object_logged))
         .fallback(|| async { Problem::not_found("route") })
         .with_state(state)
 }
@@ -113,6 +113,8 @@ pub struct Target {
     bucket: Option<String>,
     /// Rungs the current revision can still build (lazy and archive).
     pending: Option<Arc<crate::demand::Pending>>,
+    /// The tenant's plan (QoE retention).
+    plan: String,
 }
 
 /// How long a resolved playback id (and a checked revision) is reused. The API
@@ -147,12 +149,17 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
         Some(r) => revisions::get(&mut tx, p.tenant_id, r).await?,
         None => None,
     };
+    let plan = tessera_db::tenants::get(&mut tx, p.tenant_id)
+        .await?
+        .map(|t| t.plan)
+        .unwrap_or_else(|| "free".into());
     let conn_row = connections::get(&mut tx, p.tenant_id, asset.connection_id)
         .await?
         .ok_or_else(|| Problem::not_found("playback ID"))?;
     // Tier B (a drive): media is delivered from D3 only; the drive connection is not
     // even opened, so a revoked, offline or emptied drive does not affect playback.
-    let d3 = state.config.d3.as_ref().filter(|_| conn_row.tier == "B");
+    // Tier C through the agent: D3 holds the only copy until write-back (week 28).
+    let d3 = state.config.d3.as_ref().filter(|_| tessera_core::model::read_once(&conn_row.provider, &conn_row.tier));
     let (conn, root) = match d3 {
         Some(d3) => (d3.conn.clone(), tessera_connector::d3::D3::tenant_root(p.tenant_id)),
         None => {
@@ -178,6 +185,7 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
     let pending = current.as_ref().and_then(|r| crate::demand::pending(&asset, r)).map(Arc::new);
     Ok(Target {
         pending,
+        plan,
         tenant: p.tenant_id,
         asset: p.asset_id,
         signed: p.policy == "signed",
@@ -346,6 +354,11 @@ async fn beacon(
             return Err(Problem::new(StatusCode::TOO_MANY_REQUESTS, "beacon.rate_limited", "Too many beacons"));
         }
     }
+    if let Some(a) = &state.config.analytics {
+        let row = beacon_row(a, &t, &pid, session, event, &v, &headers);
+        a.beacons.push(&row);
+        return Ok(no_content(cors));
+    }
     let data: serde_json::Map<String, serde_json::Value> = BEACON_FIELDS
         .iter()
         .filter_map(|k| {
@@ -357,12 +370,163 @@ async fn beacon(
     let mut tx = state.db.tenant_tx(t.tenant).await?;
     tessera_db::qoe::insert(&mut tx, t.tenant, t.asset, &pid, session, event, &serde_json::Value::Object(data)).await?;
     tx.commit().await?;
+    Ok(no_content(cors))
+}
+
+fn no_content(cors: Option<HeaderValue>) -> Response {
     let mut r = Response::new(Body::empty());
     *r.status_mut() = StatusCode::NO_CONTENT;
     if let Some(o) = cors {
         r.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
     }
-    Ok(r)
+    r
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+/// A pseudonymous viewer id (spec: "QoE data keyed by pseudonymous viewer IDs"):
+/// whatever the player sends is hashed with the tenant id, so the stored value
+/// cannot be joined across tenants or reversed to an email or account id.
+fn viewer_id(tenant: Uuid, raw: &str) -> String {
+    use sha2::Digest;
+    if raw.is_empty() {
+        return String::new();
+    }
+    let h = sha2::Sha256::new().chain_update(tenant.as_bytes()).chain_update(raw.as_bytes()).finalize();
+    hex::encode(&h[..16])
+}
+
+fn beacon_row(
+    a: &tessera_analytics::Analytics,
+    t: &Target,
+    pid: &str,
+    session: &str,
+    event: &str,
+    v: &serde_json::Value,
+    headers: &HeaderMap,
+) -> tessera_analytics::BeaconRow {
+    let num = |k: &str| v.get(k).and_then(serde_json::Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0);
+    let text = |k: &str, max: usize| -> String {
+        v.get(k).and_then(serde_json::Value::as_str).map(|s| s.chars().take(max).collect()).unwrap_or_default()
+    };
+    let client = tessera_analytics::client_info::classify(header_str(headers, "user-agent").unwrap_or_default());
+    // `as` from f64 saturates at the target type's bounds.
+    tessera_analytics::BeaconRow {
+        tenant_id: t.tenant,
+        asset_id: t.asset,
+        playback_id: pid.to_string(),
+        session_id: session.to_string(),
+        viewer_id: viewer_id(t.tenant, &text("viewer_id", 128)),
+        event: event.to_string(),
+        received_at: tessera_analytics::ch_time(time::OffsetDateTime::now_utc()),
+        startup_ms: num("startup_ms").map(|n| n as u32),
+        watch_ms: num("watch_ms").unwrap_or(0.0) as u64,
+        rebuffer_count: num("rebuffer_count").unwrap_or(0.0) as u32,
+        rebuffer_ms: num("rebuffer_ms").unwrap_or(0.0) as u64,
+        bitrate: num("bitrate").unwrap_or(0.0) as u32,
+        bitrate_switches: num("bitrate_switches").unwrap_or(0.0) as u32,
+        rung: text("rung", 32),
+        dropped_frames: num("dropped_frames").unwrap_or(0.0) as u32,
+        error: text("error", 200),
+        cdn: text("cdn", 64),
+        position_s: num("position_s").unwrap_or(0.0) as f32,
+        player: text("player", 64),
+        format: text("format", 16),
+        width: num("width").unwrap_or(0.0) as u16,
+        height: num("height").unwrap_or(0.0) as u16,
+        device: client.device.into(),
+        os: client.os.into(),
+        browser: client.browser.into(),
+        country: tessera_analytics::client_info::country_from(|h| header_str(headers, h)).unwrap_or_default(),
+        region: a.region.clone(),
+        retention_days: tessera_analytics::schema::raw_retention_days(&t.plan),
+    }
+}
+
+/// Media and manifest requests that carry CMCD (CTA-5004) are logged with their
+/// outcome: the per-request session context the spec asks of the shield and CDN.
+async fn record_cmcd(
+    state: &AppState,
+    pid: &str,
+    path: &str,
+    q: &HashMap<String, String>,
+    headers: &HeaderMap,
+    (status, bytes): (u16, u64),
+    started: std::time::Instant,
+) {
+    let Some(a) = &state.config.analytics else {
+        return;
+    };
+    let Some(c) = tessera_analytics::cmcd::Cmcd::from_request(q.get("CMCD").map(String::as_str), |h| header_str(headers, h)) else {
+        return;
+    };
+    let Ok(t) = target(state, pid).await else {
+        return;
+    };
+    let client = tessera_analytics::client_info::classify(header_str(headers, "user-agent").unwrap_or_default());
+    let row = tessera_analytics::CmcdRow {
+        tenant_id: t.tenant,
+        asset_id: t.asset,
+        playback_id: pid.to_string(),
+        received_at: tessera_analytics::ch_time(time::OffsetDateTime::now_utc()),
+        source: "edge".into(),
+        node: a.node.clone(),
+        region: a.region.clone(),
+        path: path.chars().take(256).collect(),
+        status,
+        bytes,
+        duration_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+        device: client.device.into(),
+        os: client.os.into(),
+        browser: client.browser.into(),
+        country: tessera_analytics::client_info::country_from(|h| header_str(headers, h)).unwrap_or_default(),
+        retention_days: tessera_analytics::schema::cmcd_retention_days(&t.plan),
+        ..Default::default()
+    }
+    .with_cmcd(&c);
+    a.cmcd.push(&row);
+}
+
+/// Status and body size of a response (computed before any await: a `Response`
+/// is not `Sync`).
+fn outcome(r: &Result<Response, Problem>) -> (u16, u64) {
+    use axum::body::HttpBody;
+    match r {
+        Ok(resp) => (resp.status().as_u16(), resp.body().size_hint().exact().unwrap_or(0)),
+        Err(p) => (p.status.as_u16(), 0),
+    }
+}
+
+async fn entry_logged(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    let started = std::time::Instant::now();
+    let r = entry(&state, &name, &q, &headers).await;
+    if state.config.analytics.is_some()
+        && let Some((pid, _)) = name.rsplit_once('.')
+    {
+        record_cmcd(&state, pid, &name, &q, &headers, outcome(&r), started).await;
+    }
+    r
+}
+
+async fn object_logged(
+    State(state): State<AppState>,
+    Path((pid, path)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    let started = std::time::Instant::now();
+    let r = object(&state, &pid, &path, &q, &headers).await;
+    if state.config.analytics.is_some() {
+        record_cmcd(&state, &pid, &path, &q, &headers, outcome(&r), started).await;
+    }
+    r
 }
 
 async fn beacon_preflight(State(state): State<AppState>, Path(pid): Path<String>, headers: HeaderMap) -> Result<Response, Problem> {
@@ -444,19 +608,15 @@ fn rewrite_mpd(text: &str, prefix: &str, token: &str) -> String {
     }
 }
 
-async fn entry(
-    State(state): State<AppState>,
-    Path(name): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-) -> Result<Response, Problem> {
+async fn entry(state: &AppState, name: &str, q: &HashMap<String, String>, headers: &HeaderMap) -> Result<Response, Problem> {
+    let state = state.clone();
     let (pid, kind) = match name.rsplit_once('.') {
         Some((p, "m3u8")) => (p.to_string(), "hls"),
         Some((p, "mpd")) => (p.to_string(), "dash"),
         _ => return Err(Problem::not_found("route")),
     };
     let t = target(&state, &pid).await?;
-    let cors = cors(&t, &headers)?;
+    let cors = cors(&t, headers)?;
     let exp = viewer(&state, &t, &pid, q.get("token"), "v").await?;
     crate::billing::check_delivery(&state, t.tenant).await?;
     let rev = playable(&t)?;
@@ -477,14 +637,10 @@ async fn entry(
     Ok(respond(body.into_bytes(), path, false, cors))
 }
 
-async fn object(
-    State(state): State<AppState>,
-    Path((pid, path)): Path<(String, String)>,
-    Query(q): Query<HashMap<String, String>>,
-    headers: HeaderMap,
-) -> Result<Response, Problem> {
+async fn object(state: &AppState, pid: &str, path: &str, q: &HashMap<String, String>, headers: &HeaderMap) -> Result<Response, Problem> {
+    let (state, pid, path) = (state.clone(), pid.to_string(), path.to_string());
     let t = target(&state, &pid).await?;
-    let cors = cors(&t, &headers)?;
+    let cors = cors(&t, headers)?;
     // Thumbnail entry points take the viewer token directly.
     if path == "thumbnail.jpg" || path == "storyboard.vtt" {
         let exp = viewer(&state, &t, &pid, q.get("token"), "t").await?;

@@ -10,6 +10,19 @@
 //! - **rung jobs** (generation 3 and on, still `committed`): lazy and archive assets
 //!   materialize further rungs on demand, and idle ones are demoted.
 //!
+//! Week 29 (media breadth):
+//! - **AV1** (opt-in per asset): `av1_<rung>` rungs mirror the H.264 ladder and are
+//!   encoded in the same chunk processes (one decode, both encoders, one GOP grid).
+//!   H.264 is always kept as the fallback. Storage policies treat AV1 rungs like
+//!   any other non-anchor rung: eager writes them at ingest (Tier B/C sources are
+//!   read once, so that is the only chance); lazy builds them on demand (three
+//!   sessions in 24 h: AV1 saves delivery bytes only on assets people watch), and
+//!   archive on first play. Fast-start stays H.264, so every asset starts playable
+//!   everywhere.
+//! - **Extras** (spec: "Extras ... captions"): before the ladder commits, CEA-608/708
+//!   captions embedded in the video and, when the asset opts in, speech-recognition
+//!   captions ([`tessera_encode::asr`]) are added as WebVTT tracks.
+//!
 //! Segments are numbered on one global grid (segment `n` = frames
 //! `[(n-1)·F, n·F)`), so rungs from either step align for ABR switching.
 
@@ -26,6 +39,8 @@ use tessera_connector::verify::{ObjectRecord, sha256_hex, write_recorded};
 use tessera_core::{JobKind, JobState, RevisionState, StoragePolicy};
 use tessera_db::revisions::{self, Transition};
 use tessera_db::{assets, demand, jobs, usage};
+use tessera_encode::asr::AsrConfig;
+use tessera_encode::encoders::{self, Encoders, VideoEncoder};
 use tessera_encode::ffmpeg::X264Settings;
 use tessera_encode::job::{self as cmd, AudioOut, Grid, Source, Thumbs, VideoOut};
 use tessera_encode::ladder;
@@ -56,6 +71,8 @@ pub struct MediaConfig {
     pub chunk_parallelism: usize,
     /// Re-dispatch a chunk running longer than this times the median chunk time.
     pub straggler_factor: f64,
+    /// Speech-recognition captions for assets that opt in (`TESSERA_ASR_CMD`).
+    pub asr: Option<AsrConfig>,
 }
 
 impl Default for MediaConfig {
@@ -69,6 +86,7 @@ impl Default for MediaConfig {
             plan: PlanParams::default(),
             chunk_parallelism: 2,
             straggler_factor: 2.0,
+            asr: AsrConfig::from_env(),
         }
     }
 }
@@ -170,7 +188,7 @@ pub enum Layout {
 
 impl Layout {
     pub fn for_connection(deps: &Deps, conn: &Connection) -> Layout {
-        if conn.tier() == tessera_connector::Tier::B {
+        if conn.read_once() {
             Layout::Chunks(deps.media.plan.segments_per_chunk.max(1) as u32)
         } else {
             Layout::Segments
@@ -421,6 +439,7 @@ pub async fn fast_start(
             height: h,
             cap_kbps: ladder::by_name(FAST_START_RUNG).map(|r| r.video_cap_kbps).unwrap_or(800),
             path: path("v_360p.mp4"),
+            encoder: VideoEncoder::X264,
         })
     });
     // EC-M07: every audio track (up to MAX_AUDIO_TRACKS) becomes an alternate
@@ -478,6 +497,7 @@ pub async fn fast_start(
                 label: sub.language.clone().unwrap_or_else(|| format!("Captions {}", i + 1)),
                 default: false,
                 file: ObjectRef { path: caption_path(&id), size: 0, sha256: String::new() },
+                auto_generated: false,
             };
             let out = cmd::CaptionOut {
                 stream_index: sub.index,
@@ -724,6 +744,7 @@ struct ChunkEnv {
     frames_per_segment: u64,
     outputs: Vec<(String, u32, u32, u32)>,
     x: X264Settings,
+    encoders: Encoders,
     scratch: PathBuf,
     timeout: Duration,
     last_index: u64,
@@ -741,6 +762,7 @@ async fn encode_chunk(env: Arc<ChunkEnv>, c: plan::ChunkSpec, attempt: u32) -> R
             height: *h,
             cap_kbps: *cap,
             path: dir.join(format!("{id}.mp4")).to_string_lossy().into_owned(),
+            encoder: env.encoders.for_codec(ladder::codec_of(id)).unwrap_or_default(),
         })
         .collect();
     let started = Instant::now();
@@ -753,7 +775,7 @@ async fn encode_chunk(env: Arc<ChunkEnv>, c: plan::ChunkSpec, attempt: u32) -> R
         let f = Fmp4::parse(Bytes::from(std::fs::read(&o.path).map_err(retry)?)).map_err(retry)?;
         let cut = cut_video(&f, c.warmup_frames, keep, c.first_frame, env.frames_per_segment, env.frame_duration)
             .map_err(|e| retry(format!("chunk {}: {id}: {e}", c.index)))?;
-        rungs.push((id.clone(), Bytes::from(f.init.to_vec()), f.track.clone(), cut.segments));
+        rungs.push((id.clone(), Bytes::from(tessera_packager::mp4::stable_init(&f.init)), f.track.clone(), cut.segments));
     }
     Ok(ChunkOut { rungs, encode_s })
 }
@@ -879,6 +901,22 @@ fn rung_outputs<'a>(info: &MediaInfo, rungs: impl IntoIterator<Item = &'a String
         }
     }
     out
+}
+
+/// Drop outputs this worker's ffmpeg has no encoder for (an AV1 rung on a build
+/// without SVT-AV1 or libaom): the H.264 ladder still plays everywhere.
+async fn encodable(deps: &Deps, outputs: Vec<RungOutput>) -> Vec<RungOutput> {
+    let enc = encoders::detect(&deps.media.ffmpeg).await;
+    outputs
+        .into_iter()
+        .filter(|(id, ..)| {
+            let ok = enc.for_codec(ladder::codec_of(id)).is_some();
+            if !ok {
+                tracing::warn!(rung = %id, ffmpeg = %deps.media.ffmpeg, "no encoder for this rung's codec: skipped");
+            }
+            ok
+        })
+        .collect()
 }
 
 /// Rungs `requested` that this source can have but `materialized` lacks: what a
@@ -1021,6 +1059,7 @@ async fn add_rungs(
 ) -> Result<Layered, StepError> {
     let t = l.rev.tenant_id;
     let prefix = l.revision_prefix();
+    let outputs = if precomputed.is_some() { outputs } else { encodable(deps, outputs).await };
     let (grid, frame_duration) = grid_for(info, &deps.media.plan);
     let frames_per_segment = grid.gop_frames * deps.media.plan.gops_per_segment;
     // Every policy writes the fast-start rung, so it fixes the frame count.
@@ -1069,6 +1108,7 @@ async fn add_rungs(
                     frames_per_segment,
                     outputs: outputs.clone(),
                     x: x264(&deps.media.ladder_preset, deps.media.crf),
+                    encoders: encoders::detect(&deps.media.ffmpeg).await,
                     scratch: scratch.0.clone(),
                     timeout: chunk_timeout(deps),
                     last_index: chunk_plan.chunks.last().map(|c| c.index).unwrap_or(0),
@@ -1149,7 +1189,7 @@ async fn add_rungs(
     for (id, (init, track, mut segs)) in new_renditions {
         segs.sort_by_key(|s| s.n);
         init_files.push((init_path(&id), init.clone()));
-        let group = if id == "240p" && base.renditions.iter().any(|r| r.id == AUDIO_LOW.0) {
+        let group = if ladder::split_name(&id).1 == "240p" && base.renditions.iter().any(|r| r.id == AUDIO_LOW.0) {
             Some(manifest::audio_group_id(AUDIO_LOW.0))
         } else {
             base.renditions
@@ -1188,9 +1228,9 @@ async fn add_rungs(
     })
 }
 
-/// The 64k audio track only exists for 240p; drop it if 240p is not there.
+/// The 64k audio track only exists for 240p (H.264 or AV1); drop it if no 240p is there.
 fn drop_unused_low_audio(renditions: &mut Vec<Rendition>) {
-    if !renditions.iter().any(|r| r.id == "240p") {
+    if !renditions.iter().any(|r| ladder::split_name(&r.id).1 == "240p") {
         renditions.retain(|r| r.id != AUDIO_LOW.0);
     }
 }
@@ -1215,6 +1255,126 @@ async fn read_index(l: &Loaded) -> Result<(Index, String), StepError> {
         .map_err(retry)?;
     let index = serde_json::from_slice(&b).map_err(retry)?;
     Ok((index, sha256_hex(&b)))
+}
+
+/// Caption tracks the extras step added, with the objects written for them.
+struct Extras {
+    captions: Vec<Caption>,
+    records: Vec<ObjectRecord>,
+    warnings: Vec<String>,
+    elapsed_s: f64,
+}
+
+/// ISO 639-2 (what containers carry) to the ISO 639-1 codes Whisper expects.
+fn whisper_language(l: Option<&str>) -> Option<&str> {
+    const MAP: &[(&str, &str)] = &[
+        ("eng", "en"), ("spa", "es"), ("fra", "fr"), ("fre", "fr"), ("deu", "de"), ("ger", "de"), ("ita", "it"),
+        ("por", "pt"), ("nld", "nl"), ("dut", "nl"), ("rus", "ru"), ("jpn", "ja"), ("kor", "ko"), ("zho", "zh"),
+        ("chi", "zh"), ("hin", "hi"), ("ara", "ar"), ("pol", "pl"), ("tur", "tr"), ("swe", "sv"),
+    ];
+    let l = l?;
+    if l.len() == 2 {
+        return Some(l);
+    }
+    MAP.iter().find(|(k, _)| *k == l).map(|(_, v)| *v)
+}
+
+fn caption_file(id: &str, language: Option<String>, label: String, auto: bool, b: Vec<u8>, files: &mut Vec<(String, Bytes)>) -> Caption {
+    let path = caption_path(id);
+    let c = Caption {
+        id: id.into(),
+        language,
+        label,
+        default: false,
+        file: ObjectRef { path: path.clone(), size: b.len() as u64, sha256: sha256_hex(&b) },
+        auto_generated: auto,
+    };
+    files.push((path, Bytes::from(b)));
+    c
+}
+
+/// Read a WebVTT file a tool wrote; `None` unless it is WebVTT with a cue.
+fn read_vtt(path: &std::path::Path) -> Option<Vec<u8>> {
+    let b = std::fs::read(path).ok()?;
+    let text = String::from_utf8_lossy(&b);
+    (text.trim_start_matches('\u{feff}').starts_with("WEBVTT") && text.contains("-->")).then_some(b)
+}
+
+/// Step 4 (spec: "Extras"), run with the ladder: captions that need their own pass
+/// over the source.
+/// - EC-M08: CEA-608/708 captions inside the video stream (subtitle *streams*,
+///   including QuickTime `c608` tracks, are converted by fast-start);
+/// - opt-in (`auto_captions` in the ladder spec): speech recognition on the default
+///   audio track through `TESSERA_ASR_CMD`, labelled auto-generated.
+///
+/// A failure here costs the asset a caption track, never its playback: it is
+/// reported as a warning on the job.
+async fn extras(
+    deps: &Deps,
+    l: &Loaded,
+    info: &MediaInfo,
+    existing: &[Caption],
+    workflow_id: Option<&str>,
+) -> Result<Extras, StepError> {
+    let started = Instant::now();
+    let mut out = Extras { captions: vec![], records: vec![], warnings: vec![], elapsed_s: 0.0 };
+    let want_asr = l.rev.ladder_spec.0["auto_captions"].as_bool() == Some(true) && !info.audio.is_empty();
+    let has = |id: &str| existing.iter().any(|c| c.id == id);
+    if (info.video.is_none() || has("cc_608")) && (!want_asr || has("cc_auto")) {
+        return Ok(out);
+    }
+    let scratch = Scratch::new(&deps.media.scratch_dir, &format!("extras-{}", l.rev.id))?;
+    let (src_conn, src_path) =
+        crate::d1::source(deps, l.rev.tenant_id, l.rev.id, &l.conn, &l.asset.source_path, workflow_id).await?;
+    let proxy = RangeProxy::start(src_conn, &src_path, deps.proxy.clone(), 0)
+        .await
+        .map_err(retry)?;
+    let src = source_for(&proxy, deps, info);
+    let timeout = Duration::from_secs_f64((info.duration_s * 4.0).max(600.0));
+    let mut files: Vec<(String, Bytes)> = vec![];
+    // EC-M08: embedded CEA-608/708.
+    if let Some(v) = info.video.as_ref().filter(|_| !has("cc_608")) {
+        let probe = tessera_encode::probe::ProbeCommand { input_options: src.input_options.clone(), ..deps.probe.clone() };
+        if v.closed_captions || tessera_encode::probe::has_closed_captions(&probe, &src.url, &src.demuxer, 4).await {
+            let vtt = scratch.0.join("cc_608.vtt");
+            let args = cmd::closed_caption_args(&src, &vtt.to_string_lossy());
+            match run_ffmpeg(&deps.media.ffmpeg, &args, &scratch.0, timeout).await {
+                Ok(_) => match read_vtt(&vtt) {
+                    Some(b) => out.captions.push(caption_file("cc_608", None, "CC".into(), false, b, &mut files)),
+                    None => out.warnings.push("closed captions found but they hold no text".into()),
+                },
+                Err(e) => out.warnings.push(format!("closed captions could not be extracted: {e}")),
+            }
+        }
+    }
+
+    // Speech recognition on the default audio track.
+    if want_asr && !has("cc_auto") {
+        match &deps.media.asr {
+            None => out.warnings.push("auto_captions requested but this worker has no ASR command (TESSERA_ASR_CMD)".into()),
+            Some(cfg) => {
+                let a = info.audio.iter().find(|a| a.default).unwrap_or(&info.audio[0]);
+                let offset = info.video.as_ref().map(|v| a.start_s - v.start_s).unwrap_or(0.0);
+                let wav = scratch.0.join("speech.wav");
+                let args = cmd::asr_audio_args(&src, a.index, offset, &wav.to_string_lossy());
+                let result = match run_ffmpeg(&deps.media.ffmpeg, &args, &scratch.0, timeout).await {
+                    Ok(_) => tessera_encode::asr::transcribe(cfg, &wav, &scratch.0, whisper_language(a.language.as_deref())).await,
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(vtt) => {
+                        let label = format!("{} (auto-generated)", a.language.as_deref().unwrap_or("Captions"));
+                        out.captions.push(caption_file("cc_auto", a.language.clone(), label, true, vtt.into_bytes(), &mut files));
+                    }
+                    Err(e) => out.warnings.push(format!("speech recognition failed: {e}")),
+                }
+            }
+        }
+    }
+    proxy.shutdown().await;
+    out.records = upload(&l.conn, &l.revision_prefix(), files, l.mirror.as_ref()).await?;
+    out.elapsed_s = started.elapsed().as_secs_f64();
+    Ok(out)
 }
 
 /// Step 3: the chunked ladder. Writes the rungs the asset's storage policy builds at
@@ -1262,9 +1422,14 @@ pub async fn encode_ladder(
     tx.commit().await.map_err(retry)?;
 
     let started = Instant::now();
+    // Extras first: their caption files exist before any manifest names them.
+    let mut base = gen1.clone();
+    let extra = extras(deps, &l, &info, &base.captions, workflow_id).await?;
+    base.captions.extend(extra.captions.iter().cloned());
     let outputs = rung_outputs(&info, requested.iter().filter(|r| policy.ingests(r)));
     let encoded = outputs.len();
-    let layered = add_rungs(deps, &l, &info, &gen1, outputs, workflow_id, true, None).await?;
+    let mut layered = add_rungs(deps, &l, &info, &base, outputs, workflow_id, true, None).await?;
+    layered.records.extend(extra.records);
 
     let gen1_body = match commit::read_commit(&l.conn, &prefix).await.map_err(retry)? {
         commit::CommitRead::Committed(b) => b,
@@ -1289,6 +1454,7 @@ pub async fn encode_ladder(
     let checksum = sha256_hex(&commit::seal(&body));
 
     let encode_s = started.elapsed().as_secs_f64();
+    let encoders_used = encoders::detect(&deps.media.ffmpeg).await;
     let rungs = video_rungs(&layered.renditions);
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
     revisions::transition(&mut tx, t, l.rev.id, RevisionState::Committed, None)
@@ -1336,6 +1502,12 @@ pub async fn encode_ladder(
             "speculative_attempts": layered.speculative,
             "rungs": rungs,
             "storage_policy": policy.as_str(),
+            "captions_added": extra.captions.iter().map(|c| &c.id).collect::<Vec<_>>(),
+            "extras_s": extra.elapsed_s,
+            "warnings": extra.warnings,
+            "av1_encoder": requested.iter().any(|r| ladder::codec_of(r) == ladder::VideoCodec::Av1).then(|| {
+                encoders_used.for_codec(ladder::VideoCodec::Av1).map(|e| e.ffmpeg_name())
+            }),
             "elapsed_s": encode_s,
             "realtime_factor": if encode_s > 0.0 { info.duration_s / encode_s } else { 0.0 },
         })),
@@ -1461,7 +1633,7 @@ pub async fn rung_plan(deps: &Deps, rj: &RungJob, workflow_id: Option<&str>) -> 
     if c.kind != JobKind::Materialize {
         return Ok(None);
     }
-    let outputs = rung_outputs(&c.info, c.wanted.iter().filter(|r| !c.have.contains(r)));
+    let outputs = encodable(deps, rung_outputs(&c.info, c.wanted.iter().filter(|r| !c.have.contains(r)))).await;
     let (grid, frame_duration) = grid_for(&c.info, &deps.media.plan);
     let total_frames: u64 = c
         .base
@@ -1510,6 +1682,7 @@ pub async fn rung_chunk(deps: &Deps, task: &ChunkTask) -> Result<ChunkDone, Step
         frames_per_segment: grid.gop_frames * deps.media.plan.gops_per_segment,
         outputs: task.outputs.clone(),
         x: x264(&deps.media.ladder_preset, deps.media.crf),
+        encoders: encoders::detect(&deps.media.ffmpeg).await,
         scratch: scratch.0.clone(),
         timeout: chunk_timeout(deps),
         last_index: task.last_index,
@@ -1692,4 +1865,82 @@ pub async fn rung_job(
         generation,
         renditions: rungs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Week 29: an AV1 rung and an H.264 rung from one chunk decode, chunked like
+    /// the ladder (two chunks with warm-up): identical init segments across chunks,
+    /// a codec string from the stream's own `av1C`, segments that decode as AV1.
+    #[tokio::test]
+    async fn av1_rungs_encode_in_chunks_and_decode() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("clip.mp4");
+        let made = tokio::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=10", "-c:v", "libx264", "-preset", "ultrafast"])
+            .arg(&clip)
+            .status()
+            .await;
+        let enc = encoders::detect("ffmpeg").await;
+        let Some(av1) = enc.for_codec(ladder::VideoCodec::Av1).filter(|_| matches!(made, Ok(s) if s.success())) else {
+            eprintln!("SKIPPED: ffmpeg with an AV1 encoder not available");
+            return;
+        };
+        let fps = Rational { num: 25, den: 1 };
+        let (timescale, frame_duration) = video_timescale(25, 1);
+        let grid = Grid { fps, gop_frames: 50, timescale };
+        let src = Source { url: clip.to_string_lossy().into(), input_options: vec![], demuxer: "mov".into(), video_stream: Some(0), hdr_transfer: None };
+        // 8 s chunks: a full one and a 2 s tail, as the API tests use.
+        let p = plan::plan(250, fps, &PlanParams { segments_per_chunk: 2, ..Default::default() });
+        assert_eq!(p.chunks.len(), 2);
+        let mut inits: Vec<Vec<u8>> = vec![];
+        let mut stitched = vec![];
+        let mut secs = (0.0, 0.0);
+        for c in &p.chunks {
+            for (i, encoder) in [VideoEncoder::X264, av1].into_iter().enumerate() {
+                let path = dir.path().join(format!("c{}_{i}.mp4", c.index)).to_string_lossy().into_owned();
+                let out = VideoOut { width: 640, height: 360, cap_kbps: if i == 0 { 800 } else { 480 }, path: path.clone(), encoder };
+                let args = cmd::ladder_chunk_args(&src, &grid, c.encode_start(), c.encode_frames(), &[out], &x264("faster", 23.0));
+                let t = Instant::now();
+                run_ffmpeg("ffmpeg", &args, dir.path(), Duration::from_secs(300)).await.unwrap();
+                let took = t.elapsed().as_secs_f64();
+                if i == 0 { secs.0 += took } else { secs.1 += took }
+                if i == 1 {
+                    let f = Fmp4::parse(Bytes::from(std::fs::read(&path).unwrap())).unwrap();
+                    assert!(f.track.codec.starts_with("av01.0.") && f.track.codec.ends_with("M.08"), "{}", f.track.codec);
+                    let keep = if c.index == 1 { Keep::ToEnd } else { Keep::Frames(c.frames) };
+                    let cut = cut_video(&f, c.warmup_frames, keep, c.first_frame, 100, frame_duration).unwrap();
+                    if inits.is_empty() {
+                        stitched.extend(tessera_packager::mp4::stable_init(&f.init));
+                    }
+                    inits.push(tessera_packager::mp4::stable_init(&f.init));
+                    for s in cut.segments {
+                        stitched.extend(s.bytes);
+                    }
+                }
+            }
+        }
+        eprintln!("10 s of 640x360 at 25 fps, 2 chunks: x264 (faster) {:.2} s, {} {:.2} s", secs.0, av1.ffmpeg_name(), secs.1);
+        assert_eq!(inits[0], inits[1], "AV1 init segments differ between chunks");
+        let out = dir.path().join("av1.mp4");
+        std::fs::write(&out, &stitched).unwrap();
+        let probe = std::process::Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height", "-of", "csv=p=0"])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "av1,640,360");
+        // Decode every frame with libaom's decoder (the native one needs hardware).
+        let dec = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-c:v", "libaom-av1", "-i"])
+            .arg(&out)
+            .args(["-f", "framecrc", "-"])
+            .output()
+            .unwrap();
+        assert!(dec.status.success(), "{}", String::from_utf8_lossy(&dec.stderr));
+        let frames = String::from_utf8_lossy(&dec.stdout).lines().filter(|l| l.starts_with("0,")).count();
+        assert_eq!(frames, 250);
+    }
 }

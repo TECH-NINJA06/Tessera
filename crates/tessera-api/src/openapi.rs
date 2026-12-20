@@ -86,6 +86,9 @@ pub fn document() -> Value {
             "/v1/connections/{id}/verify": {
                 "post": with_id(op("Re-run the conformance check (`{\"profile\": \"full\"}` for every check)", "connections", None, ok("202", "Verification started", "Connection"), &[("404", "resource.not_found")], true)),
             },
+            "/v1/connections/{id}/agent-token": {
+                "post": with_id(op("Issue a new enrollment token for an agent connection (returned once); the old token stops working and its session ends at the next heartbeat", "connections", None, ok("200", "The connection, with `enrollment_token`", "Connection"), &[("404", "resource.not_found"), ("409", "connection.not_agent")], true)),
+            },
             "/v1/connections/{id}/health": {
                 "get": with_id(op("Credential validity, quota burn, I/O and last error", "connections", None, ok("200", "Health", "ConnectionHealth"), &[("404", "resource.not_found")], false)),
             },
@@ -123,7 +126,14 @@ pub fn document() -> Value {
                 "post": op("Upgrade: a Stripe Checkout page for the plan (test mode during the beta)", "account", Some("Checkout"), json!({"201": {"description": "`{id, url}`: send the user to url"}}), &[("409", "billing.already_subscribed"), ("503", "billing.not_configured")], true),
             },
             "/v1/analytics/views": {
-                "get": op("Viewer QoE from player beacons: sessions, startup time, rebuffer ratio, errors (`?asset_id=&from=&to=`, default last 7 days)", "assets", None, json!({"200": {"description": "`{views: {sessions, avg_startup_ms, p95_startup_ms, watch_seconds, rebuffer_seconds, rebuffer_ratio, sessions_with_errors}}`"}}), &[("422", "analytics.invalid")], false),
+                "get": op("Viewer QoE from player beacons: views, startup time, rebuffer ratio, bitrate and errors, filterable by asset, device, country and CDN, with breakdowns and time series (`?asset_id=&from=&to=&device=&country=&cdn=&group_by=asset|device|country|cdn|os|browser|day|hour&source=auto|raw|daily&limit=`; default last 7 days, at most 731 days, 31 for hourly). Windows past the plan's raw retention (90 days free, 395 paid) come from daily aggregates (`source: daily`: whole UTC days, no os/browser/hour, `viewers` null). Without ClickHouse: totals only", "assets", None, json!({"200": {"description": "Analytics", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AnalyticsViews"}}}}}), &[("422", "analytics.invalid"), ("503", "analytics.unavailable")], false),
+            },
+            "/v1/analytics/export": {
+                "get": op("Warehouse export: the tenant's raw QoE rows streamed as NDJSON, CSV (header row) or Parquet (`?table=sessions|beacons|cmcd&format=ndjson|csv|parquet&from=&to=&asset_id=`; default sessions, ndjson, the last day; at most 31 days per request). Content types: application/x-ndjson, text/csv, application/vnd.apache.parquet. Needs ClickHouse (503 analytics.unavailable otherwise)", "assets", None, json!({"200": {"description": "The rows, streamed", "content": {
+                    "application/x-ndjson": {"schema": {"type": "string"}},
+                    "text/csv": {"schema": {"type": "string"}},
+                    "application/vnd.apache.parquet": {"schema": {"type": "string", "format": "binary"}}
+                }}}), &[("422", "analytics.invalid"), ("503", "analytics.unavailable")], false),
             },
             "/v1/webhook-endpoints": {
                 "post": op("Add a webhook endpoint (Standard Webhooks signing). The `whsec_` secret is returned once. Events: asset.created, asset.fast_start_ready, asset.ready, asset.rung_added, asset.failed, asset.source_changed, connection.unhealthy, upload.completed", "webhooks", Some("CreateWebhookEndpoint"), ok("201", "Created; includes `secret` once", "WebhookEndpoint"), &[("422", "webhook_endpoint.invalid")], true),
@@ -218,7 +228,7 @@ pub fn document() -> Value {
                 }},
                 "CreateConnection": {"type": "object", "required": ["name", "provider"], "additionalProperties": false, "properties": {
                     "name": {"type": "string"},
-                    "provider": {"enum": ["s3", "r2", "gcs", "b2", "s3_compatible", "fs", "gdrive"], "description": "gdrive is Tier B: sources are picked by file id and read once; usually created by the connect flow (/v1/connections/google/authorize)."},
+                    "provider": {"enum": ["s3", "r2", "gcs", "b2", "s3_compatible", "fs", "gdrive", "agent"], "description": "gdrive is Tier B: sources are picked by file id and read once; usually created by the connect flow (/v1/connections/google/authorize). agent is Tier C: a NAS or disk served by the local agent over an outbound tunnel (no inbound ports); takes no options or credentials and returns a one-time `enrollment_token` for the agent; sources are `<root>/<path>` on the agent's folders, read once; renditions are pinned in D3."},
                     "root": {"type": "string", "default": "tessera", "description": "Prefix Tessera writes under; credentials should be limited to it."},
                     "bucket": {"type": "string"}, "region": {"type": "string"}, "endpoint": {"type": "string", "format": "uri"},
                     "account_id": {"type": "string", "description": "R2"}, "path": {"type": "string", "description": "fs (development only)"},
@@ -239,6 +249,14 @@ pub fn document() -> Value {
                     "last_error": {"type": ["object", "null"]}, "health": {"type": ["object", "null"], "description": "OAuth connections: last daily token check"},
                     "oauth_client": {"enum": ["tessera", "customer", null], "description": "gdrive: whose OAuth client (and Cloud project quota)"},
                     "oauth_scope": {"type": ["string", "null"]},
+                    "agent": {"type": "object", "description": "agent connections: the local agent's presence, as the relay records it", "properties": {
+                        "online": {"type": "boolean"}, "last_seen": {"type": ["string", "null"], "format": "date-time"},
+                        "connected_at": {"type": ["string", "null"], "format": "date-time"}, "agent_version": {"type": ["string", "null"]},
+                        "os": {"type": ["string", "null"]}, "relay": {"type": ["string", "null"]},
+                        "roots": {"type": ["array", "null"], "items": {"type": "object", "properties": {"name": {"type": "string"}, "read_only": {"type": "boolean"}}}},
+                        "token_created_at": {"type": "string", "format": "date-time"}
+                    }},
+                    "enrollment_token": {"type": "string", "description": "agent connections: returned once, on creation and rotation (`tsa_...`); Tessera keeps only its SHA-256"},
                     "created_at": {"type": "string", "format": "date-time"}
                 }},
                 "GoogleAuthorize": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
@@ -258,8 +276,10 @@ pub fn document() -> Value {
                     "path": {"type": "string", "description": "Source object path (object stores, fs)"},
                     "drive_file_id": {"type": "string", "description": "gdrive: the id of a file picked with the Google Picker. Exactly one of path and drive_file_id."},
                     "storage_policy": {"enum": ["eager", "lazy", "archive"], "description": "Default: lazy on object stores (Tier A), eager on Tiers B and C. Lazy writes the 360p and 720p anchors at ingest and builds the rest on demand; archive writes 360p and builds the rest on first play."},
-                    "rungs": {"type": "array", "items": {"enum": ["240p", "360p", "480p", "720p", "1080p", "1440p", "2160p"]}},
-                    "demote_after_days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "Lazy and archive: delete rungs built on demand after this many days without plays."}
+                    "rungs": {"type": "array", "items": {"type": "string", "pattern": "^(av1_)?(240p|360p|480p|720p|1080p|1440p|2160p)$"}, "description": "H.264 rungs; `av1_<rung>` names an AV1 rung (its H.264 twin is added as the fallback)"},
+                    "demote_after_days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "Lazy and archive: delete rungs built on demand after this many days without plays."},
+                    "codecs": {"type": "array", "items": {"enum": ["h264", "av1"]}, "default": ["h264"], "description": "Codec families. `av1` adds an AV1 twin (`av1_720p`) of every rung; H.264 always stays as the fallback, and players pick AV1 only where it decodes. AV1 rungs follow the storage policy like other non-anchor rungs: eager writes them at ingest, lazy builds them on demand, archive on first play."},
+                    "auto_captions": {"type": "boolean", "default": false, "description": "Speech-recognition (Whisper) captions on the default audio track, labelled auto-generated. Needs a worker with TESSERA_ASR_CMD."}
                 }},
                 "Signup": {"type": "object", "required": ["email", "password"], "additionalProperties": false, "properties": {
                     "email": {"type": "string", "format": "email"}, "password": {"type": "string", "minLength": 10, "writeOnly": true}, "organization": {"type": "string"}
@@ -295,7 +315,7 @@ pub fn document() -> Value {
                     "files": {"type": "array", "items": {"type": "object"}}
                 }},
                 "AddRungs": {"type": "object", "required": ["rungs"], "additionalProperties": false, "properties": {
-                    "rungs": {"type": "array", "minItems": 1, "maxItems": 7, "items": {"enum": ["240p", "360p", "480p", "720p", "1080p", "1440p", "2160p"]}}
+                    "rungs": {"type": "array", "minItems": 1, "maxItems": 14, "items": {"type": "string", "pattern": "^(av1_)?(240p|360p|480p|720p|1080p|1440p|2160p)$"}}
                 }},
                 "Asset": {"type": "object", "properties": {
                     "id": {"type": "string", "format": "uuid"}, "connection_id": {"type": "string", "format": "uuid"},
@@ -304,10 +324,13 @@ pub fn document() -> Value {
                     "watch_folder_id": {"type": ["string", "null"], "description": "Set when a watch folder registered the asset"},
                     "rungs_materialized": {"type": ["array", "null"], "items": {"type": "string"}},
                     "rungs_pending": {"type": "array", "items": {"type": "string"}, "description": "Rungs a lazy or archive asset will build on demand"},
+                    "revisions": {"type": "array", "items": {"type": "object", "properties": {
+                        "codecs": {"type": "array", "items": {"enum": ["h264", "av1"]}},
+                        "auto_captions": {"type": "boolean"}
+                    }}},
                     "state": {"enum": ["pending", "probing", "fast_start_ready", "encoding", "committed", "failed", "superseded"]},
                     "current_revision_id": {"type": ["string", "null"]}, "duration_s": {"type": ["number", "null"]},
                     "metadata": {"type": ["object", "null"]}, "error": {"type": ["object", "null"]},
-                    "revisions": {"type": "array", "items": {"type": "object"}},
                     "playback_ids": {"type": "array", "items": {"$ref": "#/components/schemas/PlaybackId"}}
                 }},
                 "CreateUpload": {"type": "object", "required": ["connection_id", "filename", "size"], "properties": {
@@ -341,7 +364,25 @@ pub fn document() -> Value {
                 "Usage": {"type": "object", "properties": {"usage": {"type": "array", "items": {"type": "object", "properties": {
                     "kind": {"type": "string"}, "quantity": {"type": "number"}, "events": {"type": "integer"}
                 }}}}},
-                "Settings": {"type": "object", "properties": {"superseded_grace_days": {"type": "integer", "minimum": 0, "maximum": 365}}}
+                "Settings": {"type": "object", "properties": {"superseded_grace_days": {"type": "integer", "minimum": 0, "maximum": 365}}},
+                "QoeMetrics": {"type": "object", "properties": {
+                    "sessions": {"type": "integer"}, "viewers": {"type": ["integer", "null"], "description": "Distinct pseudonymous viewers (null from daily aggregates)"},
+                    "avg_startup_ms": {"type": ["number", "null"]}, "p50_startup_ms": {"type": ["number", "null"]}, "p95_startup_ms": {"type": ["number", "null"]},
+                    "watch_seconds": {"type": "number"}, "rebuffer_seconds": {"type": "number"},
+                    "rebuffer_ratio": {"type": ["number", "null"], "description": "Rebuffering over watch plus rebuffering time"},
+                    "avg_bitrate_kbps": {"type": ["number", "null"]}, "sessions_with_errors": {"type": "integer"}, "error_rate": {"type": ["number", "null"]}
+                }},
+                "AnalyticsViews": {"type": "object", "properties": {
+                    "from": {"type": "string"}, "to": {"type": "string"}, "asset_id": {"type": ["string", "null"]},
+                    "device": {"type": ["string", "null"]}, "country": {"type": ["string", "null"]}, "cdn": {"type": ["string", "null"]},
+                    "group_by": {"type": ["string", "null"]}, "source": {"type": "string", "enum": ["raw", "daily", "postgres"]},
+                    "views": {"$ref": "#/components/schemas/QoeMetrics"},
+                    "groups": {"type": "array", "description": "With group_by. Time series have one entry per bucket, empty ones included", "items": {"allOf": [
+                        {"$ref": "#/components/schemas/QoeMetrics"},
+                        {"type": "object", "properties": {"key": {"type": "string", "description": "Asset id, device, country, CDN, OS, browser (empty: unknown), YYYY-MM-DD or YYYY-MM-DDTHH:00:00Z"}}}
+                    ]}},
+                    "truncated": {"type": "boolean", "description": "More groups than limit"}
+                }}
             }
         }
     });

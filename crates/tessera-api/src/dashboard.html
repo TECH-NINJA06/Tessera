@@ -32,6 +32,20 @@
   .step { display:flex; gap:10px; align-items:baseline; } .step b { width:24px; }
   #err { color:var(--bad); }
   [hidden] { display:none !important; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px; margin-bottom:12px; }
+  .card { border:1px solid var(--line); border-radius:8px; padding:10px 12px; }
+  .card .big { font-size:20px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .charts { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:12px; }
+  figure.chart { margin:0; } figure.chart figcaption { font-weight:600; font-size:13px; margin-bottom:4px; }
+  figure.chart svg { width:100%; height:auto; display:block; }
+  figure.chart .grid-line { stroke:var(--line); stroke-width:1; } figure.chart .tick { fill:var(--muted); font-size:10px; }
+  figure.chart .series { fill:none; stroke:var(--accent); stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+  figure.chart .area { fill:var(--accent); opacity:.1; stroke:none; }
+  figure.chart circle { fill:var(--accent); stroke:#fff; stroke-width:2; } figure.chart circle:hover { r:6; }
+  details summary { cursor:pointer; color:var(--muted); font-size:12px; }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .filters { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:end; margin-bottom:12px; }
+  .filters label { display:flex; flex-direction:column; font-size:12px; color:var(--muted); gap:2px; }
   @media (max-width: 800px) { .grid { grid-template-columns:1fr; } .form { grid-template-columns:1fr; } }
 </style>
 <script type="module" src="/player.js"></script>
@@ -42,6 +56,7 @@
   <nav id="tabs" hidden>
     <button data-tab="start">Get started</button>
     <button data-tab="assets">Assets</button>
+    <button data-tab="analytics">Analytics</button>
     <button data-tab="connections">Connections</button>
     <button data-tab="webhooks">Webhooks</button>
     <button data-tab="keys">API keys</button>
@@ -122,6 +137,25 @@
     <section><h2>Assets</h2><table id="asset-table"></table></section>
     <div id="asset-detail"></div>
   </div>
+  <div id="analytics" hidden>
+    <section aria-labelledby="an-title"><h2 id="an-title">Viewer analytics</h2>
+      <div class="filters" role="group" aria-label="Analytics filters">
+        <label>Window<select id="an-days" onchange="loadAnalytics()"><option value="1">Last 24 hours</option><option value="7" selected>Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="395">Last 13 months</option></select></label>
+        <label>Device<select id="an-device" onchange="loadAnalytics()"><option value="">All</option><option>desktop</option><option>mobile</option><option>tablet</option><option>tv</option><option>other</option></select></label>
+        <label>Country<input id="an-country" size="4" maxlength="2" placeholder="IN" onchange="loadAnalytics()"></label>
+        <label>CDN<input id="an-cdn" size="10" placeholder="any" onchange="loadAnalytics()"></label>
+      </div>
+      <div id="an-body" aria-live="polite"></div>
+    </section>
+    <section aria-labelledby="ex-title"><h2 id="ex-title">Export to your warehouse</h2>
+      <p class="muted">Raw rows for the window (at most 31 days per file), streamed as NDJSON, CSV or Parquet. The same as <span class="mono">GET /v1/analytics/export</span>.</p>
+      <div class="filters">
+        <label>Table<select id="ex-table"><option value="sessions">Sessions</option><option value="beacons">Player beacons</option><option value="cmcd">CMCD requests</option></select></label>
+        <label>Format<select id="ex-format"><option value="ndjson">NDJSON</option><option value="csv">CSV</option><option value="parquet">Parquet</option></select></label>
+        <button onclick="exportRows()">Download</button> <span id="ex-status" class="muted" role="status"></span>
+      </div>
+    </section>
+  </div>
   <div id="connections" hidden><section><h2>Connections</h2><table id="conn-table"></table></section></div>
   <div id="webhooks" hidden>
     <section><h2>Webhook endpoints</h2>
@@ -142,7 +176,8 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 const pill = (s) => `<span class="pill s-${esc(s)}">${esc(s)}</span>`;
 let token = sessionStorage.getItem('tessera-key') || '';
 let me = null;
-const TABS = ['start', 'assets', 'connections', 'webhooks', 'keys', 'billing'];
+const TABS = ['start', 'assets', 'analytics', 'connections', 'webhooks', 'keys', 'billing'];
+const assetPaths = {};
 
 async function api(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
@@ -212,6 +247,7 @@ async function refresh() {
   try {
     if (!$('#start').hidden) await loadStart();
     if (!$('#assets').hidden) await loadAssets();
+    if (!$('#analytics').hidden) await loadAnalytics();
     if (!$('#connections').hidden) await loadConnections();
     if (!$('#webhooks').hidden) await loadWebhooks();
     if (!$('#keys').hidden) await loadKeys();
@@ -278,6 +314,7 @@ function mountPlayer(el, pb) {
 // Assets
 async function loadAssets() {
   const { data } = await api('/v1/assets?limit=100');
+  for (const a of data) assetPaths[a.id] = a.path;
   $('#asset-table').innerHTML = '<tr><th>Path</th><th>State</th><th>Policy</th><th>Duration</th><th>Created</th></tr>' +
     data.slice().reverse().map(a => `<tr class="click" onclick="loadAsset('${esc(a.id)}')"><td>${esc(a.path)}</td><td>${pill(a.state)}</td>
       <td>${esc(a.storage_policy)}</td><td>${a.duration_s ? a.duration_s.toFixed(1) + ' s' : ''}</td><td class="muted">${esc(a.created_at)}</td></tr>`).join('');
@@ -294,13 +331,130 @@ async function loadAsset(id) {
       ${a.error ? `<p style="color:var(--bad)">${esc(a.error.code)}: ${esc(a.error.detail)}</p>` : ''}
       <h3>Job timeline</h3><table><tr><th>Step</th><th>State</th><th>Attempts</th><th>Started</th><th>Detail</th></tr>${jobs}</table>
       <p><button onclick="newPlayback('${esc(a.id)}')">Create public playback ID</button> <button onclick="removeAsset('${esc(a.id)}')">Delete asset</button></p></section>
-    <section><h2>Player</h2><div id="d-player">${pub ? '' : '<p class="muted">Create a public playback ID to watch here.</p>'}</div></section></div>`;
+    <section><h2>Player</h2><div id="d-player">${pub ? '' : '<p class="muted">Create a public playback ID to watch here.</p>'}</div></section></div>
+    <section aria-labelledby="q-title"><h2 id="q-title">Viewer QoE, last 7 days</h2><div id="d-qoe" aria-live="polite"><p class="muted">Loading…</p></div></section>`;
   if (pub) mountPlayer($('#d-player'), pub);
+  renderQoe($('#d-qoe'), { asset_id: a.id, days: 7 }, ['device', 'country', 'cdn']).catch(e => { $('#d-qoe').textContent = e.message; });
 }
 async function newPlayback(asset) { await post('/v1/playback-ids', { asset_id: asset, policy: 'public' }); loadAsset(asset); }
 async function removeAsset(asset) {
   if (!confirm('Delete this asset and its Tessera folders? The source file is kept.')) return;
   await api('/v1/assets/' + asset, { method: 'DELETE' }); $('#asset-detail').innerHTML = ''; loadAssets();
+}
+
+// Viewer QoE (spec: "QoE charts"): stat cards, inline SVG series with a text
+// alternative and a data table each, and breakdown tables.
+const qs = (o) => Object.entries(o).filter(([, v]) => v != null && v !== '').map(([k, v]) => `${k}=${encodeURIComponent(v)}`).join('&');
+const fmtMs = (v) => v == null ? 'n/a' : `${Math.round(v).toLocaleString()} ms`;
+const fmtPct = (v) => v == null ? 'n/a' : `${(100 * v).toFixed(2)}%`;
+const fmtKbps = (v) => v == null ? 'n/a' : `${Math.round(v).toLocaleString()} kbps`;
+const fmtN = (v) => v == null ? 'n/a' : Number(v).toLocaleString();
+const card = (label, value, note) => `<div class="card"><div class="muted">${esc(label)}</div><div class="big">${esc(value)}</div>${note ? `<div class="muted">${esc(note)}</div>` : ''}</div>`;
+const bucketLabel = (k) => k.length > 10 ? k.slice(11, 16) : k.slice(5);
+const DIM_LABELS = { asset: 'Asset', device: 'Device', country: 'Country', cdn: 'CDN', os: 'OS', browser: 'Browser' };
+
+/** One series over time buckets, one y-axis starting at zero. */
+function lineChart(title, groups, pick, fmt) {
+  const W = 480, H = 150, L = 56, R = 10, T = 10, B = 24;
+  const vals = groups.map(pick);
+  const known = vals.filter(v => v != null);
+  const max = Math.max(...known, 0) || 1;
+  const x = (i) => L + (groups.length < 2 ? (W - L - R) / 2 : i * (W - L - R) / (groups.length - 1));
+  const y = (v) => T + (H - T - B) * (1 - v / max);
+  let path = '', run = [];
+  const areas = [];
+  vals.forEach((v, i) => {
+    if (v == null) { if (run.length) areas.push(run); run = []; return; }
+    path += `${run.length ? 'L' : 'M'}${x(i).toFixed(1)},${y(v).toFixed(1)} `;
+    run.push(i);
+  });
+  if (run.length) areas.push(run);
+  const area = areas.filter(r => r.length > 1).map(r => `M${x(r[0]).toFixed(1)},${y(0)} ` + r.map(i => `L${x(i).toFixed(1)},${y(vals[i]).toFixed(1)}`).join(' ') + ` L${x(r[r.length - 1]).toFixed(1)},${y(0)} Z`).join(' ');
+  const peak = known.length ? groups[vals.indexOf(Math.max(...known))] : null;
+  const summary = known.length
+    ? `${title}: ${groups.length} buckets from ${groups[0].key} to ${groups[groups.length - 1].key}; highest ${fmt(Math.max(...known))} at ${peak.key}; latest ${fmt(vals[vals.length - 1])}.`
+    : `${title}: no data in this window.`;
+  const every = Math.max(1, Math.ceil(groups.length / 6));
+  const ticks = groups.map((g, i) => i % every === 0 ? `<text class="tick" x="${x(i).toFixed(1)}" y="${H - 6}" text-anchor="${i && i === groups.length - 1 ? 'end' : 'middle'}">${esc(bucketLabel(g.key))}</text>` : '').join('');
+  const dots = vals.map((v, i) => v == null ? '' : `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="4"><title>${esc(groups[i].key)}: ${esc(fmt(v))} (${esc(groups[i].sessions)} sessions)</title></circle>`).join('');
+  const rows = groups.map((g, i) => `<tr><td>${esc(g.key)}</td><td class="num">${esc(fmt(vals[i]))}</td><td class="num">${esc(g.sessions)}</td></tr>`).join('');
+  return `<figure class="chart"><figcaption>${esc(title)}</figcaption>
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(summary)}">
+      <line class="grid-line" x1="${L}" x2="${W - R}" y1="${y(0)}" y2="${y(0)}"/><line class="grid-line" x1="${L}" x2="${W - R}" y1="${y(max)}" y2="${y(max)}"/>
+      <text class="tick" x="${L - 6}" y="${y(0) + 3}" text-anchor="end">0</text><text class="tick" x="${L - 6}" y="${y(max) + 3}" text-anchor="end">${esc(fmt(max))}</text>
+      ${ticks}${area ? `<path class="area" d="${area}"/>` : ''}<path class="series" d="${path}"/>${dots}
+    </svg>
+    <details><summary>Data table: ${esc(title)}</summary><table><tr><th>Bucket</th><th class="num">${esc(title)}</th><th class="num">Sessions</th></tr>${rows}</table></details></figure>`;
+}
+
+function breakdownTable(dim, groups, truncated) {
+  const name = (k) => k === '' ? '(unknown)' : dim === 'asset' ? (assetPaths[k] || k) : k;
+  const rows = groups.map(g => `<tr><td${dim === 'asset' && !assetPaths[g.key] ? ' class="mono"' : ''}>${esc(name(g.key))}</td><td class="num">${fmtN(g.sessions)}</td>
+    <td class="num">${fmtMs(g.avg_startup_ms)}</td><td class="num">${fmtMs(g.p95_startup_ms)}</td><td class="num">${fmtPct(g.rebuffer_ratio)}</td>
+    <td class="num">${fmtKbps(g.avg_bitrate_kbps)}</td><td class="num">${fmtPct(g.error_rate)}</td></tr>`).join('');
+  return `<h3>By ${esc(DIM_LABELS[dim].toLowerCase())}</h3><table><caption class="muted" style="text-align:left">Sessions by ${esc(DIM_LABELS[dim].toLowerCase())}${truncated ? ' (top groups only)' : ''}</caption>
+    <tr><th scope="col">${esc(DIM_LABELS[dim])}</th><th scope="col" class="num">Sessions</th><th scope="col" class="num">Startup avg</th><th scope="col" class="num">Startup p95</th>
+    <th scope="col" class="num">Rebuffer ratio</th><th scope="col" class="num">Bitrate</th><th scope="col" class="num">Error rate</th></tr>${rows || '<tr><td colspan="7" class="muted">No sessions</td></tr>'}</table>`;
+}
+
+/** Cards, series and breakdowns for `f` ({asset_id, days, device, country, cdn}). */
+async function renderQoe(el, f, dims) {
+  const to = new Date(Date.now() + 60000), from = new Date(to - f.days * 86400000);
+  const base = { asset_id: f.asset_id, device: f.device, country: f.country, cdn: f.cdn, from: from.toISOString(), to: to.toISOString() };
+  const series = f.days <= 2 ? 'hour' : 'day';
+  let ts;
+  try { ts = await api('/v1/analytics/views?' + qs({ ...base, group_by: series })); }
+  catch (e) {
+    if (e.code !== 'analytics.unavailable') throw e;
+    const t = (await api('/v1/analytics/views?' + qs({ asset_id: f.asset_id, from: base.from, to: base.to }))).views;
+    el.innerHTML = `<div class="cards">${card('Sessions', fmtN(t.sessions))}${card('Startup time', fmtMs(t.avg_startup_ms), `p95 ${fmtMs(t.p95_startup_ms)}`)}${card('Rebuffer ratio', fmtPct(t.rebuffer_ratio))}${card('Sessions with errors', fmtN(t.sessions_with_errors))}</div>
+      <p class="muted">Charts and breakdowns need the ClickHouse analytics store (TESSERA_CLICKHOUSE_URL).</p>`;
+    return;
+  }
+  const daily = ts.source === 'daily';
+  // The daily rollup keeps no OS or browser.
+  dims = daily ? dims.filter(d => d !== 'os' && d !== 'browser') : dims;
+  const parts = await Promise.all(dims.map(d => api('/v1/analytics/views?' + qs({ ...base, group_by: d, limit: 20 }))));
+  const t = ts.views;
+  el.innerHTML = `<div class="cards">
+      ${card('Sessions', fmtN(t.sessions), t.viewers != null ? `${fmtN(t.viewers)} viewers` : 'daily aggregates')}
+      ${card('Startup time', fmtMs(t.avg_startup_ms), `p50 ${fmtMs(t.p50_startup_ms)} · p95 ${fmtMs(t.p95_startup_ms)}`)}
+      ${card('Rebuffer ratio', fmtPct(t.rebuffer_ratio), `${fmtN(Math.round(t.rebuffer_seconds))} s of ${fmtN(Math.round(t.watch_seconds))} s watched`)}
+      ${card('Average bitrate', fmtKbps(t.avg_bitrate_kbps))}
+      ${card('Error rate', fmtPct(t.error_rate), `${fmtN(t.sessions_with_errors)} sessions with errors`)}
+    </div>
+    ${daily ? '<p class="muted">This window reaches past raw retention: figures come from daily aggregates.</p>' : ''}
+    <div class="charts">
+      ${lineChart('Sessions', ts.groups, g => g.sessions, fmtN)}
+      ${lineChart('Startup time, average', ts.groups, g => g.avg_startup_ms, fmtMs)}
+      ${lineChart('Startup time, p95', ts.groups, g => g.p95_startup_ms, fmtMs)}
+      ${lineChart('Rebuffer ratio', ts.groups, g => g.rebuffer_ratio, fmtPct)}
+    </div>
+    ${parts.map((p, i) => breakdownTable(dims[i], p.groups, p.truncated)).join('')}`;
+}
+
+async function loadAnalytics() {
+  if (!Object.keys(assetPaths).length) await loadAssets().catch(() => {});
+  const days = Number($('#an-days').value);
+  const dims = ['asset', 'device', 'country', 'cdn', 'os', 'browser'];
+  try {
+    await renderQoe($('#an-body'), { days, device: $('#an-device').value, country: $('#an-country').value.trim().toUpperCase(), cdn: $('#an-cdn').value.trim() }, dims);
+  } catch (e) { $('#an-body').innerHTML = `<p style="color:var(--bad)">${esc(e.message)}</p>`; }
+}
+
+async function exportRows() {
+  const days = Math.min(Number($('#an-days').value), 31);
+  const to = new Date(Date.now() + 60000), from = new Date(to - days * 86400000);
+  const table = $('#ex-table').value, format = $('#ex-format').value;
+  $('#ex-status').textContent = 'Exporting…';
+  try {
+    const r = await fetch('/v1/analytics/export?' + qs({ table, format, from: from.toISOString(), to: to.toISOString() }), { headers: { authorization: 'Bearer ' + token } });
+    if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error(b.detail || b.title || ('HTTP ' + r.status)); }
+    const blob = await r.blob();
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = `tessera-${table}.${format}`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    $('#ex-status').textContent = `Downloaded ${(blob.size / 1e6).toFixed(2)} MB.`;
+  } catch (e) { $('#ex-status').textContent = e.message; }
 }
 
 // Connections

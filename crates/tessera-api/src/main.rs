@@ -185,10 +185,16 @@ fn load_secrets_file() -> anyhow::Result<()> {
         "TESSERA_D3_ENDPOINT",
         "TESSERA_D3_ACCESS_KEY_ID",
         "TESSERA_D3_SECRET_ACCESS_KEY",
+        "TESSERA_RELAY_URL",
+        "TESSERA_RELAY_KEY",
         "TESSERA_STRIPE_SECRET_KEY",
         "TESSERA_STRIPE_WEBHOOK_SECRET",
         "TESSERA_STRIPE_PRICE_PRO",
         "TESSERA_STRIPE_API",
+        "TESSERA_CLICKHOUSE_URL",
+        "TESSERA_CLICKHOUSE_DATABASE",
+        "TESSERA_CLICKHOUSE_USER",
+        "TESSERA_CLICKHOUSE_PASSWORD",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -315,6 +321,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 google,
                 d3: tessera_connector::d3::D3::from_env()?,
                 stripe: tessera_api::billing::StripeConfig::from_env(),
+                analytics: match tessera_analytics::ClickHouse::from_env()? {
+                    Some(ch) => {
+                        let a = tessera_analytics::Analytics::start(ch, Default::default()).await?;
+                        tracing::info!(clickhouse = ?a.ch, "QoE analytics on ClickHouse");
+                        Some(std::sync::Arc::new(a))
+                    }
+                    None => None,
+                },
                 ..Default::default()
             };
             if dev {
@@ -334,6 +348,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     tracing::info!(revisions = n, "resumed revisions left in flight");
                 }
             }
+            let analytics = config.analytics.clone();
             let state = AppState::new(db, keys, config, orchestrator);
             let resumed = tessera_api::resume_verifications(&state).await?;
             if resumed > 0 {
@@ -368,6 +383,11 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     let _ = tokio::signal::ctrl_c().await;
                 })
                 .await?;
+            if let Some(a) = &analytics
+                && let Err(e) = a.flush().await
+            {
+                tracing::warn!(error = %e, "QoE rows lost at shutdown");
+            }
         }
         Cmd::Admin(AdminCmd::GenMasterKey { save }) => {
             let key = MasterKey::generate_base64();

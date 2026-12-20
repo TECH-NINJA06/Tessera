@@ -44,6 +44,12 @@ pub struct CreateAsset {
     /// Lazy and archive: demote rungs built on demand once idle this many days.
     #[serde(default)]
     pub demote_after_days: Option<i32>,
+    /// Codec families: `h264` (always, the fallback) and opt-in `av1`.
+    #[serde(default)]
+    pub codecs: Option<Vec<String>>,
+    /// Speech-recognition captions (spec: "Whisper captions, opt-in").
+    #[serde(default)]
+    pub auto_captions: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,7 +77,21 @@ pub fn normalize_source_path(p: &str) -> Result<String, String> {
 }
 
 pub(crate) fn ladder_spec(rungs: Option<&[String]>) -> Result<Value, FieldError> {
-    let names: Vec<String> = match rungs {
+    ladder_spec_with(rungs, None, false)
+}
+
+/// The ladder spec stored on a revision. `codecs` adds a family's twin of every
+/// H.264 rung (`av1_720p` for `720p`); H.264 is always kept as the fallback.
+pub(crate) fn ladder_spec_with(rungs: Option<&[String]>, codecs: Option<&[String]>, auto_captions: bool) -> Result<Value, FieldError> {
+    let mut families = vec![ladder::VideoCodec::H264];
+    for c in codecs.unwrap_or_default() {
+        match ladder::VideoCodec::parse(c) {
+            Some(f) if !families.contains(&f) => families.push(f),
+            Some(_) => {}
+            None => return Err(FieldError::new("codecs", format!("unknown codec {c:?}; use h264 or av1"))),
+        }
+    }
+    let mut names: Vec<String> = match rungs {
         None => ladder::default_ladder()
             .into_iter()
             .filter(|r| !r.opt_in)
@@ -86,15 +106,26 @@ pub(crate) fn ladder_spec(rungs: Option<&[String]>) -> Result<Value, FieldError>
                     return Err(FieldError::new("rungs", format!("unknown rung {n:?}")));
                 }
             }
-            let mut v = list.to_vec();
-            v.sort_by_key(|n| ladder::by_name(n).map(|r| r.height).unwrap_or(0));
-            v.dedup();
-            v
+            list.to_vec()
         }
     };
+    for n in &names {
+        let fam = ladder::codec_of(n);
+        if !families.contains(&fam) {
+            families.push(fam);
+        }
+    }
+    for n in names.clone() {
+        let base = ladder::split_name(&n).1;
+        names.extend(families.iter().map(|f| ladder::rung_name(*f, base)));
+    }
+    names.sort_by_key(|n| ladder::by_name(n).map(|r| (r.height, r.codec == ladder::VideoCodec::Av1)).unwrap_or_default());
+    names.dedup();
     Ok(json!({
         "rungs": names,
         "codec": "h264",
+        "codecs": families.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+        "auto_captions": auto_captions,
         "preset": "faster",
         "fast_start": {"rung": "360p", "preset": "veryfast"},
     }))
@@ -105,6 +136,8 @@ fn revision_view(r: &RevisionRow, jobs: Option<&[jobs::JobRow]>) -> Value {
         "id": r.id,
         "state": r.state,
         "rungs_requested": r.ladder_spec.0["rungs"],
+        "codecs": r.ladder_spec.0.get("codecs").cloned().unwrap_or_else(|| json!(["h264"])),
+        "auto_captions": r.ladder_spec.0["auto_captions"].as_bool().unwrap_or(false),
         "rungs_materialized": r.rungs_materialized,
         "commit_generation": r.commit_generation,
         "error": r.error.as_ref().map(|e| &e.0),
@@ -208,7 +241,7 @@ pub async fn create(
             errs.push(FieldError::new("demote_after_days", "applies to lazy and archive assets only"));
         }
     }
-    let spec = ladder_spec(req.rungs.as_deref()).unwrap_or_else(|e| {
+    let spec = ladder_spec_with(req.rungs.as_deref(), req.codecs.as_deref(), req.auto_captions.unwrap_or(false)).unwrap_or_else(|e| {
         errs.push(e);
         Value::Null
     });
@@ -288,9 +321,20 @@ pub async fn register(
     if conn.provider != Provider::Gdrive.as_str() && by_id {
         return Err(invalid("drive_file_id", "only for gdrive connections"));
     }
-    // A Tier B source is read once: every rung is made from that one read.
-    if tier == Tier::B && policy.is_some_and(|p| p != StoragePolicy::Eager) {
-        return Err(invalid("storage_policy", "a Tier B (drive) source is read once, so its rungs are all made at ingest: only eager"));
+    // Tier C: `<root>/<path>` on the agent's machine, stored as `agent:<root>/<path>`.
+    let agent_path;
+    let path = if conn.provider == Provider::Agent.as_str() {
+        agent_path = format!("{}{}", tessera_connector::agent::ID_PREFIX, path.strip_prefix(tessera_connector::agent::ID_PREFIX).unwrap_or(path));
+        if tessera_connector::agent::source_path(&agent_path).is_none() {
+            return Err(invalid("path", "agent sources are <root name>/<path inside it>, with no empty, \".\" or \"..\" segments"));
+        }
+        agent_path.as_str()
+    } else {
+        path
+    };
+    // A Tier B or agent source is read once: every rung is made from that one read.
+    if tessera_core::model::read_once(&conn.provider, &conn.tier) && policy.is_some_and(|p| p != StoragePolicy::Eager) {
+        return Err(invalid("storage_policy", "a Tier B (drive) or agent source is read once, so its rungs are all made at ingest: only eager"));
     }
     let policy = policy.unwrap_or_else(|| StoragePolicy::default_for(tier));
     let (asset_id, revision_id) = (ids::new_id(), ids::new_id());
@@ -429,8 +473,8 @@ pub async fn add_rungs(
     let tenant = auth.tenant_id;
     let id = path_id(&id, "asset")?;
     engine(&state)?;
-    if req.rungs.is_empty() || req.rungs.len() > 7 {
-        return Err(Problem::invalid("rungs.invalid", vec![FieldError::new("rungs", "name 1-7 rungs")]));
+    if req.rungs.is_empty() || req.rungs.len() > 14 {
+        return Err(Problem::invalid("rungs.invalid", vec![FieldError::new("rungs", "name 1-14 rungs")]));
     }
     if let Some(bad) = req.rungs.iter().find(|r| ladder::by_name(r).is_none()) {
         return Err(Problem::invalid("rungs.invalid", vec![FieldError::new("rungs", format!("unknown rung {bad:?}"))]));
@@ -453,7 +497,7 @@ pub async fn add_rungs(
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let conn = connections::get(&mut tx, tenant, asset.connection_id).await?;
     tx.commit().await?;
-    if conn.is_some_and(|c| c.tier == Tier::B.as_str()) {
+    if conn.is_some_and(|c| tessera_core::model::read_once(&c.provider, &c.tier)) {
         return Err(Problem::new(StatusCode::CONFLICT, "rungs.read_once", "Source is read once")
             .detail("a Tier B (drive) source is read once at ingest; its rungs cannot be added later. Re-register the file to change the ladder"));
     }
@@ -561,5 +605,12 @@ mod tests {
         assert_eq!(custom["rungs"], json!(["240p", "720p"]));
         assert!(ladder_spec(Some(&["999p".into()])).is_err());
         assert!(ladder_spec(Some(&[])).is_err());
+        let av1 = ladder_spec_with(Some(&["720p".into(), "360p".into()]), Some(&["av1".into()]), true).unwrap();
+        assert_eq!(av1["rungs"], json!(["360p", "av1_360p", "720p", "av1_720p"]));
+        assert_eq!((av1["codecs"].clone(), av1["auto_captions"].clone()), (json!(["h264", "av1"]), json!(true)));
+        // An AV1 rung named directly brings its H.264 fallback.
+        let named = ladder_spec_with(Some(&["av1_480p".into()]), None, false).unwrap();
+        assert_eq!(named["rungs"], json!(["480p", "av1_480p"]));
+        assert!(ladder_spec_with(None, Some(&["hevc".into()]), false).is_err());
     }
 }

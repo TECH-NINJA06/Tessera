@@ -47,4 +47,13 @@ try {
 } catch {}
 if (tamperedOk) throw new Error("a tampered webhook verified");
 
+const views = await tessera.analytics.views({ asset_id: asset.id });
+if (typeof views.views?.sessions !== "number") throw new Error(`views: ${JSON.stringify(views)}`);
+try {
+  const rows = await tessera.analytics.export({ table: "sessions", format: "csv" });
+  if (!new TextDecoder().decode(rows).startsWith('"asset_id"')) throw new Error("export: no CSV header");
+} catch (e: any) {
+  if (e.code !== "analytics.unavailable") throw e; // no ClickHouse behind this API
+}
+
 console.log(`OK typescript asset=${asset.id} rungs=${JSON.stringify(asset.rungs_materialized)}`);

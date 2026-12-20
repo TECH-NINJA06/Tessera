@@ -135,6 +135,30 @@ export class Tessera {
 
   usage = (query = "") => this.request("GET", `/v1/usage${query}`);
   views = (query = "") => this.request("GET", `/v1/analytics/views${query}`);
+
+  analytics = {
+    /** QoE totals and breakdowns: `{asset_id, from, to, device, country, cdn, group_by, source, limit}`. */
+    views: (params: Obj = {}) => this.request("GET", `/v1/analytics/views${query(params)}`),
+    /**
+     * Raw rows for your warehouse: `{table: "sessions" | "beacons" | "cmcd", format: "ndjson" | "csv" | "parquet", from, to, asset_id}`.
+     * Returns the file's bytes (at most 31 days per call).
+     */
+    export: async (params: Obj = {}): Promise<Uint8Array> => {
+      const r = await this.fetchImpl(`${this.baseUrl}/v1/analytics/export${query(params)}`, {
+        headers: { authorization: `Bearer ${this.apiKey}` },
+      });
+      if (!r.ok) throw new TesseraError(r.status, await r.json().catch(() => ({})));
+      return new Uint8Array(await r.arrayBuffer());
+    },
+  };
+}
+
+/** `?k=v&…` from the defined values of `params` (empty when none). */
+function query(params: Obj): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) q.set(k, String(v));
+  const s = q.toString();
+  return s ? `?${s}` : "";
 }
 
 function sleep(ms: number) {

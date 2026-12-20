@@ -107,6 +107,19 @@ pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> 
     );
     drop(dek);
     match opened {
+        // Tier C through the agent, before write-back (Phase 3 week 28): sources come
+        // through the agent and every output goes to D3 alone, at the same keys a
+        // Tier B mirror uses, so delivery is the same as for Tier B.
+        Ok((c, _)) if c.agent().is_some() => match deps.d3.as_ref() {
+            Some(d3) => Ok(Loaded {
+                conn: Arc::new(c.with_output_store(&d3.conn)),
+                root: tessera_connector::d3::D3::tenant_root(t),
+                rev,
+                asset,
+                mirror: None,
+            }),
+            None => Err(fatal(deps, job, "d3.not_configured", "Tier C (agent) assets need D3 for their renditions".into()).await),
+        },
         Ok((c, _)) => {
             let mirror = deps.d3.as_ref().filter(|_| c.tier() == tessera_connector::Tier::B).map(|d3| Mirror {
                 conn: d3.conn.clone(),
@@ -362,6 +375,7 @@ pub async fn probe(
             )
             .await);
         }
+        Err(e @ ConnectorError::AgentOffline(_)) => return Err(crate::d1::classify(e)),
         Err(e) => return Err(retry(e)),
     };
     let source_version = source_version(&conn, &asset.source_path, &meta).await?;

@@ -17,6 +17,7 @@ import hmac
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from typing import Any, Iterable, Mapping, Optional
@@ -199,6 +200,34 @@ class Tessera:
 
     def views(self, query: str = "") -> dict:
         return self.request("GET", "/v1/analytics/views" + query)
+
+    def analytics_views(self, **params: Any) -> dict:
+        """QoE totals and breakdowns: asset_id, from_, to, device, country, cdn, group_by, source, limit."""
+        return self.request("GET", "/v1/analytics/views" + _query(params))
+
+    def analytics_export(self, table: str = "sessions", format: str = "ndjson", **params: Any) -> bytes:
+        """Raw rows for your warehouse (sessions, beacons or cmcd as ndjson, csv or
+        parquet; from_, to, asset_id; at most 31 days per call): the file's bytes."""
+        req = urllib.request.Request(
+            self.base_url + "/v1/analytics/export" + _query({"table": table, "format": format, **params}),
+            headers={"authorization": f"Bearer {self.api_key}", "user-agent": "tessera-python/0.1"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            text = e.read().decode()
+            try:
+                problem = json.loads(text) if text else {}
+            except ValueError:
+                problem = {"detail": text}
+            raise TesseraError(e.code, problem) from None
+
+
+def _query(params: Mapping[str, Any]) -> str:
+    """``?k=v&…`` from the non-None values; ``from_`` is sent as ``from``."""
+    q = {k.rstrip("_"): str(v) for k, v in params.items() if v is not None}
+    return "?" + urllib.parse.urlencode(q) if q else ""
 
 
 def _b64url(b: bytes) -> str:

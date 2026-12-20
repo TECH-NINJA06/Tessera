@@ -1,7 +1,50 @@
 //! Default ladder (spec: "Default ladder (H.264, AAC)"). Bitrates are caps for
 //! capped-CRF encoding.
+//!
+//! The opt-in AV1 ladder (spec: "An AV1 (SVT-AV1) ladder is opt-in for tenants with
+//! mostly modern devices; the player falls back to H.264") mirrors the H.264 rungs
+//! as `av1_<rung>` (`av1_720p`) at [`AV1_CAP_PERCENT`] of the H.264 cap. H.264 stays
+//! the fallback: an AV1 rung never replaces its H.264 twin.
 
 use serde::{Deserialize, Serialize};
+
+/// A ladder's video codec family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Av1,
+}
+
+impl VideoCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "h264",
+            VideoCodec::Av1 => "av1",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<VideoCodec> {
+        match s {
+            "h264" => Some(VideoCodec::H264),
+            "av1" => Some(VideoCodec::Av1),
+            _ => None,
+        }
+    }
+
+    /// The rung name prefix of this family (`""` for H.264).
+    pub fn prefix(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "",
+            VideoCodec::Av1 => "av1_",
+        }
+    }
+}
+
+/// AV1 caps as a share of the H.264 caps: AV1 reaches H.264's quality at roughly
+/// 60% of the bits on typical content.
+pub const AV1_CAP_PERCENT: u32 = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rung {
@@ -12,6 +55,8 @@ pub struct Rung {
     pub video_cap_kbps: u32,
     /// 1440p and 2160p are opt-in.
     pub opt_in: bool,
+    #[serde(default)]
+    pub codec: VideoCodec,
 }
 
 fn rung(name: &str, width: u32, height: u32, cap: u32, opt_in: bool) -> Rung {
@@ -21,6 +66,7 @@ fn rung(name: &str, width: u32, height: u32, cap: u32, opt_in: bool) -> Rung {
         height,
         video_cap_kbps: cap,
         opt_in,
+        codec: VideoCodec::H264,
     }
 }
 
@@ -36,8 +82,34 @@ pub fn default_ladder() -> Vec<Rung> {
     ]
 }
 
+/// A rung by name: `720p` (H.264) or `av1_720p`.
 pub fn by_name(name: &str) -> Option<Rung> {
-    default_ladder().into_iter().find(|r| r.name == name)
+    let (codec, base) = split_name(name);
+    let mut r = default_ladder().into_iter().find(|r| r.name == base)?;
+    if codec == VideoCodec::Av1 {
+        r.name = name.into();
+        r.video_cap_kbps = r.video_cap_kbps * AV1_CAP_PERCENT / 100;
+        r.codec = codec;
+    }
+    Some(r)
+}
+
+/// `av1_720p` -> (AV1, `720p`); `720p` -> (H.264, `720p`).
+pub fn split_name(name: &str) -> (VideoCodec, &str) {
+    match name.strip_prefix(VideoCodec::Av1.prefix()) {
+        Some(base) => (VideoCodec::Av1, base),
+        None => (VideoCodec::H264, name),
+    }
+}
+
+/// The codec family a rung name belongs to.
+pub fn codec_of(name: &str) -> VideoCodec {
+    split_name(name).0
+}
+
+/// The rung named `base` in family `codec`.
+pub fn rung_name(codec: VideoCodec, base: &str) -> String {
+    format!("{}{base}", codec.prefix())
 }
 
 fn even(x: f64) -> u32 {
@@ -83,6 +155,16 @@ mod tests {
             output_size(&by_name("360p").unwrap(), 1024, 576),
             Some((640, 360))
         );
+    }
+
+    #[test]
+    fn av1_rungs_mirror_h264() {
+        let r = by_name("av1_720p").unwrap();
+        assert_eq!((r.codec, r.width, r.height, r.video_cap_kbps), (VideoCodec::Av1, 1280, 720, 1800));
+        assert_eq!(split_name("av1_720p"), (VideoCodec::Av1, "720p"));
+        assert_eq!(codec_of("1080p"), VideoCodec::H264);
+        assert_eq!(rung_name(VideoCodec::Av1, "360p"), "av1_360p");
+        assert!(by_name("av1_999p").is_none() && by_name("av1_").is_none());
     }
 
     #[test]

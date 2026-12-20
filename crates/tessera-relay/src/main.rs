@@ -1,0 +1,80 @@
+//! `tessera-relay`: a regional relay. Accepts local agents' QUIC tunnels on UDP and
+//! serves Tessera's workers on an internal HTTP port (keep it on a private network).
+//!
+//! ```text
+//! TESSERA_DATABASE_URL=postgres://tessera_app@db/tessera TESSERA_RELAY_KEY=... \
+//! tessera-relay --listen 0.0.0.0:4433 --http 10.0.0.5:7400 --cert relay.pem --key relay.key
+//! ```
+//!
+//! Workers and the API reach it with `TESSERA_RELAY_URL=http://10.0.0.5:7400` and the
+//! same `TESSERA_RELAY_KEY`. Agents pin the certificate fingerprint printed at start,
+//! or trust its CA.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use tessera_agent::tls::{fingerprint, load_certs, load_key, server_config};
+use tessera_core::SecretString;
+use tessera_relay::{DbDirectory, Relay, RelayConfig};
+
+#[derive(Parser, Debug)]
+#[command(name = "tessera-relay", version, about = "Tessera regional relay for local agents (Tier C)")]
+struct Args {
+    /// UDP address agents dial (QUIC).
+    #[arg(long, env = "TESSERA_RELAY_LISTEN", default_value = "0.0.0.0:4433")]
+    listen: SocketAddr,
+    /// TCP address of the internal HTTP API for workers.
+    #[arg(long, env = "TESSERA_RELAY_HTTP", default_value = "127.0.0.1:7400")]
+    http: SocketAddr,
+    /// PEM certificate chain the relay presents to agents.
+    #[arg(long, env = "TESSERA_RELAY_CERT")]
+    cert: PathBuf,
+    /// PEM private key of that certificate.
+    #[arg(long = "key", env = "TESSERA_RELAY_TLS_KEY")]
+    tls_key: PathBuf,
+    /// Name of this relay (its region), recorded with each agent session.
+    #[arg(long, env = "TESSERA_RELAY_NAME", default_value = "local")]
+    name: String,
+    /// Heartbeat period asked of agents, in seconds.
+    #[arg(long, env = "TESSERA_RELAY_HEARTBEAT_S", default_value_t = 15)]
+    heartbeat_s: u64,
+    /// D0 (as `tessera_app`).
+    #[arg(long, env = "TESSERA_DATABASE_URL", hide_env_values = true)]
+    database_url: String,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+    let a = Args::parse();
+    let key = std::env::var("TESSERA_RELAY_KEY")
+        .ok()
+        .filter(|k| k.len() >= 32)
+        .ok_or_else(|| anyhow::anyhow!("set TESSERA_RELAY_KEY (32+ characters)"))?;
+    let chain = load_certs(&a.cert)?;
+    tracing::info!(pin_sha256 = %fingerprint(&chain[0]), "relay certificate");
+    let db = tessera_db::Db::connect(&a.database_url, 8).await?;
+    let relay = Relay::bind(
+        RelayConfig {
+            listen: a.listen,
+            tls: server_config(chain, load_key(&a.tls_key)?)?,
+            name: a.name,
+            heartbeat: Duration::from_secs(a.heartbeat_s.max(1)),
+            key: SecretString::new(key),
+        },
+        Arc::new(DbDirectory { db }),
+    )?;
+    tracing::info!(quic = %relay.quic_addr(), http = %a.http, "relay listening");
+    let listener = tokio::net::TcpListener::bind(a.http).await?;
+    axum::serve(listener, tessera_relay::http::router(relay))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}

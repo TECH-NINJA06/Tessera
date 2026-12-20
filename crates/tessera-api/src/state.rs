@@ -38,6 +38,9 @@ pub struct ApiConfig {
     pub d3: Option<tessera_connector::d3::D3>,
     /// Stripe (test mode during the beta); `None`: billing endpoints answer 503.
     pub stripe: Option<crate::billing::StripeConfig>,
+    /// Viewer QoE store (ClickHouse); `None`: beacons go to Postgres (`qoe_beacons`)
+    /// and CMCD request logs are not kept.
+    pub analytics: Option<Arc<tessera_analytics::Analytics>>,
 }
 
 /// Tessera's Google OAuth client and Picker settings.
@@ -91,6 +94,7 @@ impl Default for ApiConfig {
             google: None,
             d3: None,
             stripe: None,
+            analytics: None,
         }
     }
 }

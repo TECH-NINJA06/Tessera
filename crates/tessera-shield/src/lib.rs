@@ -16,6 +16,7 @@ pub mod budget;
 pub mod cache;
 pub mod node;
 pub mod origin;
+pub mod qoe;
 pub mod ring;
 pub mod shield;
 

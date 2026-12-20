@@ -128,6 +128,35 @@ pub async fn run_ffprobe(
     )))
 }
 
+/// EC-M08: whether the video stream carries CEA-608/708 captions (A53 side data).
+/// ffprobe reports `closed_captions` only when it decoded frames while probing,
+/// which it skips for MP4, so this decodes the first `seconds` of video and looks
+/// for caption side data. Broadcast captions ride on every frame (null pairs
+/// between captions), so a few seconds suffice.
+pub async fn has_closed_captions(cmd: &ProbeCommand, input: &str, demuxer: &str, seconds: u32) -> bool {
+    let mut a: Vec<String> = ["-v", "error", "-hide_banner", "-protocol_whitelist", PROTOCOL_WHITELIST, "-format_whitelist", DEMUXER_WHITELIST]
+        .map(String::from)
+        .to_vec();
+    a.extend(cmd.input_options.iter().cloned());
+    if !demuxer.is_empty() {
+        a.extend(["-f".into(), demuxer.into()]);
+    }
+    a.extend(
+        ["-read_intervals", &format!("%+{seconds}"), "-select_streams", "v:0", "-show_entries", "frame_side_data=side_data_type", "-of", "csv=p=0", "-i", input]
+            .map(String::from),
+    );
+    let run = tokio::process::Command::new(&cmd.ffprobe)
+        .args(&a)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(cmd.timeout, run).await {
+        Ok(Ok(out)) => String::from_utf8_lossy(&out.stdout).contains("Closed Captions"),
+        _ => false,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {

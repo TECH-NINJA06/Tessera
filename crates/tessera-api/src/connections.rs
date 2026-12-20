@@ -4,6 +4,11 @@
 //! stores the connection as `verifying` and returns 201 at once; the conformance
 //! check runs in the background and moves it to `active` or `failed`. Poll
 //! `GET /v1/connections/{id}`.
+//!
+//! `provider: "agent"` (Tier C, a NAS or disk behind NAT) has no credentials: the
+//! response carries a one-time `enrollment_token` for the local agent (D0 keeps only
+//! its SHA-256), and every view of the connection shows the agent's presence as the
+//! relay records it (`agent: {online, last_seen, agent_version, ...}`).
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -88,12 +93,83 @@ pub async fn create(
     auth: AuthContext,
     ApiJson(req): ApiJson<CreateConnection>,
 ) -> Result<impl IntoResponse, Problem> {
-    let row = create_connection(&state, auth.tenant_id, req).await?;
-    Ok((StatusCode::CREATED, location(row.id), Json(view(&row))))
+    let (row, token) = create_connection_full(&state, auth.tenant_id, req).await?;
+    let mut v = with_agents(&state, auth.tenant_id, vec![view(&row)]).await?.remove(0);
+    if let Some(t) = token {
+        v["enrollment_token"] = json!(t.expose());
+    }
+    Ok((StatusCode::CREATED, location(row.id), Json(v)))
+}
+
+/// A Tier C connection is online when the relay saw its agent recently (a relay that
+/// died cannot mark its agents offline; three missed heartbeats can).
+const AGENT_STALE: time::Duration = time::Duration::seconds(90);
+
+/// Add `agent` (presence) to the views of agent connections.
+async fn with_agents(state: &AppState, tenant: Uuid, mut views: Vec<Value>) -> Result<Vec<Value>, Problem> {
+    let ids: Vec<Uuid> = views
+        .iter()
+        .filter(|v| v["provider"] == Provider::Agent.as_str())
+        .filter_map(|v| v["id"].as_str()?.parse().ok())
+        .collect();
+    if ids.is_empty() {
+        return Ok(views);
+    }
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let rows = tessera_db::agents::list(&mut tx, tenant, &ids).await?;
+    tx.commit().await?;
+    let now = time::OffsetDateTime::now_utc();
+    for v in &mut views {
+        if let Some(a) = rows.iter().find(|a| v["id"] == a.connection_id.to_string()) {
+            v["agent"] = json!({
+                "online": a.online && a.last_seen.is_some_and(|t| now - t < AGENT_STALE),
+                "last_seen": a.last_seen.map(ts),
+                "connected_at": a.connected_at.map(ts),
+                "agent_version": a.agent_version,
+                "os": a.os,
+                "relay": a.relay,
+                "roots": a.roots.as_ref().map(|r| &r.0),
+                "token_created_at": ts(a.token_created_at),
+            });
+        }
+    }
+    Ok(views)
+}
+
+/// `POST /v1/connections/{id}/agent-token`: a new enrollment token for an agent
+/// connection. The old one stops working at once; a session using it ends at its
+/// next heartbeat.
+pub async fn rotate_agent_token(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, Problem> {
+    let tenant = auth.tenant_id;
+    let row = load(&state, tenant, &id).await?;
+    if row.provider != Provider::Agent.as_str() {
+        return Err(Problem::new(StatusCode::CONFLICT, "connection.not_agent", "Not an agent connection")
+            .detail("only agent (Tier C) connections have enrollment tokens"));
+    }
+    let token = ids::new_agent_token();
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    tessera_db::agents::set_token(&mut tx, tenant, row.id, &ids::agent_token_sha256(token.expose())).await?;
+    tx.commit().await?;
+    let mut v = with_agents(&state, tenant, vec![view(&row)]).await?.remove(0);
+    v["enrollment_token"] = json!(token.expose());
+    Ok(Json(v))
 }
 
 /// Validate, seal and store a connection, and start its conformance check.
-pub async fn create_connection(state: &AppState, tenant: Uuid, mut req: CreateConnection) -> Result<ConnectionRow, Problem> {
+pub async fn create_connection(state: &AppState, tenant: Uuid, req: CreateConnection) -> Result<ConnectionRow, Problem> {
+    Ok(create_connection_full(state, tenant, req).await?.0)
+}
+
+/// [`create_connection`], plus the one-time enrollment token of an agent connection.
+pub async fn create_connection_full(
+    state: &AppState,
+    tenant: Uuid,
+    mut req: CreateConnection,
+) -> Result<(ConnectionRow, Option<tessera_core::SecretString>), Problem> {
     let mut errs = vec![];
     // Drive without the customer's own OAuth client: Tessera's client (default mode).
     let tessera_client = state.config.google.as_ref().map(|g| g.client_id.clone());
@@ -187,9 +263,13 @@ pub async fn create_connection(state: &AppState, tenant: Uuid, mut req: CreateCo
             e.into()
         }
     })?;
+    let token = (req.provider == Provider::Agent).then(ids::new_agent_token);
+    if let Some(t) = &token {
+        tessera_db::agents::set_token(&mut tx, tenant, id, &ids::agent_token_sha256(t.expose())).await?;
+    }
     tx.commit().await?;
     verify::spawn(state.clone(), tenant, id, verification_id, KitProfile::Connect);
-    Ok(row)
+    Ok((row, token))
 }
 
 pub async fn list(
@@ -206,7 +286,7 @@ pub async fn list(
         .then(|| rows.last().map(|r| r.id.to_string()))
         .flatten();
     Ok(Json(json!({
-        "data": rows.iter().map(view).collect::<Vec<_>>(),
+        "data": with_agents(&state, auth.tenant_id, rows.iter().map(view).collect()).await?,
         "next_cursor": next,
     })))
 }
@@ -226,7 +306,8 @@ pub async fn get(
     auth: AuthContext,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, Problem> {
-    Ok(Json(view(&load(&state, auth.tenant_id, &id).await?)))
+    let row = load(&state, auth.tenant_id, &id).await?;
+    Ok(Json(with_agents(&state, auth.tenant_id, vec![view(&row)]).await?.remove(0)))
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -29,3 +29,29 @@ assert.equal(q.failed("network"), "error");
 assert.equal(q.beacon("error").error, "network");
 assert.equal(new QoeTracker("x").waiting(), null, "no rebuffer before startup");
 console.log("player QoE tests passed");
+
+// Week 29: codec families and the H.264 fallback.
+import { codecFamily, parseMasterVariants, selectVariants, DecodeHealth } from "./tessera-player.js";
+
+const master = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=450000,AVERAGE-BANDWIDTH=300000,CODECS="av01.0.01M.08,mp4a.40.2",RESOLUTION=640x360,FRAME-RATE=25.000,AUDIO="128k"
+av1_360p/media.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000,AVERAGE-BANDWIDTH=600000,CODECS="avc1.64001e,mp4a.40.2",RESOLUTION=640x360,FRAME-RATE=25.000,AUDIO="128k"
+360p/media.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=500000,AVERAGE-BANDWIDTH=400000,CODECS="avc1.640015,mp4a.40.2",RESOLUTION=426x240,FRAME-RATE=25.000,AUDIO="64k"
+240p/media.m3u8
+`;
+const variants = parseMasterVariants(master);
+assert.deepEqual(variants.map((v) => [v.uri, codecFamily(v.codecs), v.height]), [["av1_360p/media.m3u8", "av1", 360], ["360p/media.m3u8", "h264", 360], ["240p/media.m3u8", "h264", 240]]);
+const modern = (t) => /avc1|av01|mp4a/.test(t);
+const legacy = (t) => !t.includes("av01"); // a browser without AV1 decode
+assert.equal(selectVariants(variants, modern).family, "av1", "AV1 where it decodes");
+const old = selectVariants(variants, legacy);
+assert.deepEqual([old.family, old.variants.map((v) => v.uri)], ["h264", ["360p/media.m3u8", "240p/media.m3u8"]], "H.264 elsewhere");
+assert.equal(selectVariants(variants, modern, ["av1"]).family, "h264", "EC-M09: the session gave up on AV1");
+assert.equal(selectVariants(variants, () => false).family, null);
+const h = new DecodeHealth(0.1, 120);
+assert.equal(h.sample(0, 0), null);
+assert.equal(h.sample(250, 5), null, "2% dropped is fine");
+assert.equal(h.sample(500, 70), "fallback", "26% dropped is not");
+console.log("player codec tests passed");

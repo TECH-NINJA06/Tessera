@@ -47,4 +47,12 @@ try:
 except WebhookVerificationError:
     pass
 
+views = tessera.analytics_views(asset_id=asset["id"])
+assert isinstance(views["views"]["sessions"], int), views
+try:
+    rows = tessera.analytics_export("sessions", "csv")
+    assert rows.startswith(b'"asset_id"'), rows[:80]
+except TesseraError as e:
+    assert e.code == "analytics.unavailable", e  # no ClickHouse behind this API
+
 print(f"OK python asset={asset['id']} rungs={json.dumps(asset['rungs_materialized'])}")

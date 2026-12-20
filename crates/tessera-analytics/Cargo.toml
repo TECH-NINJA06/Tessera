@@ -1,0 +1,26 @@
+[package]
+name = "tessera-analytics"
+description = "Viewer QoE store on ClickHouse: player beacons and CMCD request logs, batched ingest, retention, queries."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tessera-core.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+time.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+url.workspace = true
+futures.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+serde.workspace = true
+tokio.workspace = true

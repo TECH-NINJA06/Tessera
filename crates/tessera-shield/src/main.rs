@@ -77,6 +77,17 @@ struct Args {
 
 struct ShieldService {
     node: Arc<Node>,
+    /// CMCD request logs (ClickHouse), with the runtime its writer tasks run on.
+    qoe: Option<(tessera_analytics::Analytics, tokio::runtime::Runtime)>,
+}
+
+/// What a request carried for the CMCD log.
+struct CmcdContext {
+    cmcd: tessera_analytics::cmcd::Cmcd,
+    tenant: uuid::Uuid,
+    asset: uuid::Uuid,
+    user_agent: String,
+    country: Option<String>,
 }
 
 #[async_trait]
@@ -91,9 +102,22 @@ impl ProxyHttp for ShieldService {
     }
 
     async fn request_filter(&self, session: &mut Session, _ctx: &mut ()) -> Result<bool> {
-        let (method, path, range, auth, fwd, prefetch) = {
+        let started = std::time::Instant::now();
+        let (method, path, range, auth, fwd, prefetch, cmcd) = {
             let h = session.req_header();
             let get = |n: &str| h.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let header = |n: &str| h.headers.get(n).and_then(|v| v.to_str().ok());
+            let cmcd = self.qoe.as_ref().and_then(|_| {
+                let (tenant, asset) = tessera_shield::qoe::target_of(h.uri.path())?;
+                let q = tessera_shield::qoe::cmcd_query(h.uri.query());
+                Some(CmcdContext {
+                    cmcd: tessera_analytics::cmcd::Cmcd::from_request(q.as_deref(), header)?,
+                    tenant,
+                    asset,
+                    user_agent: get("user-agent").unwrap_or_default(),
+                    country: tessera_analytics::client_info::country_from(header),
+                })
+            });
             (
                 h.method.as_str().to_string(),
                 h.uri.path().to_string(),
@@ -104,6 +128,7 @@ impl ProxyHttp for ShieldService {
                 }),
                 get(FORWARDED_HEADER),
                 get(PREFETCH_HEADER).is_some_and(|v| v == "1"),
+                cmcd,
             )
         };
         let r = self
@@ -117,6 +142,31 @@ impl ProxyHttp for ShieldService {
                 prefetch,
             })
             .await;
+        if let (Some((a, _)), Some(c)) = (&self.qoe, cmcd) {
+            let client = tessera_analytics::client_info::classify(&c.user_agent);
+            let cache = r.headers.iter().find(|(k, _)| *k == "x-shield").map(|(_, v)| v.clone()).unwrap_or_default();
+            let row = tessera_analytics::CmcdRow {
+                tenant_id: c.tenant,
+                asset_id: c.asset,
+                received_at: tessera_analytics::ch_time(time::OffsetDateTime::now_utc()),
+                source: "shield".into(),
+                node: a.node.clone(),
+                region: a.region.clone(),
+                path: path.chars().take(256).collect(),
+                status: r.status,
+                bytes: r.body.len() as u64,
+                duration_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+                cache,
+                device: client.device.into(),
+                os: client.os.into(),
+                browser: client.browser.into(),
+                country: c.country.unwrap_or_default(),
+                retention_days: tessera_analytics::schema::cmcd_retention_days(""),
+                ..Default::default()
+            }
+            .with_cmcd(&c.cmcd);
+            a.cmcd.push(&row);
+        }
         let mut h = ResponseHeader::build(r.status, Some(r.headers.len() + 1))?;
         h.insert_header("content-length", r.body.len().to_string())?;
         for (k, v) in r.headers {
@@ -141,6 +191,10 @@ fn main() -> anyhow::Result<()> {
         "TESSERA_D3_ENDPOINT",
         "TESSERA_D3_ACCESS_KEY_ID",
         "TESSERA_D3_SECRET_ACCESS_KEY",
+        "TESSERA_CLICKHOUSE_URL",
+        "TESSERA_CLICKHOUSE_DATABASE",
+        "TESSERA_CLICKHOUSE_USER",
+        "TESSERA_CLICKHOUSE_PASSWORD",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -216,7 +270,20 @@ fn main() -> anyhow::Result<()> {
     };
     let mut server = Server::new_with_opt_and_conf(None::<Opt>, conf);
     server.bootstrap();
-    let mut svc = http_proxy_service(&server.configuration, ShieldService { node });
+    let qoe = match tessera_analytics::ClickHouse::from_env()? {
+        Some(ch) => {
+            // SAFETY: no other thread reads the environment yet.
+            if std::env::var_os("TESSERA_NODE_ID").is_none() {
+                unsafe { std::env::set_var("TESSERA_NODE_ID", &args.node_id) };
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+            let a = rt.block_on(tessera_analytics::Analytics::start(ch, Default::default()))?;
+            eprintln!("CMCD request logs to ClickHouse ({})", a.ch.database());
+            Some((a, rt))
+        }
+        None => None,
+    };
+    let mut svc = http_proxy_service(&server.configuration, ShieldService { node, qoe });
     svc.add_tcp(&args.listen);
     server.add_service(svc);
     eprintln!(

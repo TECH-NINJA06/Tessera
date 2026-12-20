@@ -18,6 +18,9 @@ path = "src/bin/tessera-e5.rs"
 pingora = { version = "0.9", default-features = false, features = ["proxy"] }
 async-trait = "0.1"
 tessera-rangeproxy = { path = "../tessera-rangeproxy" }
+tessera-analytics = { path = "../tessera-analytics" }
+url.workspace = true
+time.workspace = true
 tessera-connector.workspace = true
 tessera-core.workspace = true
 tessera-db.workspace = true

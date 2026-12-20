@@ -181,7 +181,7 @@ pub fn validate(
         provider,
         Provider::S3 | Provider::R2 | Provider::B2 | Provider::S3Compatible
     );
-    if !matches!(provider, Provider::Fs | Provider::Gdrive) {
+    if !matches!(provider, Provider::Fs | Provider::Gdrive | Provider::Agent) {
         need(o.bucket.as_deref().is_some_and(valid_bucket), "bucket", &mut errs);
         forbid(o.path.is_some(), "path", &mut errs);
     }
@@ -252,6 +252,20 @@ pub fn validate(
             }
             forbid(c.access_key_id.is_some(), "credentials.access_key_id", &mut errs);
             forbid(c.service_account_json.is_some(), "credentials.service_account_json", &mut errs);
+        }
+        Provider::Agent => {
+            // Everything about the source is the agent's: its token is issued by the
+            // API, its folders are configured on the customer's machine.
+            for (present, field) in [
+                (o.bucket.is_some(), "bucket"),
+                (o.path.is_some(), "path"),
+                (o.endpoint.is_some(), "endpoint"),
+                (o.region.is_some(), "region"),
+                (o.account_id.is_some(), "account_id"),
+                (c.kind() != "none", "credentials"),
+            ] {
+                forbid(present, field, &mut errs);
+            }
         }
         Provider::Fs => {
             if !dev_mode {
@@ -428,6 +442,8 @@ pub fn opendal_options(
                 }
             }
         }
+        // Reads go to the agent; nothing is written to it before write-back.
+        Provider::Agent => {}
         Provider::Fs => {
             let root = o.path.as_deref().unwrap_or_default();
             set("root", root);
@@ -494,7 +510,7 @@ pub fn open_sealed(
     let map = opendal_options(provider, &options, &creds);
     // drive.file cannot be narrowed to one folder (it reaches what the app created or
     // the user picked), so Drive has no scope probe.
-    let outside_probe = (with_scope_probe && !matches!(provider, Provider::Fs | Provider::Gdrive)).then(|| {
+    let outside_probe = (with_scope_probe && !matches!(provider, Provider::Fs | Provider::Gdrive | Provider::Agent)).then(|| {
         crate::config::OutsideProbe {
             options: map.clone(),
             path: scope_probe_path(),
@@ -512,6 +528,18 @@ pub fn open_sealed(
         quota: None,
         outside_probe,
     };
+    if provider == Provider::Agent {
+        let agent = crate::agent::AgentClient::from_env(s.id)
+            .ok_or_else(|| OpenError::Invalid("no relay configured for agent connections (TESSERA_RELAY_URL, TESSERA_RELAY_KEY)".into()))?;
+        // A placeholder store that `Connection::writable` keeps unused.
+        let placeholder = opendal::Operator::via_iter("memory", std::iter::empty::<(String, String)>()).map_err(|e| OpenError::Invalid(e.to_string()))?;
+        let conn = crate::Connection::from_operator(s.id.to_string(), config, placeholder).with_agent(agent);
+        // The agent reports the file's MD5: a content token.
+        let mut caps = conn.capabilities();
+        caps.version_token = Some(crate::VersionTokenStrength::Content);
+        conn.set_capabilities(caps);
+        return Ok((conn, creds));
+    }
     let conn = crate::Connection::open(s.id.to_string(), config).map_err(|e| {
         OpenError::Invalid(tessera_core::secret::redact(
             &e.to_string(),
@@ -628,6 +656,14 @@ mod tests {
         assert_eq!(c.redaction_list(), ["1//refresh", "shh"]);
         let back = Credentials::from_sealable(&c.to_sealable()).unwrap();
         assert_eq!(back.client_id.unwrap().expose(), "client.apps.googleusercontent.com");
+    }
+
+    #[test]
+    fn agent_connections_take_no_options() {
+        assert!(validate(Provider::Agent, &ConnectionOptions::default(), &Credentials::default(), false).is_empty());
+        let fields: Vec<_> = validate(Provider::Agent, &opts("my-bucket"), &creds(), false).into_iter().map(|e| e.field).collect();
+        assert_eq!(fields, ["bucket", "region", "credentials"]);
+        assert!(opendal_options(Provider::Agent, &ConnectionOptions::default(), &Credentials::default()).is_empty());
     }
 
     #[test]

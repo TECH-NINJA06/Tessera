@@ -37,8 +37,8 @@ pub struct Pending {
     pub policy: StoragePolicy,
     /// Buildable rungs not materialized, shortest first.
     pub rungs: Vec<String>,
-    /// The tallest rung materialized.
-    pub top: Option<String>,
+    /// The tallest rung materialized in each codec family (H.264, AV1).
+    pub tops: Vec<String>,
 }
 
 fn height(rung: &str) -> u32 {
@@ -76,7 +76,12 @@ pub fn pending(asset: &AssetRow, rev: &RevisionRow) -> Option<Pending> {
         revision: rev.id,
         policy: asset.storage_policy.parse().unwrap_or(StoragePolicy::Eager),
         rungs,
-        top: rev.rungs_materialized.iter().max_by_key(|r| height(r)).cloned(),
+        tops: [ladder::VideoCodec::H264, ladder::VideoCodec::Av1]
+            .into_iter()
+            .filter_map(|f| {
+                rev.rungs_materialized.iter().filter(|r| ladder::codec_of(r) == f).max_by_key(|r| height(r)).cloned()
+            })
+            .collect(),
     })
 }
 
@@ -184,9 +189,13 @@ pub fn on_rung_played(state: &AppState, tenant: Uuid, revision: Uuid, rung: &str
             let mut tx = state.db.tenant_tx(tenant).await?;
             demand::played(&mut tx, tenant, revision, &rung).await?;
             let above: Vec<String> = match &p {
-                Some(p) if p.policy == StoragePolicy::Lazy && p.top.as_deref() == Some(rung.as_str()) => {
-                    p.rungs.iter().filter(|r| height(r) > height(&rung)).cloned().collect()
-                }
+                // Within the rung's codec family: AV1 rungs are not "above" H.264 ones.
+                Some(p) if p.policy == StoragePolicy::Lazy && p.tops.contains(&rung) => p
+                    .rungs
+                    .iter()
+                    .filter(|r| ladder::codec_of(r) == ladder::codec_of(&rung) && height(r) > height(&rung))
+                    .cloned()
+                    .collect(),
                 _ => vec![],
             };
             if !above.is_empty() {
@@ -223,6 +232,7 @@ mod tests {
     fn rung_paths() {
         assert_eq!(rung_of("hls/720p/media.m3u8"), Some("720p"));
         assert_eq!(rung_of("cmaf/1080p/seg_00001.m4s"), Some("1080p"));
+        assert_eq!(rung_of("cmaf/av1_720p/chunk_00001.mp4"), Some("av1_720p"));
         assert_eq!(rung_of("cmaf/audio_128k/seg_00001.m4s"), None);
         assert_eq!(rung_of("hls/master.m3u8"), None);
         assert_eq!(rung_of("thumbs/poster.jpg"), None);

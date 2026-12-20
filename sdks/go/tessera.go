@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -195,6 +196,43 @@ func (c *Client) WebhookDeliveries(ctx context.Context, state string) (Object, e
 }
 func (c *Client) Views(ctx context.Context, query string) (Object, error) {
 	return c.Do(ctx, http.MethodGet, "/v1/analytics/views"+query, nil)
+}
+
+// AnalyticsViews returns QoE totals and breakdowns; params: asset_id, from, to,
+// device, country, cdn, group_by, source, limit.
+func (c *Client) AnalyticsViews(ctx context.Context, params url.Values) (Object, error) {
+	return c.Do(ctx, http.MethodGet, "/v1/analytics/views"+encodeQuery(params), nil)
+}
+
+// AnalyticsExport streams raw rows for a warehouse; params: table (sessions,
+// beacons, cmcd), format (ndjson, csv, parquet), from, to, asset_id (at most 31
+// days per call). The caller closes the reader.
+func (c *Client) AnalyticsExport(ctx context.Context, params url.Values) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v1/analytics/export"+encodeQuery(params), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	req.Header.Set("User-Agent", "tessera-go/0.1")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 300 {
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		e := &Error{Status: resp.StatusCode, Code: fmt.Sprintf("http.%d", resp.StatusCode)}
+		_ = json.Unmarshal(raw, e)
+		return nil, e
+	}
+	return resp.Body, nil
+}
+
+func encodeQuery(params url.Values) string {
+	if len(params) == 0 {
+		return ""
+	}
+	return "?" + params.Encode()
 }
 
 var b64url = base64.RawURLEncoding

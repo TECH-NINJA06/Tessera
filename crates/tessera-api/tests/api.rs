@@ -45,8 +45,10 @@ enum Mode {
     Temporal(tessera_workflow::temporal::Starter),
 }
 
+#[derive(Default)]
 struct Tenant {
     token: String,
+    id: uuid::Uuid,
 }
 
 impl Env {
@@ -88,6 +90,17 @@ impl Env {
         google: Option<tessera_api::GoogleConfig>,
         d3: Option<tessera_connector::d3::D3>,
     ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
+        Self::build_config(dev_mode, mode, media, ApiConfig { google, d3, ..Default::default() }).await
+    }
+
+    /// `base` supplies every setting the harness does not fix itself.
+    async fn build_config(
+        dev_mode: bool,
+        mode: Mode,
+        media: MediaConfig,
+        base: ApiConfig,
+    ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
+        let d3 = base.d3.clone();
         let t = TestDb::create().await?;
         let keys_b64 = MasterKey::generate_base64();
         let keys = KeyWrapper::Local(MasterKey::from_base64(&keys_b64).unwrap());
@@ -119,9 +132,7 @@ impl Env {
                 dev_mode,
                 verify_timeout: Duration::from_secs(300),
                 max_concurrent_verifications: 4,
-                google,
-                d3,
-                ..Default::default()
+                ..base
             },
             orchestrator,
         );
@@ -143,6 +154,7 @@ impl Env {
         let c = admin::create_tenant(&self.t.owner, &keys, name).await.unwrap();
         Tenant {
             token: format!("Bearer {}.{}", c.key_id, c.secret.expose()),
+            id: c.tenant_id,
         }
     }
 
@@ -209,9 +221,11 @@ async fn auth_is_required_and_uniform() {
     let t = env.tenant("a").await;
     let wrong = Tenant {
         token: format!("{}x", t.token),
+        ..Default::default()
     };
     let unknown = Tenant {
         token: "Bearer ak_00000000000000000000.secret".into(),
+        ..Default::default()
     };
     for bad in [&wrong, &unknown] {
         let (s, _, v) = env.call(Some(bad), Method::GET, "/v1/connections", None, None).await;
@@ -441,6 +455,7 @@ async fn idempotency_keys_replay_and_refuse_reuse() {
     // The new key works; once revoked it does not.
     let new = Tenant {
         token: format!("Bearer {}", v1["token"].as_str().unwrap()),
+        ..Default::default()
     };
     let (s, _, _) = env.call(Some(&new), Method::GET, "/v1/api-keys", None, None).await;
     assert_eq!(s, StatusCode::OK);
@@ -3838,4 +3853,920 @@ async fn every_endpoint_has_a_tested_example() {
     assert_eq!(names, ["api", "database", "jobs", "webhooks", "watch_folders"], "{status:#}");
     assert_eq!(get("/status").await.0, StatusCode::OK);
     t.cleanup().await;
+}
+
+/// ClickHouse for analytics tests: TESSERA_CLICKHOUSE_URL / _USER / _PASSWORD from
+/// the environment or secrets.local.env, with a throwaway database.
+fn test_clickhouse() -> Option<tessera_analytics::ClickHouse> {
+    let setting = |key: &str| -> Option<String> {
+        if let Ok(v) = std::env::var(key) {
+            return Some(v);
+        }
+        let text = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../secrets.local.env")).ok()?;
+        text.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=').map(|v| v.trim().to_string()))
+    };
+    let url = setting("TESSERA_CLICKHOUSE_URL")?;
+    let db = format!("tessera_test_{}", uuid::Uuid::new_v4().simple());
+    let ch = tessera_analytics::ClickHouse::new(
+        &url,
+        &db,
+        &setting("TESSERA_CLICKHOUSE_USER").unwrap_or_else(|| "default".into()),
+        tessera_core::SecretString::new(setting("TESSERA_CLICKHOUSE_PASSWORD").unwrap_or_default()),
+    )
+    .unwrap();
+    Some(ch)
+}
+
+/// Phase 3 week 25: "Beacons from 1,000 simulated sessions queryable within 60 s".
+/// Each simulated player loads the master and a media playlist, fetches a segment
+/// (all with CMCD, as hls.js sends it) and sends start, heartbeat and end beacons
+/// through the real edge; the views API must count every session within 60 s of
+/// the last beacon, and every CMCD request must be in the request log.
+#[tokio::test]
+async fn qoe_thousand_sessions_on_clickhouse() {
+    let Some(ch) = test_clickhouse() else {
+        eprintln!("SKIPPED: TESSERA_CLICKHOUSE_URL not set");
+        return;
+    };
+    let analytics = Arc::new(tessera_analytics::Analytics::start(ch.clone(), Default::default()).await.unwrap());
+    let base = ApiConfig { analytics: Some(analytics.clone()), ..Default::default() };
+    let Some((env, _, _)) = Env::build_config(true, Mode::Inline, test_media(), base).await else { return };
+    let t = env.tenant("qoe").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/clip.mp4"), "640x360", 4).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, a) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/clip.mp4"})), None).await;
+    let asset = a["id"].as_str().unwrap().to_string();
+    env.until_state(&t, &asset, &["committed"], 300).await;
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let edge = serve_edge(&env).await;
+
+    const SESSIONS: usize = 1000;
+    let uas = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+        "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36",
+    ];
+    let countries = ["IN", "US", "DE", "BR", "JP"];
+    let http = reqwest::Client::builder().pool_max_idle_per_host(64).build().unwrap();
+    let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
+    let started = Instant::now();
+    let results: Vec<Result<(), String>> = futures::stream::iter(0..SESSIONS)
+        .map(|i| {
+            let (http, edge, pid) = (http.clone(), edge.clone(), pid.clone());
+            let (ua, country) = (uas[i % uas.len()], countries[i % countries.len()]);
+            async move {
+                let sid = format!("sim-{i:06}-{}", uuid::Uuid::new_v4().simple());
+                let get = |url: String, cmcd: String| {
+                    let sep = if url.contains('?') { '&' } else { '?' };
+                    http.get(format!("{url}{sep}CMCD={}", enc(&cmcd))).header("user-agent", ua).header("cf-ipcountry", country).send()
+                };
+                let first_uri = |text: &str| text.lines().find(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string);
+                let r = get(format!("{edge}/{pid}.m3u8"), format!(r#"cid="{pid}",ot=m,sf=h,sid="{sid}",su"#)).await.map_err(|e| e.to_string())?;
+                if r.status() != 200 {
+                    return Err(format!("master {}", r.status()));
+                }
+                let media = first_uri(&r.text().await.unwrap()).ok_or("no media playlist")?;
+                let r = get(format!("{edge}{media}"), format!(r#"cid="{pid}",ot=m,sf=h,sid="{sid}",su"#)).await.map_err(|e| e.to_string())?;
+                if r.status() != 200 {
+                    return Err(format!("media playlist {}", r.status()));
+                }
+                let seg = first_uri(&r.text().await.unwrap()).ok_or("no segment")?;
+                let seg = if seg.starts_with('/') { format!("{edge}{seg}") } else { seg };
+                let br = [400, 800, 1600][i % 3];
+                let r = get(seg, format!(r#"bl=0,br={br},cid="{pid}",d=4000,mtp={},ot=v,sf=h,sid="{sid}",st=v,su,tb=1600"#, 5000 + i)).await.map_err(|e| e.to_string())?;
+                if r.status() != 200 {
+                    return Err(format!("segment {}", r.status()));
+                }
+                r.bytes().await.map_err(|e| e.to_string())?;
+                let startup = 300 + (i % 50) * 30;
+                let rebuffer = if i % 10 == 0 { 1500 } else { 0 };
+                for b in [
+                    json!({"session_id": sid, "event": "start", "startup_ms": startup, "watch_ms": 0, "rung": "360p", "bitrate": br * 1000, "player": "hls.js", "format": "hls", "cdn": "edge", "viewer_id": format!("viewer-{}", i % 700)}),
+                    json!({"session_id": sid, "event": "heartbeat", "startup_ms": startup, "watch_ms": 10_000, "rebuffer_count": (rebuffer > 0) as u8, "rebuffer_ms": rebuffer, "bitrate": br * 1000, "cdn": "edge"}),
+                    json!({"session_id": sid, "event": "end", "startup_ms": startup, "watch_ms": 20_000, "rebuffer_count": (rebuffer > 0) as u8, "rebuffer_ms": rebuffer, "bitrate": br * 1000, "cdn": "edge"}),
+                ] {
+                    let r = http
+                        .post(format!("{edge}/{pid}/beacon"))
+                        .header("content-type", "text/plain")
+                        .header("user-agent", ua)
+                        .header("cf-ipcountry", country)
+                        .body(b.to_string())
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if r.status() != 204 {
+                        return Err(format!("beacon {}", r.status()));
+                    }
+                }
+                Ok(())
+            }
+        })
+        .buffer_unordered(64)
+        .collect()
+        .await;
+    let failed: Vec<_> = results.iter().filter_map(|r| r.as_ref().err()).collect();
+    assert!(failed.is_empty(), "{} sessions failed, e.g. {:?}", failed.len(), &failed[..failed.len().min(3)]);
+    let sent = started.elapsed();
+    let last_beacon = Instant::now();
+
+    // Queryable through the API within 60 s of the last beacon.
+    let views = loop {
+        let (s, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/analytics/views?asset_id={asset}"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        if v["views"]["sessions"] == SESSIONS {
+            break v["views"].clone();
+        }
+        assert!(last_beacon.elapsed() < Duration::from_secs(60), "not queryable within 60 s: {v:#}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let lag = last_beacon.elapsed();
+    eprintln!("week 25: {SESSIONS} sessions ({} beacons, {} CMCD requests) sent in {sent:?}; queryable {lag:?} after the last beacon", SESSIONS * 3, SESSIONS * 3);
+    assert!(lag < Duration::from_secs(60));
+    let expect_startup = (0..SESSIONS).map(|i| (300 + (i % 50) * 30) as f64).sum::<f64>() / SESSIONS as f64;
+    assert!((views["avg_startup_ms"].as_f64().unwrap() - expect_startup).abs() < 1e-6, "{views}");
+    assert_eq!(views["watch_seconds"], 20.0 * SESSIONS as f64);
+    assert_eq!(views["rebuffer_seconds"], 1.5 * (SESSIONS / 10) as f64);
+    assert_eq!(views["sessions_with_errors"], 0);
+
+    // Every CMCD request is logged with its session, object type, outcome and viewer context.
+    analytics.flush().await.unwrap();
+    #[derive(serde::Deserialize, Debug)]
+    struct C {
+        requests: u64,
+        sessions: u64,
+        segments: u64,
+        ok: u64,
+        media_bytes: u64,
+        devices: u64,
+        countries: u64,
+        startup_flagged: u64,
+    }
+    let c: Vec<C> = ch
+        .query(
+            "SELECT count() AS requests, uniqExact(session_id) AS sessions, countIf(object_type = 'v') AS segments,
+                    countIf(status = 200) AS ok, sumIf(bytes, object_type = 'v') AS media_bytes,
+                    uniqExact(device) AS devices, uniqExact(country) AS countries, countIf(startup = 1) AS startup_flagged
+             FROM cmcd_requests WHERE tenant_id = {t:UUID} AND asset_id = {a:UUID}",
+            &[("t", t.id.to_string()), ("a", asset.clone())],
+        )
+        .await
+        .unwrap();
+    let c = &c[0];
+    assert_eq!((c.requests, c.sessions, c.segments, c.ok), (3 * SESSIONS as u64, SESSIONS as u64, SESSIONS as u64, 3 * SESSIONS as u64), "{c:?}");
+    assert!(c.media_bytes > 0, "{c:?}");
+    assert_eq!((c.devices, c.countries, c.startup_flagged), (3, 5, 3 * SESSIONS as u64), "desktop/mobile/tv; 5 countries: {c:?}");
+    // Sessions carry device, country and a pseudonymous viewer id (never the raw one).
+    #[derive(serde::Deserialize, Debug)]
+    struct S {
+        device: String,
+        n: u64,
+        viewers: u64,
+    }
+    let by_device: Vec<S> = ch
+        .query(
+            "SELECT device, count() AS n, uniqExact(viewer_id) AS viewers FROM (
+                 SELECT session_id, max(device) AS device, max(viewer_id) AS viewer_id FROM sessions
+                 WHERE tenant_id = {t:UUID} GROUP BY session_id) GROUP BY device ORDER BY device",
+            &[("t", t.id.to_string())],
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_device.iter().map(|s| (s.device.as_str(), s.n)).collect::<Vec<_>>(), vec![("desktop", 250), ("mobile", 500), ("tv", 250)]);
+    assert!(by_device.iter().all(|s| s.viewers > 0));
+    #[derive(serde::Deserialize)]
+    struct R {
+        raw: u64,
+    }
+    let raw: Vec<R> = ch
+        .query("SELECT count() AS raw FROM beacons WHERE viewer_id LIKE 'viewer-%'", &[])
+        .await
+        .unwrap();
+    assert_eq!(raw[0].raw, 0, "viewer ids are hashed at the edge");
+    let snap = (analytics.beacons.stats.snapshot(), analytics.cmcd.stats.snapshot());
+    assert_eq!((snap.0.dropped, snap.1.dropped), (0, 0), "{snap:?}");
+
+    // Daily aggregates (kept after raw rows expire).
+    tessera_api::janitor::rollup_recent(&analytics).await;
+    #[derive(serde::Deserialize)]
+    struct D {
+        views: u64,
+        viewers: u64,
+    }
+    let d: Vec<D> = ch
+        .query("SELECT sum(views) AS views, sum(viewers) AS viewers FROM daily FINAL WHERE tenant_id = {t:UUID}", &[("t", t.id.to_string())])
+        .await
+        .unwrap();
+    assert_eq!(d[0].views, SESSIONS as u64);
+    assert!(d[0].viewers >= 700, "distinct viewers per breakdown cell");
+
+    ch.drop_database().await.unwrap();
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 26 ----
+
+/// GET with the tenant's key; the raw body (exports are not JSON).
+async fn get_raw(env: &Env, t: &Tenant, path: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let req = Request::get(path).header("authorization", &t.token).body(Body::empty()).unwrap();
+    let r = env.app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (r.status(), r.headers().clone());
+    (status, headers, to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec())
+}
+
+/// Phase 3 week 26 acceptance: "Startup time and rebuffer ratio visible per asset".
+/// Sessions with varied devices, countries and CDNs go through the real edge; the
+/// views API answers per asset, per breakdown, filtered, as gap-filled time series
+/// and from the daily rollup; exports stream in all three formats; another tenant
+/// sees none of it.
+#[tokio::test]
+async fn qoe_breakdowns_and_exports_on_clickhouse() {
+    let Some(ch) = test_clickhouse() else {
+        eprintln!("SKIPPED: TESSERA_CLICKHOUSE_URL not set");
+        return;
+    };
+    let analytics = Arc::new(tessera_analytics::Analytics::start(ch.clone(), Default::default()).await.unwrap());
+    let base = ApiConfig { analytics: Some(analytics.clone()), ..Default::default() };
+    let Some((env, _, _)) = Env::build_config(true, Mode::Inline, test_media(), base).await else { return };
+    let (t, other) = (env.tenant("qoe26").await, env.tenant("qoe26-other").await);
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a", "b"] {
+        if !make_av_clip(&dir.path().join(format!("in/{name}.mp4")), "320x180", 2).await {
+            eprintln!("SKIPPED: ffmpeg not available");
+            return;
+        }
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let mut assets = vec![];
+    let mut pids = vec![];
+    for name in ["a", "b"] {
+        let (_, _, a) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": format!("in/{name}.mp4")})), None).await;
+        let id = a["id"].as_str().unwrap().to_string();
+        env.until_state(&t, &id, &["committed"], 300).await;
+        let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"})), None).await;
+        pids.push(pb["id"].as_str().unwrap().to_string());
+        assets.push(id);
+    }
+    let (a, b) = (assets[0].clone(), assets[1].clone());
+    let edge = serve_edge(&env).await;
+    const DESKTOP: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+    const IPHONE: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+    const TV: &str = "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36";
+    // (asset, user agent, country, CDN, startup ms, watch ms, rebuffer ms, fails)
+    let sessions = [
+        (0, DESKTOP, "IN", "cdn-a", 400, 20_000, 0, false),
+        (0, DESKTOP, "US", "cdn-a", 600, 20_000, 1_000, false),
+        (0, IPHONE, "IN", "cdn-b", 1_000, 10_000, 2_000, false),
+        (0, IPHONE, "US", "cdn-b", 1_400, 10_000, 0, true),
+        (0, TV, "IN", "cdn-a", 800, 30_000, 0, false),
+        (1, DESKTOP, "DE", "cdn-a", 300, 5_000, 0, false),
+        (1, IPHONE, "DE", "cdn-b", 500, 5_000, 500, false),
+    ];
+    let http = reqwest::Client::new();
+    for (i, (asset, ua, country, cdn, startup, watch, rebuffer, fails)) in sessions.into_iter().enumerate() {
+        let sid = format!("w26-{i:03}-{}", uuid::Uuid::new_v4().simple());
+        for body in [
+            json!({"session_id": sid, "event": "start", "startup_ms": startup, "watch_ms": 0, "bitrate": 2_000_000, "cdn": cdn, "viewer_id": format!("viewer-{i}")}),
+            json!({"session_id": sid, "event": if fails { "error" } else { "end" }, "watch_ms": watch, "rebuffer_ms": rebuffer, "rebuffer_count": (rebuffer > 0) as u8, "bitrate": 2_000_000, "cdn": cdn}),
+        ] {
+            let r = http
+                .post(format!("{edge}/{}/beacon", pids[asset]))
+                .header("content-type", "text/plain")
+                .header("user-agent", ua)
+                .header("cf-ipcountry", country)
+                .body(body.to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 204);
+        }
+    }
+    analytics.flush().await.unwrap();
+    let views = |q: String| {
+        let (env, t) = (&env, &t);
+        async move {
+            let (s, _, v) = env.call(Some(t), Method::GET, &format!("/v1/analytics/views?{q}"), None, None).await;
+            (s, v)
+        }
+    };
+    let ok = |(s, v): (StatusCode, Value)| {
+        assert_eq!(s, StatusCode::OK, "{v:#}");
+        v
+    };
+    let close = |v: &Value, want: f64| (v.as_f64().unwrap() - want).abs() < 1e-9;
+
+    // Per asset: startup time and rebuffer ratio.
+    let one = ok(views(format!("asset_id={a}")).await);
+    assert_eq!((one["source"].as_str(), one["views"]["sessions"].as_i64()), (Some("raw"), Some(5)), "{one:#}");
+    assert!(close(&one["views"]["avg_startup_ms"], 840.0) && close(&one["views"]["rebuffer_ratio"], 3_000.0 / 93_000.0), "{one:#}");
+    assert_eq!((one["views"]["p95_startup_ms"].as_f64(), one["views"]["viewers"].as_i64()), (Some(1_400.0), Some(5)));
+    assert!(close(&one["views"]["error_rate"], 0.2) && close(&one["views"]["avg_bitrate_kbps"], 2_000.0), "{one:#}");
+    let by_asset = ok(views("group_by=asset".into()).await);
+    let g = by_asset["groups"].as_array().unwrap();
+    assert_eq!(g.iter().map(|g| (g["key"].as_str().unwrap(), g["sessions"].as_i64().unwrap())).collect::<Vec<_>>(), [(a.as_str(), 5), (b.as_str(), 2)]);
+    assert!(close(&g[1]["avg_startup_ms"], 400.0) && close(&g[1]["rebuffer_ratio"], 500.0 / 10_500.0), "{g:?}");
+    assert_eq!((by_asset["views"]["sessions"].as_i64(), by_asset["truncated"].as_bool()), (Some(7), Some(false)));
+
+    // Breakdowns and filters.
+    let keys = |v: &Value| v["groups"].as_array().unwrap().iter().map(|g| (g["key"].as_str().unwrap().to_string(), g["sessions"].as_i64().unwrap())).collect::<Vec<_>>();
+    let s = |k: &str, n: i64| (k.to_string(), n);
+    assert_eq!(keys(&ok(views(format!("asset_id={a}&group_by=device")).await)), [s("desktop", 2), s("mobile", 2), s("tv", 1)]);
+    assert_eq!(keys(&ok(views("group_by=country".into()).await)), [s("IN", 3), s("DE", 2), s("US", 2)]);
+    assert_eq!(keys(&ok(views("group_by=browser".into()).await)), [s("chrome", 4), s("safari", 3)]);
+    assert_eq!(keys(&ok(views("group_by=os".into()).await)), [s("ios", 3), s("windows", 3), s("webos", 1)]);
+    let us = ok(views("country=us&group_by=cdn".into()).await);
+    assert_eq!((us["country"].as_str(), us["views"]["sessions"].as_i64()), (Some("US"), Some(2)));
+    assert_eq!(keys(&us), [s("cdn-a", 1), s("cdn-b", 1)]);
+    let mobile_b = ok(views("device=mobile&cdn=cdn-b".into()).await);
+    assert_eq!(mobile_b["views"]["sessions"], 3);
+    assert!(close(&mobile_b["views"]["error_rate"], 1.0 / 3.0), "{mobile_b:#}");
+    let top = ok(views("group_by=device&limit=1".into()).await);
+    assert_eq!((keys(&top), top["truncated"].as_bool()), (vec![s("desktop", 3)], Some(true)), "ties break by key");
+
+    // Time series: every bucket in the window, empty ones with zero sessions.
+    let today = time::OffsetDateTime::now_utc().replace_time(time::Time::MIDNIGHT);
+    let ts = |t: time::OffsetDateTime| t.format(&time::format_description::well_known::Rfc3339).unwrap();
+    let days = ok(views(format!("group_by=day&from={}&to={}", ts(today - time::Duration::days(3)), ts(today + time::Duration::days(1)))).await);
+    let d = days["groups"].as_array().unwrap();
+    assert_eq!(d.len(), 4, "{days:#}");
+    assert_eq!(d.iter().map(|g| g["sessions"].as_i64().unwrap()).collect::<Vec<_>>(), [0, 0, 0, 7]);
+    assert_eq!(d[0]["key"].as_str().unwrap().len(), 10);
+    assert!(d[0]["avg_startup_ms"].is_null() && d[0]["viewers"] == 0, "{:?}", d[0]);
+    let hours = ok(views(format!("group_by=hour&from={}", ts(time::OffsetDateTime::now_utc() - time::Duration::hours(5)))).await);
+    let h = hours["groups"].as_array().unwrap();
+    assert!((6..=7).contains(&h.len()) && h.iter().all(|g| g["key"].as_str().unwrap().ends_with(":00:00Z")), "{hours:#}");
+    assert_eq!(h.iter().map(|g| g["sessions"].as_i64().unwrap()).sum::<i64>(), 7);
+    assert!(h.windows(2).all(|w| w[0]["key"].as_str() < w[1]["key"].as_str()));
+
+    // Past raw retention: the daily rollup answers (whole days, no distinct viewers).
+    tessera_api::janitor::rollup_recent(&analytics).await;
+    let daily = ok(views("source=daily&group_by=asset".into()).await);
+    assert_eq!((daily["source"].as_str(), daily["views"]["viewers"].is_null()), (Some("daily"), true), "{daily:#}");
+    assert_eq!(keys(&daily), keys(&by_asset));
+    assert!(close(&daily["groups"][0]["avg_startup_ms"], 840.0) && close(&daily["groups"][0]["rebuffer_ratio"], 3_000.0 / 93_000.0), "{daily:#}");
+    let old = ok(views(format!("from={}&group_by=day", ts(today - time::Duration::days(500)))).await);
+    assert_eq!((old["source"].as_str(), old["groups"].as_array().unwrap().len()), (Some("daily"), 501), "older than 395 days: daily");
+
+    // Validation.
+    for q in [
+        "group_by=planet", "device=fridge", "country=USA", "cdn=a%20b", "limit=0", "limit=1001", "source=cold",
+        "from=2026-12-10T00:00:00Z&to=2026-12-01T00:00:00Z", "from=yesterday", "group_by=hour&from=2026-10-01T00:00:00Z",
+        "from=2020-01-01T00:00:00Z", "source=daily&group_by=browser",
+    ] {
+        let (st, e) = views(q.into()).await;
+        assert_eq!((st, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("analytics.invalid")), "{q}: {e}");
+    }
+    assert_eq!(views("color=red".into()).await.0, StatusCode::BAD_REQUEST);
+
+    // Exports: every format, the right content types, tenant-scoped.
+    let (st, h, body) = get_raw(&env, &t, "/v1/analytics/export?table=sessions&format=ndjson").await;
+    assert_eq!((st, h["content-type"].to_str().unwrap()), (StatusCode::OK, "application/x-ndjson"));
+    assert!(h["content-disposition"].to_str().unwrap().starts_with("attachment; filename=\"tessera-sessions-"));
+    let rows: Vec<Value> = String::from_utf8(body).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 7);
+    assert!(rows.iter().all(|r| r.get("tenant_id").is_none() && (r["asset_id"] == a || r["asset_id"] == b) && r["startup_ms"].as_u64().unwrap() > 0));
+    assert_eq!(rows.iter().filter(|r| r["device"] == "mobile").count(), 3);
+    let (st, h, body) = get_raw(&env, &t, &format!("/v1/analytics/export?table=beacons&format=csv&asset_id={b}")).await;
+    assert_eq!((st, h["content-type"].to_str().unwrap()), (StatusCode::OK, "text/csv; charset=utf-8"));
+    let csv = String::from_utf8(body).unwrap();
+    let header: Vec<&str> = csv.lines().next().unwrap().split(',').collect();
+    assert!(header.contains(&"\"session_id\"") && header.contains(&"\"country\"") && !header.contains(&"\"tenant_id\""), "{header:?}");
+    assert_eq!(csv.lines().count(), 1 + 4, "header and asset b's 4 beacons: {csv}");
+    let (st, h, body) = get_raw(&env, &t, "/v1/analytics/export?table=sessions&format=parquet").await;
+    assert_eq!((st, h["content-type"].to_str().unwrap()), (StatusCode::OK, "application/vnd.apache.parquet"));
+    assert!(body.len() > 8 && body.starts_with(b"PAR1") && body.ends_with(b"PAR1"));
+    let (st, _, body) = get_raw(&env, &t, "/v1/analytics/export?table=cmcd").await;
+    assert_eq!((st, body.len()), (StatusCode::OK, 0), "no CMCD requests were made");
+    for q in ["table=users", "format=xlsx", "from=2026-01-01T00:00:00Z", "from=x"] {
+        let (st, _, body) = get_raw(&env, &t, &format!("/v1/analytics/export?{q}")).await;
+        let e: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!((st, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("analytics.invalid")), "{q}: {e}");
+    }
+
+    // Another tenant sees nothing, even naming this tenant's asset.
+    let (_, _, v) = env.call(Some(&other), Method::GET, &format!("/v1/analytics/views?asset_id={a}&group_by=device"), None, None).await;
+    assert_eq!((v["views"]["sessions"].as_i64(), v["groups"].as_array().map(Vec::len)), (Some(0), Some(0)), "{v:#}");
+    let (_, _, v) = env.call(Some(&other), Method::GET, "/v1/analytics/views?source=daily&group_by=asset", None, None).await;
+    assert_eq!(v["views"]["sessions"], 0, "{v:#}");
+    for format in ["ndjson", "csv"] {
+        let (st, _, body) = get_raw(&env, &other, &format!("/v1/analytics/export?table=beacons&format={format}")).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(String::from_utf8(body).unwrap().lines().count() <= 1, "at most a CSV header");
+    }
+    eprintln!("week 26: per-asset startup {} ms avg, rebuffer ratio {:.4}", one["views"]["avg_startup_ms"], one["views"]["rebuffer_ratio"].as_f64().unwrap());
+    ch.drop_database().await.unwrap();
+    env.t.cleanup().await;
+}
+
+/// Without ClickHouse: totals from Postgres, a clear 503 for breakdowns and
+/// exports. The dashboard carries the analytics tab, the per-asset QoE panel and
+/// accessible charts.
+#[tokio::test]
+async fn analytics_without_clickhouse_and_dashboard() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("noch").await;
+    let (s, _, v) = env.call(Some(&t), Method::GET, "/v1/analytics/views", None, None).await;
+    assert_eq!((s, v["source"].as_str(), v["views"]["sessions"].as_i64()), (StatusCode::OK, Some("postgres"), Some(0)), "{v:#}");
+    for q in ["group_by=asset", "device=mobile", "country=IN", "cdn=edge", "source=daily"] {
+        let (s, h, e) = env.call(Some(&t), Method::GET, &format!("/v1/analytics/views?{q}"), None, None).await;
+        assert_eq!((s, e["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("analytics.unavailable")), "{q}: {e}");
+        assert!(h.get("content-type").is_some());
+    }
+    let (s, _, e) = env.call(Some(&t), Method::GET, "/v1/analytics/views?group_by=planet", None, None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("analytics.invalid")), "validation first");
+    let (s, _, e) = env.call(Some(&t), Method::GET, "/v1/analytics/export?format=parquet", None, None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("analytics.unavailable")), "{e}");
+    assert_eq!(env.call(None, Method::GET, "/v1/analytics/export", None, None).await.0, StatusCode::UNAUTHORIZED);
+
+    let page = env.app.clone().oneshot(Request::get("/dashboard").body(Body::empty()).unwrap()).await.unwrap();
+    let html = String::from_utf8(to_bytes(page.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap();
+    for needle in [
+        "data-tab=\"analytics\"", "Viewer analytics", "Viewer QoE, last 7 days", "renderQoe($('#d-qoe'), { asset_id: a.id",
+        "'Startup time'", "'Rebuffer ratio'", "group_by: series", "['device', 'country', 'cdn']", "/v1/analytics/export?",
+        "role=\"img\" aria-label=", "<details><summary>Data table", "scope=\"col\"", "<label>Device<select id=\"an-device\"",
+        "Export to your warehouse",
+    ] {
+        assert!(html.contains(needle), "dashboard lacks {needle:?}");
+    }
+    assert!(!html.contains("<script src=\"http"), "no external chart library");
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 27 ----
+
+/// A relay in this process, with D0 as its token directory; workers find it through
+/// `tessera_connector::agent::set_relay`. Returns the relay and its certificate pin.
+async fn start_relay(env: &Env) -> (tessera_relay::Relay, String) {
+    use tessera_agent::tls::{fingerprint, server_config};
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let der = ck.cert.der().clone();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
+    let relay_key = tessera_core::SecretString::new(tessera_core::ids::random_token(32));
+    let relay = tessera_relay::Relay::bind(
+        tessera_relay::RelayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            tls: server_config(vec![der.clone()], key).unwrap(),
+            name: "test-region".into(),
+            heartbeat: Duration::from_secs(1),
+            key: relay_key.clone(),
+        },
+        Arc::new(tessera_relay::DbDirectory { db: env.t.db.clone() }),
+    )
+    .unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let router = tessera_relay::http::router(relay.clone());
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    tessera_connector::agent::set_relay(&url, relay_key);
+    (relay, fingerprint(&der))
+}
+
+/// An agent exporting `dir` as root `media`, dialing `relay` with `token`.
+fn start_agent(relay: &tessera_relay::Relay, pin: &str, token: &str, dir: &std::path::Path) -> Arc<tessera_agent::Agent> {
+    use tessera_agent::tls::{Trust, client_config};
+    let roots = tessera_agent::Roots::new(&[tessera_agent::RootConfig { name: "media".into(), path: dir.into(), read_only: true }]).unwrap();
+    let mut o = tessera_agent::AgentOptions::new(
+        relay.quic_addr().to_string(),
+        "localhost".into(),
+        tessera_core::SecretString::new(token),
+        client_config(&Trust::Pin(pin.into())).unwrap(),
+        roots,
+    );
+    o.backoff_min = Duration::from_millis(50);
+    o.backoff_max = Duration::from_millis(500);
+    o.keep_alive = Duration::from_millis(500);
+    o.idle_timeout = Duration::from_secs(5);
+    let agent = tessera_agent::Agent::new(o).unwrap();
+    tokio::spawn(agent.clone().run());
+    agent
+}
+
+impl Env {
+    /// Poll a connection until `pred` holds on its view.
+    async fn until_connection(&self, t: &Tenant, id: &str, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (_, _, v) = self.call(Some(t), Method::GET, &format!("/v1/connections/{id}"), None, None).await;
+            if pred(&v) {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "connection never got {what}: {v:#}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+/// Phase 3 week 27, "NAS file behind NAT ingests with no inbound ports opened".
+///
+/// Relay, API (inline jobs, D3 in a temporary folder) and agent run in this process
+/// over real QUIC on loopback. The agent only dials out; its tunnel is cut at 40% of
+/// the source read, and the D1 copy resumes from the bytes it holds instead of
+/// starting over. The asset commits with its renditions pinned in D3 and plays
+/// through the edge.
+///
+/// "No inbound ports": the agent creates sockets in one place (a client-only QUIC
+/// endpoint per dial) and records each; the test checks that record, then proves the
+/// live socket refuses an inbound QUIC handshake and that nothing listens on TCP at
+/// its port. (An OS-level per-process socket table is not used: in one test process
+/// the API, relay and edge listen too.)
+#[tokio::test]
+async fn nas_file_behind_nat_ingests_through_the_agent() {
+    let d3_dir = tempfile::tempdir().unwrap();
+    let d3 = tessera_connector::d3::D3::fs(d3_dir.path()).unwrap();
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None, Some(d3)).await else { return };
+    let nas = tempfile::tempdir().unwrap();
+    let clip = nas.path().join("video/clips/a.mp4");
+    if !make_av_clip(&clip, "1280x720", 20).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let size = std::fs::metadata(&clip).unwrap().len();
+    let (relay, pin) = start_relay(&env).await;
+    let t = env.tenant("a").await;
+
+    // An agent connection: a one-time token, stored only as its SHA-256.
+    let (s, _, c) = env.call(Some(&t), Method::POST, "/v1/connections", Some(json!({"name": "nas", "provider": "agent"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{c:#}");
+    let token = c["enrollment_token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("tsa_") && c["tier"] == "C" && c["agent"]["online"] == false, "{c:#}");
+    let conn = c["id"].as_str().unwrap().to_string();
+    let v = env.settled(&t, &conn).await;
+    assert_eq!(v["state"], "active", "{v:#}");
+    assert!(v.get("enrollment_token").is_none(), "the token is shown once");
+    let stored: Vec<u8> = tessera_db::sqlx::query_scalar("SELECT token_sha256 FROM agents").fetch_one(&env.t.owner).await.unwrap();
+    assert_eq!(stored, tessera_core::ids::agent_token_sha256(&token));
+    let (s, _, bad) = env.call(Some(&t), Method::POST, "/v1/connections", Some(json!({"name": "nas2", "provider": "agent", "bucket": "x"})), None).await;
+    assert_eq!((s, bad["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("connection.invalid_options")));
+
+    // The agent dials out; the API shows it online with its version and roots.
+    let agent = start_agent(&relay, &pin, &token, &nas.path().join("video"));
+    let v = env.until_connection(&t, &conn, "an online agent", |v| v["agent"]["online"] == true).await;
+    assert_eq!(v["agent"]["agent_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["agent"]["roots"], json!([{"name": "media", "read_only": true}]));
+    assert_eq!(v["agent"]["relay"], "test-region");
+
+    // Ingest, with the tunnel cut at 40% of the source.
+    let served_before = agent.bytes_served();
+    agent.drop_tunnel_after(served_before + size * 2 / 5);
+    let (s, _, a) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "media/clips/a.mp4"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{a:#}");
+    let (s, _, bad) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "media/../secret"})), None).await;
+    assert_eq!((s, bad["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("asset.invalid")));
+    let id = a["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &id, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let rev = v["revisions"][0]["id"].as_str().unwrap().to_string();
+
+    // The read resumed instead of restarting.
+    let served = agent.bytes_served() - served_before;
+    let reads: Vec<_> = relay.reads().into_iter().filter(|r| r.connection.to_string() == conn).collect();
+    let ingest: Value = tessera_db::sqlx::query_scalar("SELECT detail FROM jobs WHERE kind = 'ingest' AND state = 'succeeded'")
+        .fetch_one(&env.t.owner)
+        .await
+        .unwrap();
+    eprintln!(
+        "agent ingest: source {size} B, agent served {served} B ({:.3}x), tunnel sessions {}, relay reads {:?}, ingest job {ingest}",
+        served as f64 / size as f64,
+        agent.sessions(),
+        reads.iter().map(|r| (r.offset, r.len)).collect::<Vec<_>>()
+    );
+    assert_eq!(agent.sessions(), 2, "the tunnel dropped once and the agent redialed by itself");
+    assert!(served >= size && served < size + size / 2, "no full restart: {served} bytes served for a {size} byte source");
+    let last = reads.last().unwrap();
+    assert!(reads.len() >= 2 && reads[0].offset == 0 && reads[1..].iter().all(|r| r.offset > 0) && last.offset + last.len == size, "{reads:?}");
+    assert_eq!((ingest["md5_verified"].as_bool(), ingest["provider_read_requests"].as_u64()), (Some(true), Some(1)), "{ingest}");
+
+    // Renditions are pinned in D3, in the Tier B/C chunk layout; nothing is written
+    // to the NAS before write-back.
+    let tenant: uuid::Uuid = tessera_db::sqlx::query_scalar("SELECT tenant_id FROM assets").fetch_one(&env.t.owner).await.unwrap();
+    let pinned = d3_dir.path().join("d3").join(tenant.to_string()).join(&id).join(&rev);
+    for f in ["tessera.json", "index.json", "hls/master.m3u8", "cmaf/720p/init.mp4", "cmaf/720p/chunk_00001.mp4"] {
+        assert!(pinned.join(f).is_file(), "{f} pinned in D3");
+    }
+    assert_eq!(walk(nas.path()), ["video/clips/a.mp4"]);
+
+    // It plays through the edge.
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{pid}.m3u8");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 500);
+
+    // No inbound ports: client-only QUIC sockets, one per dial, and the live one
+    // refuses an inbound handshake; nothing listens on TCP there either.
+    let sockets = agent.sockets();
+    assert_eq!(sockets.len(), 2, "{sockets:?}");
+    assert!(sockets.iter().all(|s| s.proto == "udp" && s.role == "quic-client" && !s.accepts_inbound), "{sockets:?}");
+    let port = sockets.last().unwrap().local.port();
+    let probe_tls = tessera_agent::tls::client_config(&tessera_agent::tls::Trust::Pin(pin.clone())).unwrap();
+    let mut probe = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    probe.set_default_client_config(quinn::ClientConfig::new(Arc::new(quinn::crypto::rustls::QuicClientConfig::try_from(probe_tls).unwrap())));
+    let dial = probe.connect(format!("127.0.0.1:{port}").parse().unwrap(), "localhost").unwrap();
+    assert!(!matches!(tokio::time::timeout(Duration::from_secs(3), dial).await, Ok(Ok(_))), "the agent accepted an inbound connection");
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+
+    // Rotating the token revokes the old one: the session ends at its next heartbeat.
+    let (s, _, r) = env.call(Some(&t), Method::POST, &format!("/v1/connections/{conn}/agent-token"), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{r:#}");
+    assert_ne!(r["enrollment_token"].as_str().unwrap(), token);
+    env.until_connection(&t, &conn, "an offline agent", |v| v["agent"]["online"] == false).await;
+    assert!(!agent.connected());
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 29 ----
+
+/// Insert CEA-608 captions (ATSC A/53 user data SEI, field 1) for `text` before
+/// every frame of an Annex B H.264 stream with one slice per frame and no
+/// B-frames: the caption pops on at frame 10; other frames carry null pairs, as
+/// broadcast streams do.
+fn insert_cea608(raw: &[u8], text: &str) -> Vec<u8> {
+    let parity = |b: u8| if b.count_ones().is_multiple_of(2) { b | 0x80 } else { b };
+    // Resume caption loading, erase non-displayed memory, row 15 preamble, text,
+    // end of caption (display it).
+    let mut pairs = vec![(0x94, 0x20), (0x94, 0xae), (0x94, 0x52)];
+    for c in text.as_bytes().chunks(2) {
+        pairs.push((parity(c[0]), c.get(1).map_or(0x80, |b| parity(*b))));
+    }
+    pairs.push((0x94, 0x2f));
+    let mut starts = vec![];
+    let mut i = 0;
+    while i + 3 <= raw.len() {
+        if raw[i..i + 3] == [0, 0, 1] {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = vec![];
+    let mut frame = 0usize;
+    for (k, &s) in starts.iter().enumerate() {
+        let mut end = starts.get(k + 1).map_or(raw.len(), |n| n - 3);
+        while k + 1 < starts.len() && end > s && raw[end - 1] == 0 {
+            end -= 1;
+        }
+        let nal = &raw[s..end];
+        if matches!(nal[0] & 0x1f, 1 | 5) {
+            let (a, b) = frame.checked_sub(10).and_then(|j| pairs.get(j)).copied().unwrap_or((0x80, 0x80));
+            let payload = [0xb5, 0x00, 0x31, b'G', b'A', b'9', b'4', 0x03, 0x41, 0xff, 0xfc, a, b, 0xff];
+            out.extend([0, 0, 0, 1, 0x06, 0x04, payload.len() as u8]);
+            out.extend(payload);
+            out.push(0x80);
+            frame += 1;
+        }
+        out.extend([0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    out
+}
+
+/// 640x360, `seconds` long: H.264 with CEA-608 captions in its SEI, English and
+/// Spanish audio, a French mov_text subtitle track.
+async fn make_week29_clip(dir: &std::path::Path, seconds: u32) -> Option<std::path::PathBuf> {
+    let raw = dir.join("raw.h264");
+    if !ffmpeg_ok(&["-f", "lavfi", "-i", &format!("testsrc2=size=640x360:rate=25:duration={seconds}"), "-c:v", "libx264",
+                    "-preset", "ultrafast", "-bf", "0", "-f", "h264", raw.to_str().unwrap()]).await {
+        return None;
+    }
+    let cc = dir.join("cc.h264");
+    std::fs::write(&cc, insert_cea608(&std::fs::read(&raw).unwrap(), "HELLO")).unwrap();
+    std::fs::write(dir.join("subs.srt"), "1\n00:00:01,000 --> 00:00:03,000\nBonjour\n").unwrap();
+    let out = dir.join("in/multi.mp4");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let ok = ffmpeg_ok(&[
+        "-r", "25", "-i", cc.to_str().unwrap(),
+        "-f", "lavfi", "-i", &format!("sine=frequency=300:duration={seconds}"),
+        "-f", "lavfi", "-i", &format!("sine=frequency=600:duration={seconds}"),
+        "-i", dir.join("subs.srt").to_str().unwrap(),
+        "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:v", "copy", "-c:a", "aac", "-c:s", "mov_text",
+        "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=spa", "-metadata:s:s:0", "language=fra",
+        "-disposition:a:0", "default", "-disposition:a:1", "0", out.to_str().unwrap(),
+    ])
+    .await;
+    ok.then_some(out)
+}
+
+/// A whisper-cli stand-in: ffmpeg reads the WAV it is given (a missing or bad
+/// input fails the run) and writes a canned transcript to `{output}.vtt`.
+fn fake_asr(dir: &std::path::Path) -> tessera_encode::asr::AsrConfig {
+    let said = dir.join("said.srt");
+    std::fs::write(&said, "1\n00:00:01,000 --> 00:00:02,500\nthis is a test\n").unwrap();
+    tessera_encode::asr::AsrConfig {
+        command: format!(r#"ffmpeg -v error -y -i {{input}} -i "{}" -map 1 -c:s webvtt {{output}}.vtt"#, said.display()),
+        model: Some("models/ggml-base.bin".into()),
+        timeout: Duration::from_secs(120),
+    }
+}
+
+/// Frames that decode from an AV1 playlist or file, with libaom's decoder (ffmpeg's
+/// native AV1 decoder needs hardware acceleration).
+fn av1_frames(input: &str) -> usize {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-protocol_whitelist", "file,http,tcp", "-c:v", "libaom-av1", "-i", input, "-map", "0:v:0", "-f", "framecrc", "-"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{input}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.starts_with("0,")).count()
+}
+
+/// The variant a client picks from a master playlist: the first one whose every
+/// CODECS entry it can decode (what Safari does natively, and hls.js after
+/// filtering levels with `MediaSource.isTypeSupported`).
+fn pick_variant(master: &str, decodes: impl Fn(&str) -> bool) -> Option<(String, String)> {
+    let lines: Vec<&str> = master.lines().collect();
+    lines.iter().enumerate().find_map(|(i, l)| {
+        let attrs = l.strip_prefix("#EXT-X-STREAM-INF:")?;
+        let codecs = attrs.split("CODECS=\"").nth(1)?.split('"').next()?;
+        let uri = lines.get(i + 1)?;
+        codecs.split(',').all(&decodes).then(|| (codecs.to_string(), uri.to_string()))
+    })
+}
+
+/// Week 29 done-when: "AV1 plays on supported devices and falls back cleanly
+/// elsewhere". One source with H.264 + CEA-608 captions, two audio languages and a
+/// mov_text track, registered with `codecs: [h264, av1]` and `auto_captions`:
+/// AV1 and H.264 ladders on one segment grid, audio renditions per language,
+/// subtitle tracks from the stream, the SEI captions and the (fake) ASR, all
+/// committed and served through the edge.
+#[tokio::test]
+async fn av1_ladder_multi_audio_and_captions_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let mut media = test_media();
+    media.asr = Some(fake_asr(tools.path()));
+    let Some((env, _, _)) = Env::build_with(true, Mode::Inline, media).await else { return };
+    let t = env.tenant("a").await;
+    let Some(_) = make_week29_clip(dir.path(), 10).await else {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    };
+    if tessera_encode::encoders::detect("ffmpeg").await.for_codec(tessera_encode::ladder::VideoCodec::Av1).is_none() {
+        eprintln!("SKIPPED: this ffmpeg has no AV1 encoder");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (s, _, e) = env
+        .call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/multi.mp4", "codecs": ["vp9"]})), None)
+        .await;
+    assert_eq!((s, e["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("codecs")), "{e}");
+    let started = Instant::now();
+    let (s, _, v) = env
+        .call(Some(&t), Method::POST, "/v1/assets",
+              Some(json!({"connection_id": conn, "path": "in/multi.mp4", "codecs": ["h264", "av1"], "auto_captions": true})), None)
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["revisions"][0]["codecs"], json!(["h264", "av1"]), "{v}");
+    assert_eq!(v["revisions"][0]["rungs_requested"], json!(["240p", "av1_240p", "360p", "av1_360p", "480p", "av1_480p", "720p", "av1_720p", "1080p", "av1_1080p"]));
+    let id = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &id, &["committed"], 600).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    eprintln!("week 29: 10 s clip committed in {:.1} s", started.elapsed().as_secs_f64());
+    // Eager (fs is Tier C): both families at ingest, never above the 640x360 source.
+    assert_eq!(v["rungs_materialized"], json!(["240p", "av1_240p", "360p", "av1_360p"]), "{v:#}");
+    let jobs = v["revisions"][0]["jobs"].as_array().unwrap();
+    let package = jobs.iter().find(|j| j["kind"] == "package").unwrap();
+    eprintln!("package job: {}", package["detail"]);
+    assert_eq!(package["detail"]["captions_added"], json!(["cc_608", "cc_auto"]), "{package:#}");
+    assert_eq!(package["detail"]["av1_encoder"], "libaom-av1", "{package:#}");
+
+    let folder = dir.path().join("tessera").join(&id).join(v["current_revision_id"].as_str().unwrap());
+    let index: tessera_packager::manifest::Index = serde_json::from_slice(&std::fs::read(folder.join("index.json")).unwrap()).unwrap();
+    let r = |id: &str| index.renditions.iter().find(|r| r.id == id).unwrap_or_else(|| panic!("no {id}"));
+    // AV1 and H.264 share the segment grid; the CODECS string is the stream's own.
+    let grid = |id: &str| r(id).segments.iter().map(|s| (s.n, s.t, s.d)).collect::<Vec<_>>();
+    assert_eq!(grid("av1_360p"), grid("360p"));
+    assert_eq!(grid("av1_240p"), grid("240p"));
+    let av1_codec = r("av1_360p").track.codec.clone();
+    assert!(av1_codec.starts_with("av01.0.") && av1_codec.ends_with("M.08"), "{av1_codec}");
+    assert!(r("360p").track.codec.starts_with("avc1.64"));
+    eprintln!("CODECS: {}", index.renditions.iter().map(|r| format!("{}={}", r.id, r.track.codec)).collect::<Vec<_>>().join(" "));
+    // Every AV1 frame decodes, as AV1.
+    for rung in ["av1_240p", "av1_360p"] {
+        let pl = folder.join(format!("hls/{rung}/media.m3u8"));
+        assert_eq!(av1_frames(pl.to_str().unwrap()), 250, "{rung}");
+    }
+    let mut stitched = std::fs::read(folder.join(&r("av1_360p").init.path)).unwrap();
+    stitched.extend(std::fs::read(folder.join(&r("av1_360p").segments[0].path)).unwrap());
+    std::fs::write(dir.path().join("seg.mp4"), &stitched).unwrap();
+    assert_eq!(ffprobe_entries(&dir.path().join("seg.mp4"), "v:0", "stream=codec_name,width,height"), "av1,640,360");
+
+    // HLS master: both families with accurate CODECS, AV1 listed first.
+    let master = std::fs::read_to_string(folder.join("hls/master.m3u8")).unwrap();
+    assert!(master.contains(&format!("CODECS=\"{av1_codec},mp4a.40.2\",RESOLUTION=640x360")), "{master}");
+    assert!(master.contains(&format!("CODECS=\"{},mp4a.40.2\",RESOLUTION=640x360", r("360p").track.codec)), "{master}");
+    assert_eq!(master.matches("#EXT-X-STREAM-INF").count(), 4, "{master}");
+    assert!(master.contains("TYPE=AUDIO,GROUP-ID=\"128k\",NAME=\"eng\",LANGUAGE=\"eng\",DEFAULT=YES"), "{master}");
+    assert!(master.contains("TYPE=AUDIO,GROUP-ID=\"128k\",NAME=\"spa\",LANGUAGE=\"spa\",DEFAULT=NO"), "{master}");
+    assert!(master.contains("TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"fra\",LANGUAGE=\"fra\""), "{master}");
+    assert!(master.contains("NAME=\"CC\"") && master.contains("NAME=\"eng (auto-generated)\",LANGUAGE=\"eng\""), "{master}");
+    // Fallback: a client without AV1 lands on H.264; one with AV1 starts on AV1.
+    let no_av1 = pick_variant(&master, |c| !c.starts_with("av01")).unwrap();
+    assert!(no_av1.0.starts_with("avc1.") && !no_av1.1.contains("av1_"), "{no_av1:?}");
+    let with_av1 = pick_variant(&master, |_| true).unwrap();
+    assert!(with_av1.0.starts_with("av01.") && with_av1.1.starts_with("av1_"), "{with_av1:?}");
+    // DASH: one video adaptation set per family, audio per language, text tracks.
+    let mpd = std::fs::read_to_string(folder.join("dash/manifest.mpd")).unwrap();
+    assert_eq!(mpd.matches("contentType=\"video\"").count(), 2, "{mpd}");
+    assert!(mpd.contains(&format!("codecs=\"{av1_codec}\"")) && mpd.contains("lang=\"eng\"") && mpd.contains("lang=\"spa\""), "{mpd}");
+    assert_eq!(mpd.matches("contentType=\"text\"").count(), 3, "{mpd}");
+
+    // Captions: mov_text, CEA-608 from the SEI, and speech recognition marked as such.
+    let vtt = |id: &str| {
+        let c = index.captions.iter().find(|c| c.id.starts_with(id)).unwrap_or_else(|| panic!("no {id}: {:?}", index.captions));
+        (c.clone(), std::fs::read_to_string(folder.join(&c.file.path)).unwrap())
+    };
+    assert!(vtt("cc_fra").1.contains("Bonjour"));
+    let (cc, text) = vtt("cc_608");
+    assert!(text.starts_with("WEBVTT") && text.contains("HELLO") && !cc.auto_generated, "{text}");
+    let (auto, text) = vtt("cc_auto");
+    assert!(auto.auto_generated && auto.language.as_deref() == Some("eng"), "{auto:?}");
+    assert!(text.contains("NOTE auto-generated") && text.contains("00:01.000 --> 00:02.500\nthis is a test"), "{text}");
+    // The commit record covers the caption files like every other output.
+    let record = tessera_connector::commit::unseal(&std::fs::read(folder.join("tessera.json")).unwrap()).unwrap();
+    assert_eq!(record["generation"], 2);
+    assert!(record["renditions"].as_array().unwrap().iter().any(|r| r["id"] == "av1_360p" && r["codec"] == av1_codec.as_str()));
+
+    // Through the edge: master and MPD, an AV1 playlist, segment and the captions.
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": id, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let base = serve_edge(&env).await;
+    let (st, m) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert_eq!(st, 200, "{m}");
+    assert!(m.contains(&format!("CODECS=\"{av1_codec},mp4a.40.2\"")) && m.contains("LANGUAGE=\"spa\"") && m.contains("TYPE=SUBTITLES"), "{m}");
+    let av1_line = m.lines().find(|l| l.contains("/hls/av1_360p/media.m3u8")).unwrap().to_string();
+    let (st, media_pl) = http_text(&format!("{base}{av1_line}")).await;
+    assert_eq!(st, 200, "{media_pl}");
+    let url = format!("{base}{av1_line}");
+    let frames = tokio::task::spawn_blocking(move || av1_frames(&url)).await.unwrap();
+    assert_eq!(frames, 250, "AV1 plays through the edge");
+    let cc_line = m.lines().find(|l| l.contains("cc_auto")).unwrap();
+    let cc_uri = cc_line.split("URI=\"").nth(1).unwrap().trim_end_matches('"');
+    let (st, cc_pl) = http_text(&format!("{base}{cc_uri}")).await;
+    let vtt_uri = cc_pl.lines().find(|l| l.contains("captions/cc_auto.vtt")).unwrap();
+    assert_eq!(st, 200);
+    let (st, body) = http_text(&format!("{base}{vtt_uri}")).await;
+    assert_eq!((st, body.contains("this is a test")), (200, true), "{body}");
+    let (st, mpd) = http_text(&format!("{base}/{pid}.mpd")).await;
+    assert_eq!(st, 200, "{mpd}");
+    assert!(mpd.contains(&format!("codecs=\"{av1_codec}\"")) && mpd.contains("/captions/cc_608.vtt?t="), "{mpd}");
+    env.t.cleanup().await;
+}
+
+/// EC-M08 beyond MP4: SRT and ASS subtitle streams in Matroska, and a QuickTime
+/// `c608` closed-caption track, become WebVTT tracks. Without `auto_captions` no
+/// ASR runs even where one is configured.
+#[tokio::test]
+async fn mkv_and_c608_subtitle_tracks_become_webvtt() {
+    let dir = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let mut media = test_media();
+    media.asr = Some(fake_asr(tools.path()));
+    let Some((env, _, _)) = Env::build_with(true, Mode::Inline, media).await else { return };
+    let t = env.tenant("a").await;
+    let p = |n: &str| dir.path().join(n);
+    std::fs::create_dir_all(p("in")).unwrap();
+    std::fs::write(p("en.srt"), "1\n00:00:00,500 --> 00:00:01,500\nHello\n").unwrap();
+    std::fs::write(p("de.ass"), "[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hallo {\\i1}Welt{\\i0}\n").unwrap();
+    std::fs::write(p("cc.scc"), "Scenarist_SCC V1.0\n\n00:00:01:00\t9420 9420 94ae 94ae 9452 9452 c845 4c4c 4f80 942f 942f\n\n00:00:03:00\t942c 942c\n\n").unwrap();
+    let made = ffmpeg_ok(&[
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=4", "-f", "lavfi", "-i", "sine=duration=4",
+        "-i", p("en.srt").to_str().unwrap(), "-i", p("de.ass").to_str().unwrap(),
+        "-map", "0", "-map", "1", "-map", "2", "-map", "3", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-c:s", "copy",
+        "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=ger", p("in/subs.mkv").to_str().unwrap(),
+    ])
+    .await;
+    if !made {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    assert!(ffmpeg_ok(&[
+        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=4", "-i", p("cc.scc").to_str().unwrap(),
+        "-map", "0", "-map", "1", "-c:v", "libx264", "-preset", "ultrafast", "-c:s", "copy", p("in/c608.mov").to_str().unwrap(),
+    ]).await);
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    for (file, want) in [("subs.mkv", vec![("cc_eng_2", "Hello"), ("cc_ger_3", "Hallo")]), ("c608.mov", vec![("cc_1", "HELLO")])] {
+        let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": format!("in/{file}")})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        assert_eq!(v["revisions"][0]["auto_captions"], false);
+        let id = v["id"].as_str().unwrap().to_string();
+        let v = env.until_state(&t, &id, &["committed"], 300).await;
+        assert_eq!(v["state"], "committed", "{file}: {v:#}");
+        let folder = dir.path().join("tessera").join(&id).join(v["current_revision_id"].as_str().unwrap());
+        let index: tessera_packager::manifest::Index = serde_json::from_slice(&std::fs::read(folder.join("index.json")).unwrap()).unwrap();
+        let ids: Vec<&str> = index.captions.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, want.iter().map(|w| w.0).collect::<Vec<_>>(), "{file}");
+        for (cid, text) in want {
+            let vtt = std::fs::read_to_string(folder.join(format!("captions/{cid}.vtt"))).unwrap();
+            assert!(vtt.starts_with("WEBVTT") && vtt.contains(text), "{file} {cid}: {vtt}");
+        }
+        let master = std::fs::read_to_string(folder.join("hls/master.m3u8")).unwrap();
+        assert!(master.contains("TYPE=SUBTITLES") && !master.contains("auto-generated"), "{master}");
+    }
+    env.t.cleanup().await;
 }

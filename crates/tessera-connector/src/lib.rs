@@ -7,9 +7,11 @@
 //! - [`commit`]: the revision commit protocol (tessera.json written last).
 //! - [`connection`]: the budgeted, counted I/O surface everything else uses.
 //! - [`drive`]: Google Drive sources by file id (Picker, `drive.file`).
+//! - [`agent`]: Tier C sources through the local agent and a relay (resumable).
 //!
 //! Change feeds are not implemented yet (Phase 1+).
 
+pub mod agent;
 pub mod capability;
 pub mod commit;
 pub mod config;

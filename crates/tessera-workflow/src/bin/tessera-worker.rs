@@ -47,6 +47,8 @@ fn main() -> anyhow::Result<()> {
         "TESSERA_D3_ENDPOINT",
         "TESSERA_D3_ACCESS_KEY_ID",
         "TESSERA_D3_SECRET_ACCESS_KEY",
+        "TESSERA_RELAY_URL",
+        "TESSERA_RELAY_KEY",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)

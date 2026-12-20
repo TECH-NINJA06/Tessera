@@ -20,6 +20,7 @@ use time::format_description::well_known::Rfc3339;
 
 pub mod accounts;
 pub mod admin;
+pub mod analytics;
 pub mod api_keys;
 pub mod assets;
 pub mod auth;
@@ -62,12 +63,14 @@ pub fn router(state: AppState) -> Router {
         .route("/connections/{id}/picker", get(oauth::picker))
         .route("/connections/{id}/verify", post(connections::verify))
         .route("/connections/{id}/health", get(connections::health))
+        .route("/connections/{id}/agent-token", post(connections::rotate_agent_token))
         .route("/assets", post(assets::create).get(assets::list))
         .route("/assets/{id}", get(assets::get).delete(janitor::delete_asset))
         .route("/assets/{id}/check-source", post(assets::check_source))
         .route("/assets/{id}/rungs", post(assets::add_rungs))
         .route("/usage", get(janitor::get_usage))
-        .route("/analytics/views", get(janitor::get_views))
+        .route("/analytics/views", get(analytics::get_views))
+        .route("/analytics/export", get(analytics::get_export))
         .route("/settings", get(janitor::get_settings).patch(janitor::patch_settings))
         .route("/watch-folders", post(watch::create).get(watch::list))
         .route("/watch-folders/{id}", get(watch::get).delete(watch::delete))
@@ -127,8 +130,9 @@ pub fn router(state: AppState) -> Router {
 }
 
 /// The dashboard (Phase 2 week 23): sign-up, onboarding (connect storage, register
-/// a video, watch it), assets, connections, webhooks, API keys, plan and usage. The
-/// session token stays in the tab's sessionStorage.
+/// a video, watch it), assets (with a per-asset QoE panel), viewer analytics (week
+/// 26: QoE cards, inline SVG series, breakdowns, export), connections, webhooks,
+/// API keys, plan and usage. The session token stays in the tab's sessionStorage.
 async fn dashboard() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("dashboard.html"))
 }

@@ -10,13 +10,21 @@
 // - `token`: a viewer token (signed playback IDs); `token-url`: your endpoint that
 //   returns `{"token": "…"}`, called when the edge refuses an expired token;
 // - `format`: `hls` (default) or `dash`; `autoplay`, `muted`, `loop`;
-// - `beacons="off"` disables QoE beacons.
+// - `beacons="off"` disables QoE beacons;
+// - `viewer-id`: your id for the viewer (unique-viewer counts). The edge hashes it
+//   with your tenant id before storing it; still, prefer an opaque id to an email.
 //
 // Playback: Safari plays HLS natively; elsewhere hls.js (HLS) or Shaka (DASH),
 // loaded from jsDelivr on first use. Captions come from the manifest (WebVTT) and
 // show in the native controls, which are keyboard and screen-reader accessible.
 // CMCD (session id, content id) rides on every request. Beacons go to
 // `<edge>/<playback-id>/beacon` every 10 s and on events.
+//
+// Codecs (week 29): assets may carry an AV1 ladder next to the H.264 one. The
+// player keeps one codec family per session: AV1 where `MediaSource.isTypeSupported`
+// says it decodes, else H.264. If AV1 then decodes poorly (EC-M09: over 10% of
+// frames dropped), the session falls back to H.264 and reloads in place; QoE
+// beacons name the rung with its family (`av1_720p`), so the fallback shows there.
 
 const HLS_JS = "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js";
 const SHAKA_JS = "https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.js";
@@ -104,6 +112,69 @@ export class QoeTracker {
   }
 }
 
+/** The codec family of an HLS CODECS attribute or a DASH codecs string. */
+export function codecFamily(codecs) {
+  const c = String(codecs || "").toLowerCase();
+  if (c.includes("av01")) return "av1";
+  if (c.includes("hvc1") || c.includes("hev1")) return "hevc";
+  return "h264";
+}
+
+/** The variants of an HLS master playlist: `{uri, bandwidth, codecs, width, height}`. */
+export function parseMasterVariants(text) {
+  const out = [];
+  const lines = String(text).split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].startsWith("#EXT-X-STREAM-INF:")) continue;
+    const attrs = {};
+    for (const m of lines[i].slice(18).matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)) attrs[m[1]] = m[2].replace(/^"|"$/g, "");
+    const [w, h] = (attrs.RESOLUTION || "0x0").split("x").map(Number);
+    out.push({ uri: (lines[i + 1] || "").trim(), bandwidth: Number(attrs.BANDWIDTH || 0), codecs: attrs.CODECS || "", width: w, height: h });
+  }
+  return out;
+}
+
+/** The video `codecs` of a variant (`av01.0.04M.08,mp4a.40.2` -> `av01.0.04M.08`). */
+function videoCodecs(codecs) {
+  return String(codecs).split(",").map((c) => c.trim()).filter((c) => !c.startsWith("mp4a") && !c.startsWith("ac-3") && !c.startsWith("ec-3") && !c.startsWith("opus"));
+}
+
+/**
+ * Pick the session's codec family and its variants. `isTypeSupported` is
+ * `MediaSource.isTypeSupported` (or a stand-in); `avoid` lists families this
+ * session has given up on (EC-M09). AV1 wins when supported: same quality, fewer bits.
+ */
+export function selectVariants(variants, isTypeSupported, avoid = []) {
+  const ok = (v) => videoCodecs(v.codecs).every((c) => isTypeSupported(`video/mp4; codecs="${c}"`));
+  const usable = variants.filter((v) => ok(v) && !avoid.includes(codecFamily(v.codecs)));
+  for (const family of ["av1", "hevc", "h264"]) {
+    const picked = usable.filter((v) => codecFamily(v.codecs) === family);
+    if (picked.length) return { family, variants: picked };
+  }
+  return { family: null, variants: [] };
+}
+
+/**
+ * EC-M09: "Device reports AV1 but decodes poorly". Fed the running totals of
+ * `getVideoPlaybackQuality()`; says "fallback" once more than `maxRatio` of the
+ * frames in a window of at least `minFrames` were dropped.
+ */
+export class DecodeHealth {
+  constructor(maxRatio = 0.1, minFrames = 120) {
+    this.maxRatio = maxRatio;
+    this.minFrames = minFrames;
+    this.base = null;
+  }
+  sample(totalFrames, droppedFrames) {
+    if (this.base === null || totalFrames < this.base.total) this.base = { total: totalFrames, dropped: droppedFrames };
+    const frames = totalFrames - this.base.total;
+    if (frames < this.minFrames) return null;
+    const ratio = (droppedFrames - this.base.dropped) / frames;
+    this.base = { total: totalFrames, dropped: droppedFrames };
+    return ratio > this.maxRatio ? "fallback" : null;
+  }
+}
+
 function newSessionId() {
   const a = new Uint8Array(12);
   crypto.getRandomValues(a);
@@ -136,6 +207,8 @@ export class TesseraPlayer extends Base {
     if (this.video) return;
     this.session = newSessionId();
     this.qoe = new QoeTracker(this.session);
+    this.avoid = [];
+    this.health = new DecodeHealth();
     this.video = document.createElement("video");
     this.video.controls = true;
     this.video.playsInline = true;
@@ -186,10 +259,16 @@ export class TesseraPlayer extends Base {
       await loadScript(SHAKA_JS);
       const player = new window.shaka.Player();
       await player.attach(v);
-      player.configure({ cmcd: { enabled: true, ...cmcd } });
+      // Shaka drops variants the browser cannot decode and keeps one codec family;
+      // the preference picks AV1 first unless this session fell back from it.
+      const preferred = this.avoid.includes("av1") ? ["avc1"] : ["av01", "avc1"];
+      player.configure({ cmcd: { enabled: true, ...cmcd }, preferredVideoCodecs: preferred });
       player.addEventListener("adaptation", () => {
         const t = player.getVariantTracks().find((x) => x.active);
-        if (t) this.track(this.qoe.switched(t.bandwidth, `${t.height}p`));
+        if (t) {
+          this.family = codecFamily(t.videoCodec);
+          this.track(this.qoe.switched(t.bandwidth, this.rungName(t.height)));
+        }
       });
       player.addEventListener("error", (e) => this.onFatal(e.detail));
       this.engine = player;
@@ -201,9 +280,18 @@ export class TesseraPlayer extends Base {
       await loadScript(HLS_JS);
       const Hls = window.Hls;
       const hls = new Hls({ cmcd, startPosition: position || -1 });
+      // One codec family per session (hls.js already drops what MSE cannot play).
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        const levels = hls.levels.map((l) => ({ codecs: [l.videoCodec, l.audioCodec].filter(Boolean).join(","), bandwidth: l.bitrate }));
+        const { family } = selectVariants(levels, (t) => window.MediaSource.isTypeSupported(t), this.avoid);
+        this.family = family;
+        for (let i = hls.levels.length - 1; i >= 0; i--) {
+          if (family && codecFamily(hls.levels[i].videoCodec) !== family && hls.levels.length > 1) hls.removeLevel(i);
+        }
+      });
       hls.on(Hls.Events.LEVEL_SWITCHED, (_, d) => {
         const l = hls.levels[d.level];
-        if (l) this.track(this.qoe.switched(l.bitrate, l.height ? `${l.height}p` : null));
+        if (l) this.track(this.qoe.switched(l.bitrate, l.height ? this.rungName(l.height) : null));
       });
       hls.on(Hls.Events.ERROR, (_, d) => {
         if (d.fatal) this.onFatal(d);
@@ -212,6 +300,21 @@ export class TesseraPlayer extends Base {
       hls.attachMedia(v);
       this.engine = hls;
     }
+  }
+
+  /** A rung label for QoE: `720p`, or `av1_720p` on the AV1 ladder. */
+  rungName(height) {
+    return `${this.family === "av1" ? "av1_" : ""}${height}p`;
+  }
+
+  /** EC-M09: AV1 decodes poorly here; finish the session on H.264. */
+  async codecFallback() {
+    if (this.family !== "av1" || this.avoid.includes("av1")) return;
+    this.avoid.push("av1");
+    const at = this.video.currentTime;
+    const playing = !this.video.paused;
+    await this.load(at);
+    if (playing) this.video.play().catch(() => {});
   }
 
   /** An expired token: ask the customer's endpoint for a new one and resume. */
@@ -256,7 +359,10 @@ export class TesseraPlayer extends Base {
     this.timer = setInterval(() => {
       if (this.qoe.startupMs === null) return;
       const q = v.getVideoPlaybackQuality?.();
-      if (q) this.qoe.droppedFrames = q.droppedVideoFrames;
+      if (q) {
+        this.qoe.droppedFrames = q.droppedVideoFrames;
+        if (this.health.sample(q.totalVideoFrames, q.droppedVideoFrames) === "fallback") this.codecFallback().catch((e) => this.fail(e));
+      }
       this.send("heartbeat", { position_s: Math.round(v.currentTime) });
     }, BEACON_EVERY_MS);
   }
@@ -267,7 +373,8 @@ export class TesseraPlayer extends Base {
 
   send(event, extra) {
     if (this.getAttribute("beacons") === "off" || !this.playbackId) return;
-    const body = JSON.stringify(this.qoe.beacon(event, { format: this.format, ...extra }));
+    const viewer = this.getAttribute("viewer-id");
+    const body = JSON.stringify(this.qoe.beacon(event, { format: this.format, ...(viewer ? { viewer_id: viewer.slice(0, 128) } : {}), ...extra }));
     const url = `${this.edge}/${this.playbackId}/beacon`;
     // text/plain: no CORS preflight; sendBeacon survives page unload.
     if (!(navigator.sendBeacon && navigator.sendBeacon(url, new Blob([body], { type: "text/plain" })))) {

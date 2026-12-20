@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -82,6 +83,25 @@ func main() {
 	}
 	if _, err := tessera.VerifyWebhook(env("WEBHOOK_SECRET"), h, []byte(env("WEBHOOK_BODY")+" "), 0, time.Unix(ts, 0)); err == nil {
 		log.Fatal("a tampered webhook verified")
+	}
+	views, err := c.AnalyticsViews(ctx, url.Values{"asset_id": {asset["id"].(string)}})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if _, ok := views["views"].(map[string]any)["sessions"].(float64); !ok {
+		log.Fatalf("views: %v", views)
+	}
+	rows, err := c.AnalyticsExport(ctx, url.Values{"table": {"sessions"}, "format": {"csv"}})
+	switch {
+	case errors.As(err, &apiErr) && apiErr.Code == "analytics.unavailable": // no ClickHouse behind this API
+	case err != nil:
+		log.Fatal(err)
+	default:
+		head, _ := io.ReadAll(rows)
+		rows.Close()
+		if !strings.HasPrefix(string(head), `"asset_id"`) {
+			log.Fatalf("export: %.80s", head)
+		}
 	}
 	fmt.Printf("OK go asset=%s rungs=%v\n", asset["id"], asset["rungs_materialized"])
 }

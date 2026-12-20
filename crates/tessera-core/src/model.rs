@@ -75,6 +75,10 @@ str_enum!(
         /// Google Drive (Tier B): sources picked by file id and read once; the
         /// connection's folder receives an archive copy of the renditions.
         Gdrive = "gdrive",
+        /// Customer hardware (NAS, disk) through the local agent (Tier C): sources are
+        /// read once over the agent's outbound tunnel; renditions are pinned in D3
+        /// (spec: "Local agent (Tier C)").
+        Agent = "agent",
     }
 );
 
@@ -86,16 +90,26 @@ impl Provider {
             Provider::Gcs => "gcs",
             Provider::Fs => "fs",
             Provider::Gdrive => "gdrive",
+            Provider::Agent => "agent",
         }
     }
 
     pub fn tier(self) -> Tier {
         match self {
-            Provider::Fs => Tier::C,
+            Provider::Fs | Provider::Agent => Tier::C,
             Provider::Gdrive => Tier::B,
             _ => Tier::A,
         }
     }
+}
+
+/// Is a connection's source read once and its renditions delivered from D3 only?
+/// Tier B drives, and Tier C through the agent (spec: "Storage tiers": Tier C is read
+/// "Once, streamed by the agent"; until write-back (Phase 3 week 28) D3 holds the
+/// only copy). The `fs` development provider is Tier C on paper but stands in for an
+/// object store, so it is not.
+pub fn read_once(provider: &str, tier: &str) -> bool {
+    tier == Tier::B.as_str() || provider == Provider::Agent.as_str()
 }
 
 str_enum!(

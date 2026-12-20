@@ -35,6 +35,10 @@ pub enum ConnectorError {
     /// for that file for 24 h, never retried sooner (spec: "Google Drive policy").
     #[error("downloads of this file are locked by the provider for up to 24 h: {0}")]
     DownloadLocked(opendal::Error),
+    /// Tier C: the local agent is offline and did not come back within the wait.
+    /// Not a failure: the job pauses and resumes when the agent returns (EC-S10).
+    #[error("the local agent is offline: {0}")]
+    AgentOffline(opendal::Error),
     #[error("storage error: {0}")]
     Storage(opendal::Error),
 }
@@ -49,6 +53,7 @@ impl ConnectorError {
             ConnectorError::ConditionFailed(_) => "storage.condition_failed",
             ConnectorError::Unsupported(_) => "connection.unsupported",
             ConnectorError::DownloadLocked(_) => "storage.download_locked",
+            ConnectorError::AgentOffline(_) => "agent.offline",
             ConnectorError::Storage(_) => "storage.error",
         }
     }
@@ -62,6 +67,7 @@ impl ConnectorError {
             | ConnectorError::ConditionFailed(e)
             | ConnectorError::Unsupported(e)
             | ConnectorError::DownloadLocked(e)
+            | ConnectorError::AgentOffline(e)
             | ConnectorError::Storage(e) => Some(e),
         }
     }
@@ -89,6 +95,9 @@ fn is_throttle(e: &opendal::Error) -> bool {
 }
 
 fn classify(e: opendal::Error) -> ConnectorError {
+    if e.to_string().contains(crate::agent::AGENT_OFFLINE) {
+        return ConnectorError::AgentOffline(e);
+    }
     if e.kind() == ErrorKind::PermissionDenied && e.to_string().contains(crate::drive::DOWNLOAD_LOCKED) {
         return ConnectorError::DownloadLocked(e);
     }
@@ -201,6 +210,9 @@ pub struct Connection {
     pub retry: RetryPolicy,
     /// `gdrive`: sources addressed `drive:<file id>` are read through the Drive API.
     drive: Option<Arc<crate::drive::DriveClient>>,
+    /// `agent` (Tier C): sources addressed `agent:<root>/<path>` are read through
+    /// the relay and the local agent's tunnel.
+    agent: Option<Arc<crate::agent::AgentClient>>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -236,6 +248,7 @@ impl Connection {
             config,
             op,
             drive: None,
+            agent: None,
         }
     }
 
@@ -255,6 +268,47 @@ impl Connection {
 
     pub fn drive(&self) -> Option<&crate::drive::DriveClient> {
         self.drive.as_deref()
+    }
+
+    /// Serve `agent:<root>/<path>` sources through the local agent.
+    pub fn with_agent(mut self, agent: crate::agent::AgentClient) -> Self {
+        self.agent = Some(Arc::new(agent));
+        self
+    }
+
+    pub fn agent(&self) -> Option<&crate::agent::AgentClient> {
+        self.agent.as_deref()
+    }
+
+    fn agent_source<'a>(&self, path: &'a str) -> Option<(&crate::agent::AgentClient, &'a str)> {
+        Some((self.agent.as_deref()?, crate::agent::source_path(path)?))
+    }
+
+    /// Is the source read once into D1, with renditions in the one-file-per-chunk
+    /// layout? Tier B drives and Tier C through the agent (see
+    /// [`tessera_core::model::read_once`]).
+    pub fn read_once(&self) -> bool {
+        self.tier() == Tier::B || self.agent.is_some()
+    }
+
+    /// Tier C before write-back (Phase 3 week 28): sources still come through the
+    /// agent, but outputs are written to (and read back from) `store`, D3. Commits
+    /// use `store`'s capabilities; the source's version token strength is kept.
+    pub fn with_output_store(&self, store: &Connection) -> Connection {
+        let config = ConnectionConfig {
+            scheme: store.config.scheme.clone(),
+            tier: Some(self.tier()),
+            options: store.config.options.clone(),
+            quota: None,
+            outside_probe: None,
+        };
+        let mut c = Connection::from_operator(self.name.clone(), config, store.op.clone());
+        let mut caps = store.capabilities();
+        caps.version_token = self.capabilities().version_token;
+        c.set_capabilities(caps);
+        c.agent = self.agent.clone();
+        c.max_budget_wait = self.max_budget_wait;
+        c
     }
 
     /// The Drive client and file id when `path` is a Drive source.
@@ -383,6 +437,9 @@ impl Connection {
         if let Some((drive, id)) = self.drive_source(path) {
             return self.attempt(spend, true, || drive.stat(id)).await;
         }
+        if let Some((agent, p)) = self.agent_source(path) {
+            return self.attempt(spend, true, || agent.stat(p)).await;
+        }
         self.attempt(spend, true, || {
             self.op.stat_options(path, StatOptions::default())
         })
@@ -405,6 +462,12 @@ impl Connection {
             self.stats.read_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             return Ok(bytes);
         }
+        if let Some((agent, p)) = self.agent_source(path) {
+            let bytes = self.attempt(spend, true, || agent.read_range(p, offset, len)).await?;
+            self.stats.reads.fetch_add(1, Ordering::Relaxed);
+            self.stats.read_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            return Ok(bytes);
+        }
         let buf = self
             .attempt(spend, true, || {
                 let opts = ReadOptions {
@@ -423,7 +486,7 @@ impl Connection {
     }
 
     pub async fn read_all(&self, path: &str) -> Result<Bytes, ConnectorError> {
-        if self.drive_source(path).is_some() {
+        if self.drive_source(path).is_some() || self.agent_source(path).is_some() {
             let size = self.stat(path).await?.content_length();
             return self.read_range(path, 0, size).await;
         }
@@ -467,6 +530,7 @@ impl Connection {
         data: Bytes,
         opts: WriteOptions,
     ) -> Result<Metadata, ConnectorError> {
+        self.writable()?;
         let len = data.len() as u64;
         let spend = Spend::request()
             .with_bytes(len)
@@ -488,8 +552,21 @@ impl Connection {
     }
 
     pub async fn delete(&self, path: &str) -> Result<(), ConnectorError> {
+        self.writable()?;
         self.attempt(Spend::request(), true, || self.op.delete(path))
             .await
+    }
+
+    /// An `agent` connection writes nothing until write-back (Phase 3 week 28); its
+    /// outputs go to D3 ([`Connection::with_output_store`]).
+    fn writable(&self) -> Result<(), ConnectorError> {
+        if self.scheme() == "agent" {
+            return Err(ConnectorError::Unsupported(opendal::Error::new(
+                ErrorKind::Unsupported,
+                "agent connections are read-only until write-back; outputs are pinned in D3",
+            )));
+        }
+        Ok(())
     }
 
     pub async fn exists(&self, path: &str) -> Result<bool, ConnectorError> {
@@ -607,6 +684,24 @@ mod tests {
         assert!(matches!(err, ConnectorError::NotFound(_)), "{err:?}");
         assert_eq!(err.type_code(), "storage.not_found");
         assert!(!c.exists("missing").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn agent_connections_write_nothing_until_write_back() {
+        let config = ConnectionConfig { scheme: "agent".into(), tier: Some(Tier::C), options: Default::default(), quota: None, outside_probe: None };
+        let placeholder = Operator::via_iter("memory", std::iter::empty::<(String, String)>()).unwrap();
+        let agent = crate::agent::AgentClient::new("http://127.0.0.1:9", tessera_core::SecretString::new("k"), uuid::Uuid::nil());
+        let c = Connection::from_operator("nas", config, placeholder).with_agent(agent);
+        assert!(c.read_once());
+        assert!(matches!(c.write("x", Bytes::new()).await, Err(ConnectorError::Unsupported(_))));
+        assert!(matches!(c.delete("x").await, Err(ConnectorError::Unsupported(_))));
+        // Outputs go to the store (D3); sources still to the agent.
+        let d3 = Connection::memory("d3");
+        let out = c.with_output_store(&d3);
+        out.write("d3/t/a/r/index.json", Bytes::from_static(b"{}")).await.unwrap();
+        assert_eq!(&d3.read_all("d3/t/a/r/index.json").await.unwrap()[..], b"{}");
+        assert!(out.read_once() && out.agent().is_some() && out.tier() == Tier::C);
+        assert!(!Connection::memory("m").read_once());
     }
 
     #[test]

@@ -80,9 +80,18 @@ pub fn examples() -> Vec<Example> {
         },
         ex("GET", "/v1/connections/{id}/health", &["conn"], None, 200, json!({"id": UUID, "state": "active", "credentials": {"valid": true}, "quota": [], "io": {}})),
         Example {
+            capture: &[("agent_conn", "/id")],
+            wait: Some(("/v1/connections/{id}", &["agent_conn"], "/state", json!("active"))),
+            ..ex("POST", "/v1/connections", &[], Some(json!({"name": "studio-nas", "provider": "agent"})), 201,
+                json!({"id": UUID, "name": "studio-nas", "provider": "agent", "tier": "C", "state": "verifying", "enrollment_token": "tsa_…",
+                       "agent": {"online": false, "last_seen": null, "agent_version": null, "token_created_at": TS}}))
+        },
+        ex("POST", "/v1/connections/{id}/agent-token", &["agent_conn"], None, 200,
+            json!({"id": UUID, "provider": "agent", "enrollment_token": "tsa_…", "agent": {"online": false, "token_created_at": TS}})),
+        Example {
             capture: &[("asset", "/id")],
             wait: Some(("/v1/assets/{id}", &["asset"], "/state", json!("committed"))),
-            ..ex("POST", "/v1/assets", &[], Some(json!({"connection_id": "{conn}", "path": "in/intro.mp4", "storage_policy": "lazy"})), 201, asset.clone())
+            ..ex("POST", "/v1/assets", &[], Some(json!({"connection_id": "{conn}", "path": "in/intro.mp4", "storage_policy": "lazy", "codecs": ["h264"], "auto_captions": false})), 201, asset.clone())
         },
         ex("GET", "/v1/assets", &[], None, 200, list(asset.clone())),
         ex("GET", "/v1/assets/{id}", &["asset"], None, 200, json!({"id": UUID, "state": "committed", "rungs_materialized": ["360p", "720p"], "rungs_pending": ["240p", "480p"], "revisions": [], "playback_ids": []})),
@@ -164,7 +173,10 @@ pub fn examples() -> Vec<Example> {
         ex("GET", "/v1/usage", &[], None, 200, json!({"from": TS, "to": TS, "usage": [{"kind": "encode.source_minutes", "quantity": 0.1, "events": 1}]})),
         ex("GET", "/v1/settings", &[], None, 200, json!({"tenant_id": UUID, "name": "Example Films", "superseded_grace_days": 7})),
         ex("PATCH", "/v1/settings", &[], Some(json!({"superseded_grace_days": 14})), 200, json!({"tenant_id": UUID, "superseded_grace_days": 14})),
-        ex("GET", "/v1/analytics/views", &[], None, 200, json!({"from": TS, "to": TS, "views": {"sessions": 0, "watch_seconds": 0.0, "rebuffer_seconds": 0.0, "sessions_with_errors": 0}})),
+        ex("GET", "/v1/analytics/views", &[], None, 200, json!({"from": TS, "to": TS, "source": "postgres", "views": {"sessions": 0, "watch_seconds": 0.0, "rebuffer_seconds": 0.0, "sessions_with_errors": 0}})),
+        // The examples run without ClickHouse; with it this streams NDJSON rows such as
+        // {"asset_id": "…", "session_id": "…", "started": "2026-12-13 09:00:00.000", "startup_ms": 640, …}.
+        ex("GET", "/v1/analytics/export", &[], None, 503, json!({"type": "urn:tessera:problem:analytics.unavailable", "title": "Analytics store unavailable", "status": 503, "code": "analytics.unavailable", "detail": "exports read ClickHouse (TESSERA_CLICKHOUSE_URL)"})),
         ex("GET", "/v1/billing", &[], None, 200, json!({"plan": "free", "month": {"encoded_minutes": 0.1, "delivered_minutes": 0.0}, "limits": {"encoded_minutes": 1000.0, "delivered_minutes": 100000.0}, "stripe": {"configured": true}})),
         ex("POST", "/v1/billing/checkout", &[], Some(json!({"plan": "pro"})), 201, json!({"id": "cs_test_a1B2c3", "url": "https://checkout.stripe.com/c/pay/cs_test_a1B2c3"})),
         Example {

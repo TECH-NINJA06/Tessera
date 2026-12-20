@@ -179,8 +179,8 @@ impl ConnectorOrigin {
         let err = |e: tessera_db::sqlx::Error| FetchError::Origin(format!("database: {e}"));
         let mut tx = db.tenant_read_tx(tenant).await.map_err(err)?;
         let row = connections::get(&mut tx, tenant, id).await.map_err(err)?.ok_or(FetchError::NotFound)?;
-        if row.tier == "B" {
-            // Drives are ingest sources and archives, never delivery origins.
+        if tessera_core::model::read_once(&row.provider, &row.tier) {
+            // Drives and agents are ingest sources, never delivery origins (D3 is).
             return Err(FetchError::BadPath);
         }
         let t = tenants::get(&mut tx, tenant).await.map_err(err)?.ok_or(FetchError::NotFound)?;

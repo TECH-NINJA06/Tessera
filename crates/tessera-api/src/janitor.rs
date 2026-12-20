@@ -96,6 +96,9 @@ async fn purge_d3(state: &AppState, prefix: &str) -> Result<(), Problem> {
 
 async fn purge_asset(state: &AppState, tenant: Uuid, asset: &assets::AssetRow, in_flight: bool) -> Result<(), Problem> {
     purge_d3(state, &tessera_connector::d3::D3::asset_prefix(tenant, asset.id)).await?;
+    if let Some(a) = &state.config.analytics {
+        a.delete_asset(tenant, asset.id).await.map_err(analytics_error)?;
+    }
     let (conn, root) = open(state, tenant, asset.connection_id).await?;
     let folder = format!("{root}/{}", asset.id);
     // Never the source: it lives outside Tessera's per-asset folders.
@@ -319,6 +322,21 @@ pub async fn background(state: AppState, retention_every: Duration) {
                 Ok(_) => {}
                 Err(p) => tracing::warn!(error = %p.title, "retention pass failed"),
             }
+            if let Some(a) = &state.config.analytics {
+                rollup_recent(a).await;
+            }
+        }
+    }
+}
+
+/// Roll QoE sessions up into daily aggregates for today and the two days before
+/// (late beacons land in the previous day's sessions; reruns replace rows).
+pub async fn rollup_recent(a: &tessera_analytics::Analytics) {
+    let today = OffsetDateTime::now_utc().date();
+    for back in 0..3 {
+        let day = today - time::Duration::days(back);
+        if let Err(e) = a.rollup_day(day).await {
+            tracing::warn!(error = %e, %day, "QoE daily rollup failed");
         }
     }
 }
@@ -392,33 +410,8 @@ pub async fn patch_settings(
     get_settings(State(state), auth).await
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ViewsQuery {
-    pub from: Option<String>,
-    pub to: Option<String>,
-    pub asset_id: Option<Uuid>,
-}
-
-/// `GET /v1/analytics/views?asset_id=&from=&to=`: viewer QoE from player beacons
-/// (default: last 7 days).
-pub async fn get_views(
-    State(state): State<AppState>,
-    auth: AuthContext,
-    ApiQuery(q): ApiQuery<ViewsQuery>,
-) -> Result<Json<Value>, Problem> {
-    let parse = |v: &Option<String>, field: &str| -> Result<Option<OffsetDateTime>, Problem> {
-        v.as_deref()
-            .map(|s| {
-                OffsetDateTime::parse(s, &Rfc3339)
-                    .map_err(|_| Problem::invalid("analytics.invalid", vec![FieldError::new(field, "must be RFC 3339")]))
-            })
-            .transpose()
-    };
-    let to = parse(&q.to, "to")?.unwrap_or_else(|| OffsetDateTime::now_utc() + time::Duration::minutes(1));
-    let from = parse(&q.from, "from")?.unwrap_or(to - time::Duration::days(7));
-    let mut tx = state.db.tenant_read_tx(auth.tenant_id).await?;
-    let v = tessera_db::qoe::views(&mut tx, auth.tenant_id, q.asset_id, from, to).await?;
-    tx.commit().await?;
-    Ok(Json(json!({"from": crate::ts(from), "to": crate::ts(to), "asset_id": q.asset_id, "views": v})))
+pub(crate) fn analytics_error(e: tessera_analytics::Error) -> Problem {
+    tracing::error!(error = %e, "analytics query failed");
+    Problem::new(StatusCode::SERVICE_UNAVAILABLE, "analytics.unavailable", "Analytics store unavailable")
+        .header(axum::http::header::RETRY_AFTER, "30")
 }

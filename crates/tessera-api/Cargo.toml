@@ -19,6 +19,7 @@ tessera-encode = { path = "../tessera-encode" }
 tessera-workflow = { path = "../tessera-workflow" }
 tessera-rangeproxy = { path = "../tessera-rangeproxy" }
 tessera-tokens = { path = "../tessera-tokens" }
+tessera-analytics = { path = "../tessera-analytics" }
 rand.workspace = true
 futures.workspace = true
 axum.workspace = true
@@ -44,6 +45,7 @@ argon2 = "0.5"
 
 [dev-dependencies]
 standardwebhooks = "1"
+tessera-analytics = { path = "../tessera-analytics" }
 tessera-connector.workspace = true
 tracing-subscriber.workspace = true
 time.workspace = true
@@ -54,3 +56,8 @@ tessera-packager = { path = "../tessera-packager" }
 tessera-db = { workspace = true, features = ["testing"] }
 tower.workspace = true
 tempfile.workspace = true
+tessera-relay = { path = "../tessera-relay" }
+tessera-agent = { path = "../tessera-agent" }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }

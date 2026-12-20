@@ -12,6 +12,7 @@
 //! `tessera-packager` re-cuts into CMAF segments. Video is normalized to constant
 //! frame rate (EC-M02) and rotation is applied by ffmpeg's autorotate (EC-M03).
 
+use crate::encoders::VideoEncoder;
 use crate::ffmpeg::X264Settings;
 use crate::plan::Rational;
 use crate::probe::{DEMUXER_WHITELIST, PROTOCOL_WHITELIST};
@@ -44,7 +45,14 @@ pub struct VideoOut {
     pub height: u32,
     pub cap_kbps: u32,
     pub path: String,
+    pub encoder: VideoEncoder,
 }
+
+/// AV1 quality targets: CRF on each encoder's own scale, capped by the rung's rate.
+const SVT_AV1_CRF: u32 = 35;
+const SVT_AV1_PRESET: u32 = 10;
+const AOM_CRF: u32 = 34;
+const AOM_CPU_USED: u32 = 8;
 
 #[derive(Debug, Clone)]
 pub struct AudioOut {
@@ -68,7 +76,8 @@ pub struct CaptionOut {
 }
 
 /// Subtitle codecs that convert to WebVTT (bitmap formats do not).
-pub const TEXT_SUBTITLE_CODECS: &[&str] = &["mov_text", "subrip", "srt", "webvtt", "ass", "ssa", "text"];
+/// `eia_608`: QuickTime `c608` closed-caption tracks, decoded by `cc_dec`.
+pub const TEXT_SUBTITLE_CODECS: &[&str] = &["mov_text", "subrip", "srt", "webvtt", "ass", "ssa", "text", "eia_608"];
 
 #[derive(Debug, Clone)]
 pub struct Thumbs {
@@ -121,6 +130,7 @@ fn video_output(
 ) -> Vec<String> {
     let buf = (o.cap_kbps as f32 * x.bufsize_factor).round() as u32;
     let off = start_frame % grid.gop_frames;
+    let gop = grid.gop_frames.to_string();
     let mut a = vec![s("-map"), format!("[{label}]")];
     if let Some(n) = frames {
         a.extend([s("-frames:v"), n.to_string()]);
@@ -134,27 +144,69 @@ fn video_output(
         s("-map_chapters"),
         s("-1"),
         s("-c:v"),
-        s("libx264"),
-        s("-preset"),
-        x.preset.clone(),
-        s("-profile:v"),
-        s("high"),
-        s("-crf"),
-        format!("{}", x.crf),
-        s("-maxrate"),
-        format!("{}k", o.cap_kbps),
-        s("-bufsize"),
-        format!("{buf}k"),
+        s(o.encoder.ffmpeg_name()),
+    ]);
+    match o.encoder {
+        VideoEncoder::X264 => a.extend([
+            s("-preset"),
+            x.preset.clone(),
+            s("-profile:v"),
+            s("high"),
+            s("-crf"),
+            format!("{}", x.crf),
+            s("-maxrate"),
+            format!("{}k", o.cap_kbps),
+            s("-bufsize"),
+            format!("{buf}k"),
+            s("-sc_threshold"),
+            s("0"),
+            s("-x264-params"),
+            format!("open-gop=0:vbv-init={}", x.vbv_init),
+        ]),
+        // Closed GOPs (`irefresh-type=2`: key frames), capped CRF (`mbr`).
+        VideoEncoder::SvtAv1 => a.extend([
+            s("-preset"),
+            SVT_AV1_PRESET.to_string(),
+            s("-crf"),
+            SVT_AV1_CRF.to_string(),
+            s("-svtav1-params"),
+            format!("irefresh-type=2:scd=0:mbr={}", o.cap_kbps),
+        ]),
+        // Real-time mode: about 10x faster than `good` at a modest efficiency cost;
+        // constrained quality (CRF with `-b:v` as the cap). Key frames are closed.
+        VideoEncoder::Aom => a.extend([
+            s("-usage"),
+            s("realtime"),
+            s("-cpu-used"),
+            AOM_CPU_USED.to_string(),
+            s("-row-mt"),
+            s("1"),
+            s("-tiles"),
+            s(if o.width >= 1280 { "2x2" } else { "2x1" }),
+            s("-crf"),
+            AOM_CRF.to_string(),
+            s("-b:v"),
+            format!("{}k", o.cap_kbps),
+            s("-maxrate"),
+            format!("{}k", o.cap_kbps),
+            s("-bufsize"),
+            format!("{buf}k"),
+        ]),
+    }
+    // AV1 encoders hand over the sequence header with the first packet: the init
+    // segment waits for it (`delay_moov`), or `av1C` would be empty.
+    let movflags = if o.encoder.codec() == crate::ladder::VideoCodec::Av1 {
+        "+frag_keyframe+empty_moov+delay_moov+default_base_moof+skip_trailer"
+    } else {
+        "+frag_keyframe+empty_moov+default_base_moof+skip_trailer+negative_cts_offsets"
+    };
+    a.extend([
         s("-g"),
-        grid.gop_frames.to_string(),
+        gop.clone(),
         s("-keyint_min"),
-        grid.gop_frames.to_string(),
-        s("-sc_threshold"),
-        s("0"),
+        gop,
         s("-force_key_frames"),
         format!("expr:eq(mod(n+{off},{}),0)", grid.gop_frames),
-        s("-x264-params"),
-        format!("open-gop=0:vbv-init={}", x.vbv_init),
         // SDR output, tagged: HDR sources are tone-mapped before this.
         s("-color_primaries"),
         s("bt709"),
@@ -165,7 +217,7 @@ fn video_output(
         s("-f"),
         s("mp4"),
         s("-movflags"),
-        s("+frag_keyframe+empty_moov+default_base_moof+skip_trailer+negative_cts_offsets"),
+        s(movflags),
         s("-video_track_timescale"),
         grid.timescale.to_string(),
         s("-fflags"),
@@ -242,6 +294,67 @@ fn caption_output(c: &CaptionOut) -> Vec<String> {
         a.extend([s("-output_ts_offset"), format!("{:.6}", -c.offset_s)]);
     }
     a.extend([s("-c:s"), s("webvtt"), s("-f"), s("webvtt"), c.path.clone()]);
+    a
+}
+
+/// The audio track `stream_index` as 16 kHz mono PCM, the input speech recognition
+/// expects (see [`crate::asr`]), on the video's timeline.
+pub fn asr_audio_args(src: &Source, stream_index: u32, offset_s: f64, path: &str) -> Vec<String> {
+    let mut a = input_args(src, vec![]);
+    let mut chain = String::from("asetpts=PTS-STARTPTS");
+    if offset_s > 0.001 {
+        chain.push_str(&format!(",adelay=delays={}:all=1", (offset_s * 1000.0).round() as u64));
+    }
+    a.extend(
+        ["-map", &format!("0:{stream_index}"), "-vn", "-sn", "-dn", "-af", &chain, "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", path]
+            .map(String::from),
+    );
+    a
+}
+
+/// Escape a filter option value twice: for the option parser (`\ ' :`), then for
+/// the filtergraph parser (`\ ' [ ] , ;`).
+fn filter_escape(v: &str) -> String {
+    let esc = |v: &str, special: &str| {
+        let mut o = String::with_capacity(v.len() + 8);
+        for c in v.chars() {
+            if special.contains(c) {
+                o.push('\\');
+            }
+            o.push(c);
+        }
+        o
+    };
+    esc(&esc(v, "\\':"), "\\'[],;")
+}
+
+/// EC-M08: CEA-608/708 captions carried inside the video stream (H.264/HEVC SEI,
+/// MPEG-2 user data) are frame side data, not a stream `-map` can select. The
+/// `movie` source decodes the video and exposes them as a subtitle output
+/// (`[out0+subcc]`), which ffmpeg's `cc_dec` turns into WebVTT. The source URL is
+/// the loopback range proxy, opened with the probed demuxer.
+pub fn closed_caption_args(src: &Source, path: &str) -> Vec<String> {
+    let mut a = vec![s("-hide_banner"), s("-v"), s("error"), s("-nostdin"), s("-y"), s("-f"), s("lavfi"), s("-i")];
+    let mut movie = format!("movie=filename={}", filter_escape(&src.url));
+    if !src.demuxer.is_empty() {
+        movie.push_str(&format!(":format_name={}", src.demuxer));
+    }
+    if let Some(vi) = src.video_stream {
+        movie.push_str(&format!(":stream_index={vi}"));
+    }
+    // Input options (`-reconnect 1`: the proxy answers open-ended ranges in
+    // windows) go to the source's demuxer and protocol as `format_opts`.
+    let opts: Vec<String> = src
+        .input_options
+        .chunks(2)
+        .filter_map(|kv| Some(format!("{}={}", kv[0].strip_prefix('-')?, kv.get(1)?)))
+        .collect();
+    if !opts.is_empty() {
+        movie.push_str(&format!(":format_opts={}", filter_escape(&opts.join(":"))));
+    }
+    movie.push_str("[out0+subcc]");
+    a.push(movie);
+    a.extend(["-map", "0:1", "-c:s", "webvtt", "-f", "webvtt", path].map(String::from));
     a
 }
 
@@ -410,7 +523,7 @@ mod tests {
 
     #[test]
     fn input_is_locked_down() {
-        let a = ladder_chunk_args(&src(), &grid(), 1463, 1587, &[VideoOut { width: 1280, height: 720, cap_kbps: 3000, path: "o.mp4".into() }], &X264Settings::default());
+        let a = ladder_chunk_args(&src(), &grid(), 1463, 1587, &[VideoOut { width: 1280, height: 720, cap_kbps: 3000, path: "o.mp4".into(), encoder: VideoEncoder::X264 }], &X264Settings::default());
         let i = a.iter().position(|x| x == "-i").unwrap();
         let before = &a[..i];
         assert!(before.windows(2).any(|w| w == ["-protocol_whitelist", PROTOCOL_WHITELIST]));
@@ -419,9 +532,29 @@ mod tests {
         assert!(a.iter().any(|x| x == "expr:eq(mod(n+13,50),0)"), "{a:?}");
         assert!(a.iter().any(|x| x.contains("negative_cts_offsets")));
         let hdr = Source { hdr_transfer: Some("smpte2084".into()), ..src() };
-        let a = ladder_chunk_args(&hdr, &grid(), 0, 100, &[VideoOut { width: 640, height: 360, cap_kbps: 800, path: "o.mp4".into() }], &X264Settings::default());
+        let a = ladder_chunk_args(&hdr, &grid(), 0, 100, &[VideoOut { width: 640, height: 360, cap_kbps: 800, path: "o.mp4".into(), encoder: VideoEncoder::X264 }], &X264Settings::default());
         let g = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
         assert!(g.contains("zscale=tin=smpte2084") && g.contains("tonemap=tonemap=hable"), "{g}");
+    }
+
+    #[test]
+    fn caption_and_asr_inputs() {
+        let a = closed_caption_args(&src(), "cc.vtt");
+        assert!(a.contains(&r"movie=filename=http\\://127.0.0.1\\:1/src:format_name=mov:stream_index=0:format_opts=reconnect=1[out0+subcc]".to_string()), "{a:?}");
+        let a = asr_audio_args(&src(), 2, 0.5, "a.wav");
+        assert!(a.join(" ").ends_with("-map 0:2 -vn -sn -dn -af asetpts=PTS-STARTPTS,adelay=delays=500:all=1 -ac 1 -ar 16000 -c:a pcm_s16le -f wav a.wav"), "{a:?}");
+    }
+
+    #[test]
+    fn av1_outputs() {
+        let out = |encoder| VideoOut { width: 1280, height: 720, cap_kbps: 1800, path: "o.mp4".into(), encoder };
+        let a = ladder_chunk_args(&src(), &grid(), 50, 100, &[out(VideoEncoder::X264), out(VideoEncoder::Aom)], &X264Settings::default());
+        let j = a.join(" ");
+        assert!(j.contains("-c:v libaom-av1 -usage realtime -cpu-used 8 -row-mt 1 -tiles 2x2 -crf 34 -b:v 1800k"), "{j}");
+        assert_eq!(a.iter().filter(|x| x.contains("delay_moov")).count(), 1, "AV1 only");
+        assert_eq!(a.iter().filter(|x| *x == "expr:eq(mod(n+0,50),0)").count(), 2, "one GOP grid for both");
+        let a = ladder_chunk_args(&src(), &grid(), 0, 100, &[out(VideoEncoder::SvtAv1)], &X264Settings::default());
+        assert!(a.join(" ").contains("-c:v libsvtav1 -preset 10 -crf 35 -svtav1-params irefresh-type=2:scd=0:mbr=1800"), "{a:?}");
     }
 
     #[test]
@@ -432,7 +565,7 @@ mod tests {
             columns: 10, rows: 10,
         };
         let audio = [AudioOut { stream_index: 1, bitrate_kbps: 128, channels: 2, offset_s: 0.04, path: "a.mp4".into() }];
-        let v = VideoOut { width: 640, height: 360, cap_kbps: 800, path: "v.mp4".into() };
+        let v = VideoOut { width: 640, height: 360, cap_kbps: 800, path: "v.mp4".into(), encoder: VideoEncoder::X264 };
         let cc = [CaptionOut { stream_index: 2, offset_s: 0.0, path: "cc.vtt".into() }];
         let a = fast_start_args(&src(), &grid(), Some(&v), &audio, &cc, Some(&thumbs), &X264Settings::default());
         assert!(a.windows(2).any(|w| w == ["-map", "0:2"]) && a.iter().any(|x| x == "webvtt"));

@@ -41,9 +41,10 @@ const PART_TRIES: u32 = 5;
 const STALE: Duration = Duration::from_secs(48 * 3600);
 const SOURCE: &str = "source";
 
-/// Does this connection's source need a D1 copy? (Tier B: read once.)
+/// Does this connection's source need a D1 copy? (Tier B, and Tier C through the
+/// agent: read once.)
 pub fn needs_copy(conn: &Connection) -> bool {
-    conn.tier() == Tier::B
+    conn.read_once()
 }
 
 pub fn dir(deps: &Deps, revision: Uuid) -> PathBuf {
@@ -175,8 +176,14 @@ pub async fn ensure(
 }
 
 /// Map a connector error to the step outcome the policy asks for.
-fn classify(e: ConnectorError) -> StepError {
+pub(crate) fn classify(e: ConnectorError) -> StepError {
     match &e {
+        // EC-S10: paused, not failed; the part log resumes the copy when it returns.
+        ConnectorError::AgentOffline(_) => StepError::Paused {
+            code: "agent.offline".into(),
+            detail: "the local agent is offline; the job resumes when it reconnects".into(),
+            retry_after: Duration::from_secs(30),
+        },
         ConnectorError::DownloadLocked(_) => StepError::Paused {
             code: "storage.download_locked".into(),
             detail: "the provider locked downloads of this file (403 downloadQuotaExceeded); the job resumes in 24 h".into(),

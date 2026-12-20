@@ -7,7 +7,11 @@
 //! - [`probe`]: ffprobe the source and decide whether it can be processed.
 //! - [`ffmpeg`]: the ffmpeg/x264 command for one chunk: one decode, every rung,
 //!   keyframes forced onto the absolute GOP grid so all rungs align for ABR.
+//! - [`encoders`]: which encoders this ffmpeg has (SVT-AV1 or libaom for AV1).
+//! - [`asr`]: speech-to-text captions through an external command (Whisper).
 
+pub mod asr;
+pub mod encoders;
 pub mod ffmpeg;
 pub mod job;
 pub mod ladder;
