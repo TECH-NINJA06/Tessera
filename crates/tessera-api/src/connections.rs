@@ -25,6 +25,7 @@ use crate::auth::AuthContext;
 use crate::extract::{ApiJson, ApiQuery, PageParams, path_id};
 use crate::problem::{FieldError, Problem};
 use tessera_connector::provider::{self as providers, ConnectionOptions, Credentials};
+use crate::regions;
 use crate::state::AppState;
 use crate::{ts, verify};
 
@@ -52,6 +53,13 @@ pub struct CreateConnection {
     /// Set by the connect flow (never by callers): the scopes Google granted.
     #[serde(skip)]
     pub oauth_scope: Option<String>,
+    /// Tessera region to home the connection in when its bucket region does not
+    /// say (drives, agents, fs); default: the region serving `region`.
+    #[serde(default)]
+    pub home_region: Option<String>,
+    /// gdrive and agent: the connection of your own bucket their videos stream from.
+    #[serde(default)]
+    pub streaming_connection_id: Option<Uuid>,
     #[serde(default)]
     pub credentials: Credentials,
 }
@@ -71,6 +79,8 @@ pub fn view(row: &ConnectionRow) -> Value {
         "created_at": ts(row.created_at),
         "updated_at": ts(row.updated_at),
         "verified_at": row.verified_at.map(ts),
+        "home_region": row.region,
+        "streaming_connection_id": row.streaming_connection_id,
     });
     if let Value::Object(opts) = &row.options.0 {
         for (k, val) in opts {
@@ -117,12 +127,22 @@ async fn with_agents(state: &AppState, tenant: Uuid, mut views: Vec<Value>) -> R
     }
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let rows = tessera_db::agents::list(&mut tx, tenant, &ids).await?;
+    let queued = tessera_db::writebacks::counts(&mut tx, tenant, &ids).await?;
     tx.commit().await?;
     let now = time::OffsetDateTime::now_utc();
     for v in &mut views {
         if let Some(a) = rows.iter().find(|a| v["id"] == a.connection_id.to_string()) {
+            let online = a.online && a.last_seen.is_some_and(|t| now - t < AGENT_STALE);
+            let mut writeback = json!({"pending": 0, "running": 0, "done": 0, "failed": 0});
+            for (_, state, n) in queued.iter().filter(|(c, _, _)| *c == a.connection_id) {
+                writeback[state.as_str()] = json!(n);
+            }
             v["agent"] = json!({
-                "online": a.online && a.last_seen.is_some_and(|t| now - t < AGENT_STALE),
+                "online": online,
+                // Offline (week 28): playback continues from the streaming bucket, ingests pause,
+                // write-backs queue; `health` turns `agent.offline` after 15 minutes.
+                "offline_for_s": (!online).then(|| a.last_seen.map(|t| (now - t).whole_seconds())).flatten(),
+                "writeback": writeback,
                 "last_seen": a.last_seen.map(ts),
                 "connected_at": a.connected_at.map(ts),
                 "agent_version": a.agent_version,
@@ -196,6 +216,10 @@ pub async fn create_connection_full(
             String::new()
         }
     };
+    let home_region = regions::home_region(state, req.home_region.as_deref(), req.region.as_deref()).unwrap_or_else(|e| {
+        errs.push(e);
+        None
+    });
     let options = ConnectionOptions {
         bucket: req.bucket,
         region: req.region,
@@ -221,6 +245,9 @@ pub async fn create_connection_full(
     {
         errs.push(FieldError::new("endpoint", m));
     }
+    if req.streaming_connection_id.is_some() && !tessera_core::model::read_once(req.provider.as_str(), options.tier(req.provider).as_str()) {
+        errs.push(FieldError::new("streaming_connection_id", "only for gdrive and agent connections: other storage is streamed from directly"));
+    }
     if !errs.is_empty() {
         return Err(Problem::invalid("connection.invalid_options", errs));
     }
@@ -228,6 +255,11 @@ pub async fn create_connection_full(
     let id = ids::new_id();
     let verification_id = ids::new_id();
     let mut tx = state.db.tenant_tx(tenant).await?;
+    // A pinned tenant's storage must be homed in one of its regions.
+    let allowed = tessera_db::tenants::get(&mut tx, tenant).await?.map(|t| t.regions_allowed).unwrap_or_default();
+    if !tessera_core::region::allows(&allowed, home_region.as_deref().unwrap_or("")) {
+        return Err(regions::not_allowed(home_region.as_deref().unwrap_or("none"), &allowed));
+    }
     let dek = state.tenant_dek(&mut tx, tenant).await?;
     let sealed = vault::seal(
         &dek,
@@ -236,7 +268,10 @@ pub async fn create_connection_full(
     );
     drop(dek);
     let options_json = serde_json::to_value(&options).expect("options serialize");
-    let row = connections::insert(
+    if let Some(bucket) = req.streaming_connection_id {
+        check_streaming(state, &mut tx, tenant, &allowed, bucket).await?;
+    }
+    let mut row = connections::insert(
         &mut tx,
         &NewConnection {
             id,
@@ -248,6 +283,7 @@ pub async fn create_connection_full(
             options: &options_json,
             credentials: &sealed,
             verification_id,
+            region: home_region.as_deref(),
         },
     )
     .await
@@ -263,6 +299,11 @@ pub async fn create_connection_full(
             e.into()
         }
     })?;
+    if let Some(bucket) = req.streaming_connection_id
+        && let Some(r) = connections::set_streaming(&mut tx, tenant, id, bucket).await?
+    {
+        row = r;
+    }
     let token = (req.provider == Provider::Agent).then(ids::new_agent_token);
     if let Some(t) = &token {
         tessera_db::agents::set_token(&mut tx, tenant, id, &ids::agent_token_sha256(t.expose())).await?;
@@ -270,6 +311,63 @@ pub async fn create_connection_full(
     tx.commit().await?;
     verify::spawn(state.clone(), tenant, id, verification_id, KitProfile::Connect);
     Ok((row, token))
+}
+
+/// A streaming bucket is another live connection of the tenant that can deliver (not
+/// a drive or an agent), homed where the tenant allows.
+async fn check_streaming(state: &AppState, tx: &mut tessera_db::Tx, tenant: Uuid, allowed: &[String], bucket: Uuid) -> Result<(), Problem> {
+    let invalid = |m: &str| Problem::invalid("connection.invalid_options", vec![FieldError::new("streaming_connection_id", m)]);
+    let row = connections::get(tx, tenant, bucket).await?.ok_or_else(|| invalid("no such connection"))?;
+    if tessera_core::model::read_once(&row.provider, &row.tier) {
+        return Err(invalid("must be a bucket: a drive or an agent cannot stream to viewers"));
+    }
+    let home = state.home_of(&row);
+    if !tessera_core::region::allows(allowed, home.as_deref().unwrap_or("")) {
+        return Err(regions::not_allowed(home.as_deref().unwrap_or("none"), allowed));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchConnection {
+    pub streaming_connection_id: Uuid,
+}
+
+/// `PATCH /v1/connections/{id}`: choose the bucket a drive's or agent's videos stream
+/// from. Fixed once assets use it: their streaming copies live there.
+pub async fn patch(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+    ApiJson(req): ApiJson<PatchConnection>,
+) -> Result<Json<Value>, Problem> {
+    let tenant = auth.tenant_id;
+    let id = path_id(&id, "connection")?;
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let row = connections::get(&mut tx, tenant, id).await?.ok_or_else(|| Problem::not_found("connection"))?;
+    if !tessera_core::model::read_once(&row.provider, &row.tier) {
+        return Err(Problem::invalid(
+            "connection.invalid_options",
+            vec![FieldError::new("streaming_connection_id", "only for gdrive and agent connections: other storage is streamed from directly")],
+        ));
+    }
+    let allowed = tessera_db::tenants::get(&mut tx, tenant).await?.map(|t| t.regions_allowed).unwrap_or_default();
+    check_streaming(&state, &mut tx, tenant, &allowed, req.streaming_connection_id).await?;
+    if row.streaming_connection_id.is_some_and(|b| b != req.streaming_connection_id) {
+        let in_use = connections::count_assets(&mut tx, tenant, id).await?;
+        if in_use > 0 {
+            return Err(Problem::new(StatusCode::CONFLICT, "connection.in_use", "Connection in use")
+                .detail(format!("{in_use} asset(s) stream from the current bucket; delete them first, or add a second connection"))
+                .with("assets", in_use));
+        }
+    }
+    let row = connections::set_streaming(&mut tx, tenant, id, req.streaming_connection_id)
+        .await?
+        .ok_or_else(|| Problem::not_found("connection"))?;
+    tx.commit().await?;
+    state.edge_cache.invalidate();
+    Ok(Json(with_agents(&state, tenant, vec![view(&row)]).await?.remove(0)))
 }
 
 pub async fn list(
@@ -377,6 +475,12 @@ pub async fn delete(
         )
         .detail(format!("{in_use} asset(s) use this connection; delete them first"))
         .with("assets", in_use));
+    }
+    let streaming = connections::count_streaming_from(&mut tx, tenant, id).await?;
+    if streaming > 0 {
+        return Err(Problem::new(StatusCode::CONFLICT, "connection.in_use", "Connection in use")
+            .detail(format!("{streaming} connection(s) stream from this bucket; delete them first"))
+            .with("connections", streaming));
     }
     let row = connections::soft_delete(&mut tx, tenant, id)
         .await?

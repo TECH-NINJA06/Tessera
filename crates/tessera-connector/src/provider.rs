@@ -442,7 +442,7 @@ pub fn opendal_options(
                 }
             }
         }
-        // Reads go to the agent; nothing is written to it before write-back.
+        // Reads go to the agent; outputs reach it by write-back only.
         Provider::Agent => {}
         Provider::Fs => {
             let root = o.path.as_deref().unwrap_or_default();

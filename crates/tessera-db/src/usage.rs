@@ -12,6 +12,13 @@ pub const STORAGE_BYTES_WRITTEN: &str = "storage.bytes_written";
 pub const DELIVERY_BYTES: &str = "delivery.bytes";
 pub const DELIVERY_REQUESTS: &str = "delivery.requests";
 pub const UPLOAD_BYTES: &str = "upload.bytes";
+/// Bytes and objects deleted from the streaming bucket by idle eviction (opt-in).
+pub const D3_BYTES_EVICTED: &str = "streaming.bytes_evicted";
+pub const D3_OBJECTS_EVICTED: &str = "streaming.objects_evicted";
+/// Bytes copied back into the streaming bucket from the customer's copy (re-materialization).
+pub const D3_BYTES_REMATERIALIZED: &str = "streaming.bytes_restored";
+/// Tier C outputs copied to the customer's folder through the agent.
+pub const WRITEBACK_BYTES: &str = "writeback.bytes";
 
 #[allow(clippy::too_many_arguments)]
 pub async fn record(

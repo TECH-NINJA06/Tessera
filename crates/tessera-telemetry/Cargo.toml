@@ -1,0 +1,23 @@
+[package]
+name = "tessera-telemetry"
+description = "Tessera OpenTelemetry traces: one trace per job, a sampled trace per playback session, region-tagged spans."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Export spans over OTLP/HTTP (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+otlp = ["dep:opentelemetry-otlp"]
+# An in-memory span collector for tests.
+testing = ["opentelemetry_sdk/testing"]
+
+[dependencies]
+opentelemetry = { version = "0.31", default-features = false, features = ["trace"] }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client"], optional = true }
+tracing-opentelemetry = { version = "0.32", default-features = false }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+sha2.workspace = true

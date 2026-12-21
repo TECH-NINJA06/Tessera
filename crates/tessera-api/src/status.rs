@@ -56,12 +56,6 @@ pub async fn status_json(State(state): State<AppState>) -> Json<Value> {
         }
         None => components.push(component("jobs", false, false, json!({"engine": engine}))),
     }
-    if let Some(d3) = &state.config.d3 {
-        let t = Instant::now();
-        let ok = d3.conn.operator().list_with(&format!("{}/", tessera_connector::d3::PREFIX)).limit(1).await.is_ok()
-            || d3.conn.exists(tessera_connector::d3::PREFIX).await.is_ok();
-        components.push(component("d3", ok, false, json!({"latency_ms": (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0})));
-    }
     let overall = if components.iter().any(|c| c["status"] == "outage") {
         "outage"
     } else if components.iter().any(|c| c["status"] == "degraded") {
@@ -91,7 +85,7 @@ h1{font-size:20px}.row{display:flex;justify-content:space-between;padding:10px 0
 .operational{color:#12805c}.degraded{color:#b54708}.outage{color:#b42318}.muted{color:#667085;font-size:13px}</style></head>
 <body><h1>Tessera status: <span id="overall">…</span></h1><div id="rows"></div><p class="muted" id="at"></p>
 <script>
-const names={api:'API',database:'Control database',jobs:'Processing',webhooks:'Webhook delivery',watch_folders:'Watch folders',d3:'Tier B delivery storage (D3)'};
+const names={api:'API',database:'Control database',jobs:'Processing',webhooks:'Webhook delivery',watch_folders:'Watch folders'};
 async function load(){try{const s=await (await fetch('/status.json')).json();
 document.getElementById('overall').textContent=s.status.replace('_',' ');document.getElementById('overall').className=s.status;
 document.getElementById('rows').innerHTML=s.components.map(c=>`<div class="row"><span>${names[c.name]||c.name}</span><span class="${c.status}">${c.status}</span></div>`).join('');

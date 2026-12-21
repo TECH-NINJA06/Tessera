@@ -6,18 +6,10 @@
 use uuid::Uuid;
 
 /// (tenant, asset) of a shield path:
-/// - `/d3/<tenant>/<asset>/<revision>/<path>`
 /// - `/t/<tenant>/<connection>/<root...>/<asset>/<revision>/<path>`: the first two
 ///   consecutive UUID segments after the connection.
 pub fn target_of(path: &str) -> Option<(Uuid, Uuid)> {
     let uuid = |s: &str| Uuid::parse_str(s).ok().filter(|_| s.len() == 36);
-    if let Some(rest) = path.strip_prefix("/d3/") {
-        let mut it = rest.split('/');
-        let tenant = uuid(it.next()?)?;
-        let asset = uuid(it.next()?)?;
-        uuid(it.next()?)?;
-        return Some((tenant, asset));
-    }
     let rest = path.strip_prefix("/t/")?;
     let segs: Vec<&str> = rest.split('/').collect();
     let tenant = uuid(segs.first()?)?;
@@ -37,7 +29,6 @@ mod tests {
     #[test]
     fn targets() {
         let (t, c, a, r) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        assert_eq!(target_of(&format!("/d3/{t}/{a}/{r}/cmaf/720p/chunk_00001.mp4")), Some((t, a)));
         assert_eq!(target_of(&format!("/t/{t}/{c}/tessera/{a}/{r}/cmaf/720p/seg_00001.m4s")), Some((t, a)));
         assert_eq!(target_of(&format!("/t/{t}/{c}/{a}/{r}/hls/master.m3u8")), Some((t, a)));
         assert_eq!(target_of(&format!("/t/{t}/{c}/tessera/{a}/x/seg.m4s")), None);

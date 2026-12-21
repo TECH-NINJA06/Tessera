@@ -370,15 +370,16 @@ fn commit_body(
 }
 
 /// The commit record, also in the mirror (written after the drive's commit, so D3
-/// never claims a generation the drive does not have).
-async fn mirror_commit(l: &Loaded, body: &Value) -> Result<(), StepError> {
+/// never claims a generation the drive does not have); then the D3 accounting and
+/// (Tier C) the write-back ([`crate::d3::after_commit`]).
+async fn mirror_commit(deps: &Deps, l: &Loaded, body: &Value) -> Result<(), StepError> {
     if let Some(m) = &l.mirror {
         m.conn
             .write(&format!("{}/{}", m.prefix, commit::COMMIT_FILE), commit::seal(body))
             .await
             .map_err(retry)?;
     }
-    Ok(())
+    crate::d3::after_commit(deps, l, body["generation"].as_u64().unwrap_or(0)).await
 }
 
 fn commit_err(e: CommitError) -> StepError {
@@ -664,7 +665,7 @@ pub async fn fast_start(
     commit::commit_generation(&l.conn, &prefix, &records, &body, 1)
         .await
         .map_err(commit_err)?;
-    mirror_commit(&l, &body).await?;
+    mirror_commit(deps, &l, &body).await?;
     let checksum = sha256_hex(&commit::seal(&body));
 
     let ids: Vec<String> = renditions.iter().map(|r| r.id.clone()).collect();
@@ -1450,7 +1451,7 @@ pub async fn encode_ladder(
     commit::commit_generation(&l.conn, &prefix, &layered.records, &body, 2)
         .await
         .map_err(commit_err)?;
-    mirror_commit(&l, &body).await?;
+    mirror_commit(deps, &l, &body).await?;
     let checksum = sha256_hex(&commit::seal(&body));
 
     let encode_s = started.elapsed().as_secs_f64();
@@ -1779,7 +1780,7 @@ pub async fn rung_job(
             commit::commit_generation(&l.conn, &prefix, &lay.records, &body, next)
                 .await
                 .map_err(commit_err)?;
-            mirror_commit(&l, &body).await?;
+            mirror_commit(deps, &l, &body).await?;
             let detail = json!({"chunks": lay.chunks, "speculative_attempts": lay.speculative, "chunk_encode_s": lay.chunk_times});
             tracing::info!(revision = %l.rev.id, generation = next, ?added, ?removed, "rungs changed");
             (next, sha256_hex(&commit::seal(&body)), lay.renditions, vec![(lay.records, detail)])

@@ -75,6 +75,7 @@ pub fn document() -> Value {
             },
             "/v1/connections/{id}": {
                 "get": with_id(op("Get a connection (state, capabilities, conformance report)", "connections", None, ok("200", "The connection", "Connection"), &[("404", "resource.not_found")], false)),
+                "patch": with_id(op("Choose the bucket a gdrive or agent connection's videos stream from (your own; fixed once assets use it)", "connections", Some("PatchConnection"), ok("200", "The connection", "Connection"), &[("404", "resource.not_found"), ("409", "connection.in_use"), ("422", "connection.invalid_options")], true)),
                 "delete": with_id(op("Delete a connection (its sealed credentials are destroyed)", "connections", None, ok("200", "Deleted", "Connection"), &[("404", "resource.not_found"), ("409", "connection.in_use")], true)),
             },
             "/v1/connections/google/authorize": {
@@ -93,7 +94,7 @@ pub fn document() -> Value {
                 "get": with_id(op("Credential validity, quota burn, I/O and last error", "connections", None, ok("200", "Health", "ConnectionHealth"), &[("404", "resource.not_found")], false)),
             },
             "/v1/assets": {
-                "post": op("Register an existing file by path; its job graph starts", "assets", Some("CreateAsset"), ok("201", "Created, state `pending`", "Asset"), &[("409", "connection.not_active"), ("422", "asset.invalid"), ("503", "workflow.unavailable")], true),
+                "post": op("Register an existing file by path; its job graph starts", "assets", Some("CreateAsset"), ok("201", "Created, state `pending`", "Asset"), &[("402", "d3.quota_exceeded"), ("409", "connection.not_active"), ("422", "asset.invalid"), ("503", "workflow.unavailable")], true),
                 "get": list("List assets", "assets", "Asset"),
             },
             "/v1/assets/{id}": {
@@ -102,6 +103,9 @@ pub fn document() -> Value {
             },
             "/v1/assets/{id}/rungs": {
                 "post": with_id(op("Force materialization of named rungs on the committed revision (a new tessera.json generation; new sessions see them)", "assets", Some("AddRungs"), json!({"200": {"description": "Already materialized"}, "202": {"description": "Materialization queued: `{job_id, rungs}`"}}), &[("404", "resource.not_found"), ("409", "asset.not_ready"), ("409", "rungs.busy"), ("422", "rungs.invalid"), ("503", "workflow.unavailable")], true)),
+            },
+            "/v1/assets/{id}/writeback": {
+                "post": with_id(op("Tier C: copy the current revision's outputs to the agent's folder again (queued; runs when the agent is online; identical files are not resent)", "assets", None, json!({"202": {"description": "Queued: `{asset_id, revision_id, writeback: {state, generation, done_generation, attempts, files, bytes, error}}`"}}), &[("404", "resource.not_found"), ("409", "writeback.not_agent"), ("409", "asset.not_ready")], true)),
             },
             "/v1/signup": {
                 "post": {"summary": "Create an account (no auth): a tenant, its owner, a first API key (secret shown once) and a dashboard session. Processing and publishing wait for email verification", "tags": ["account"], "security": [],
@@ -204,6 +208,9 @@ pub fn document() -> Value {
                 "get": op("Tenant settings", "account", None, ok("200", "Settings", "Settings"), &[], false),
                 "patch": op("Update tenant settings", "account", Some("Settings"), ok("200", "Settings", "Settings"), &[("422", "settings.invalid")], true),
             },
+            "/v1/regions": {
+                "get": op("Regions this Tessera runs in (workers, shields), for region pinning and connection placement", "account", None, ok("200", "Regions", "Regions"), &[], false),
+            },
         },
         "components": {
             "securitySchemes": {
@@ -233,6 +240,8 @@ pub fn document() -> Value {
                     "bucket": {"type": "string"}, "region": {"type": "string"}, "endpoint": {"type": "string", "format": "uri"},
                     "account_id": {"type": "string", "description": "R2"}, "path": {"type": "string", "description": "fs (development only)"},
                     "emulate_drive": {"type": "boolean", "description": "fs (development only): behave like a Tier B drive"},
+                    "home_region": {"type": "string", "description": "Tessera region (GET /v1/regions) to home the connection in when its bucket region does not say (drives, agents, fs). Default: the region serving `region`. Its jobs run there and the edge reads through that region's shield."},
+                    "streaming_connection_id": {"type": "string", "format": "uuid", "description": "gdrive and agent: a connection of your own bucket (B2, R2, S3, ...) that their videos stream from; needed before the first asset. Tessera stores no media itself."},
                     "credentials": {"type": "object", "properties": {
                         "access_key_id": {"type": "string"}, "secret_access_key": {"type": "string", "writeOnly": true},
                         "service_account_json": {"description": "GCS key, object or string", "writeOnly": true},
@@ -241,7 +250,11 @@ pub fn document() -> Value {
                         "client_secret": {"type": "string", "writeOnly": true}
                     }}
                 }},
+                "PatchConnection": {"type": "object", "required": ["streaming_connection_id"], "additionalProperties": false, "properties": {
+                    "streaming_connection_id": {"type": "string", "format": "uuid", "description": "gdrive and agent: a connection of your own bucket (B2, R2, S3, ...) that their videos stream from; needed before the first asset. Tessera stores no media itself."}
+                }},
                 "Connection": {"type": "object", "properties": {
+                    "streaming_connection_id": {"type": ["string", "null"], "format": "uuid", "description": "gdrive and agent: the bucket their videos stream from"},
                     "id": {"type": "string", "format": "uuid"}, "name": {"type": "string"}, "provider": {"type": "string"},
                     "tier": {"enum": ["A", "B", "C"]}, "root": {"type": "string"},
                     "state": {"enum": ["verifying", "active", "failed", "deleted"]},
@@ -257,6 +270,7 @@ pub fn document() -> Value {
                         "token_created_at": {"type": "string", "format": "date-time"}
                     }},
                     "enrollment_token": {"type": "string", "description": "agent connections: returned once, on creation and rotation (`tsa_...`); Tessera keeps only its SHA-256"},
+                    "home_region": {"type": ["string", "null"], "description": "The Tessera region the connection is homed in (null: no regions configured)"},
                     "created_at": {"type": "string", "format": "date-time"}
                 }},
                 "GoogleAuthorize": {"type": "object", "required": ["name"], "additionalProperties": false, "properties": {
@@ -362,9 +376,20 @@ pub fn document() -> Value {
                     "token": {"type": "string", "description": "Only in the create response: `<id>.<secret>`"}
                 }},
                 "Usage": {"type": "object", "properties": {"usage": {"type": "array", "items": {"type": "object", "properties": {
-                    "kind": {"type": "string"}, "quantity": {"type": "number"}, "events": {"type": "integer"}
-                }}}}},
-                "Settings": {"type": "object", "properties": {"superseded_grace_days": {"type": "integer", "minimum": 0, "maximum": 365}}},
+                    "kind": {"type": "string", "description": "e.g. `encode.source_minutes`, `delivery.bytes`, `streaming.bytes_evicted`, `streaming.objects_evicted`, `streaming.bytes_restored`, `writeback.bytes`"}, "quantity": {"type": "number"}, "events": {"type": "integer"}
+                }}}, "streaming_copies": {"type": "object", "description": "Drive and agent videos in your own streaming buckets: resident `bytes`, `objects`, `revisions`, plus `evicted_revisions` and `idle_days` (null: never evicted)"}}},
+                "Settings": {"type": "object", "properties": {
+                    "superseded_grace_days": {"type": "integer", "minimum": 0, "maximum": 365},
+                    "streaming_idle_days": {"type": ["integer", "null"], "minimum": 0, "maximum": 3650, "description": "Drive and agent videos: streaming copies nobody played for this many days are deleted from your bucket once the drive or NAS is confirmed to hold a full copy, and copied back on the next play. 0 or null (default): never."},
+                    "regions_allowed": {"type": "array", "items": {"type": "string"}, "description": "Region pinning: workers, shields and streaming buckets are restricted to these regions (ids from GET /v1/regions); jobs on storage homed elsewhere are refused with `region.not_allowed`. Empty: any region."}
+                }},
+                "Regions": {"type": "object", "properties": {
+                    "region": {"type": ["string", "null"], "description": "This API's region"},
+                    "regions": {"type": "array", "items": {"type": "object", "properties": {
+                        "id": {"type": "string"}, "serves": {"type": "array", "items": {"type": "string"}, "description": "Cloud/bucket regions homed here"},
+                        "shield": {"type": "boolean"}
+                    }}}
+                }},
                 "QoeMetrics": {"type": "object", "properties": {
                     "sessions": {"type": "integer"}, "viewers": {"type": ["integer", "null"], "description": "Distinct pseudonymous viewers (null from daily aggregates)"},
                     "avg_startup_ms": {"type": ["number", "null"]}, "p50_startup_ms": {"type": ["number", "null"]}, "p95_startup_ms": {"type": ["number", "null"]},
@@ -386,8 +411,64 @@ pub fn document() -> Value {
             }
         }
     });
+    cdn_paths(&mut doc, &with_id);
     attach_examples(&mut doc);
     doc
+}
+
+/// `/v1/cdns` (Phase 3 week 31): multi-CDN delivery, Common Access Tokens, content
+/// steering.
+fn cdn_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
+    if let Some(tags) = doc["tags"].as_array_mut() {
+        tags.push(json!({"name": "delivery"}));
+    }
+    let mut add = |path: &str, ops: Value| doc["paths"][path] = ops;
+    add("/v1/cdns", json!({
+        "post": op("Add a CDN in front of the playback edge (a content steering pathway); its token key is returned once", "delivery", Some("CreateCdn"), ok("201", "Created", "Cdn"), &[("409", "cdn.name_taken / cdn.limit_reached"), ("422", "cdn.invalid")], true),
+        "get": op("List CDNs with their health, preferred first", "delivery", None, json!({"200": {"description": "CDNs", "content": {"application/json": {"schema": {"type": "object", "properties": {"data": {"type": "array", "items": {"$ref": "#/components/schemas/Cdn"}}, "next_cursor": {"type": "null"}}}}}}}), &[], false),
+    }));
+    add("/v1/cdns/{id}", json!({
+        "get": with_id(op("Get a CDN: routing, key ids, health", "delivery", None, ok("200", "The CDN", "Cdn"), &[("404", "resource.not_found")], false)),
+        "patch": with_id(op("Change routing; `enabled: false` is the manual switch that steers sessions away from the CDN within the steering TTL", "delivery", Some("PatchCdn"), ok("200", "The CDN", "Cdn"), &[("404", "resource.not_found"), ("422", "cdn.invalid")], true)),
+        "delete": with_id(op("Remove a CDN (new sessions stop using it)", "delivery", None, json!({"200": {"description": "Deleted"}}), &[("404", "resource.not_found")], true)),
+    }));
+    add("/v1/cdns/{id}/rotate-key", json!({
+        "post": with_id(op("Rotate the CDN's token key: the new key signs at once, older keys verify for grace_seconds more", "delivery", Some("RotateCdnKey"), ok("200", "The CDN with the new kid (and key, when generated)", "Cdn"), &[("404", "resource.not_found"), ("422", "cdn.invalid")], true)),
+    }));
+    let schemas = &mut doc["components"]["schemas"];
+    schemas["CreateCdn"] = json!({"type": "object", "required": ["name", "base_url"], "additionalProperties": false, "properties": {
+        "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,31}$", "description": "The pathway id (HLS PATHWAY-ID, DASH serviceLocation) and the `cdn` value in player beacons"},
+        "base_url": {"type": "string", "format": "uri", "description": "The CDN's URL for the edge: `<base_url>/<playback id>/...` is fetched from the edge's `/<playback id>/...`; `<base_url>/_health` from its `/_health`"},
+        "token_type": {"enum": ["cat", "hmac"], "default": "cat", "description": "cat: CTA-5007 Common Access Token (COSE_Mac0, HMAC 256/256) in the `cat` query parameter or CTA-Common-Access-Token header; hmac: `<exp>.<HMAC-SHA256>` in `ct` (deploy/cdn scheme). Either way scoped to `<base path>/<playback id>/`"},
+        "priority": {"type": "integer", "minimum": 0, "maximum": 100, "default": 1, "description": "Lower is preferred"},
+        "weight": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 100, "description": "Share of sessions among CDNs of equal priority"},
+        "enabled": {"type": "boolean", "default": true},
+        "key": {"type": "string", "writeOnly": true, "description": "Your own key, base64url, 16-64 bytes. Default: 32 random bytes, returned once"}
+    }});
+    schemas["PatchCdn"] = json!({"type": "object", "additionalProperties": false, "properties": {
+        "base_url": {"type": "string", "format": "uri"}, "priority": {"type": "integer", "minimum": 0, "maximum": 100},
+        "weight": {"type": "integer", "minimum": 0, "maximum": 1000}, "enabled": {"type": "boolean"}
+    }});
+    schemas["RotateCdnKey"] = json!({"type": "object", "additionalProperties": false, "properties": {
+        "key": {"type": "string", "writeOnly": true}, "grace_seconds": {"type": "integer", "minimum": 0, "maximum": 2592000, "default": 86400}
+    }});
+    schemas["Cdn"] = json!({"type": "object", "properties": {
+        "id": {"type": "string", "format": "uuid"}, "name": {"type": "string"}, "base_url": {"type": "string"},
+        "token_type": {"enum": ["cat", "hmac"]}, "token_parameter": {"enum": ["cat", "ct"]},
+        "priority": {"type": "integer"}, "weight": {"type": "integer"}, "enabled": {"type": "boolean"},
+        "keys": {"type": "array", "items": {"type": "object", "properties": {"kid": {"type": "string"}, "created_at": {"type": "string"}, "retire_at": {"type": ["string", "null"]}}}},
+        "kid": {"type": "string", "description": "Create and rotate responses: the new key's id (the CAT `kid`)"},
+        "key": {"type": "string", "description": "Create and rotate responses, when Tessera generated the key: base64url, shown once"},
+        "health": {"type": "object", "properties": {
+            "state": {"enum": ["healthy", "unhealthy", "disabled", "unknown"]},
+            "probe_ok": {"type": ["boolean", "null"]}, "checked_at": {"type": ["string", "null"]}, "latency_ms": {"type": ["integer", "null"]},
+            "consecutive_failures": {"type": "integer"}, "error": {"type": ["string", "null"]},
+            "beacons": {"type": ["integer", "null"], "description": "Player beacons naming this CDN in the last two minutes (ClickHouse)"},
+            "beacon_errors": {"type": ["integer", "null"]},
+            "throughput_kbps": {"type": ["number", "null"], "description": "Last throughput a steering client reported on this pathway"}
+        }},
+        "created_at": {"type": "string"}, "updated_at": {"type": "string"}
+    }});
 }
 
 /// Put every example ([`crate::examples`]) on its operation: request body, response

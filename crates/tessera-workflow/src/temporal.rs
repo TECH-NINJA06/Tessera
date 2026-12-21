@@ -116,7 +116,8 @@ impl Activities {
         ctx: ActivityContext,
         job: AssetJob,
     ) -> Result<ProbeOutcome, ActivityError> {
-        let mut outcome = heartbeating(&ctx, steps::probe(&self.deps, &job, Some(&job.workflow_id())))
+        let d = &self.deps;
+        let mut outcome = heartbeating(&ctx, steps::traced(d, "activity.probe", job.revision_id, job.tenant_id, steps::probe(d, &job, Some(&job.workflow_id()))))
             .await
             .map_err(to_activity_error)?;
         // Tier B: the source now lives in this worker's D1; later steps come here.
@@ -132,7 +133,8 @@ impl Activities {
         ctx: ActivityContext,
         job: AssetJob,
     ) -> Result<StageOutcome, ActivityError> {
-        heartbeating(&ctx, media::fast_start(&self.deps, &job, Some(&job.workflow_id())))
+        let d = &self.deps;
+        heartbeating(&ctx, steps::traced(d, "activity.fast_start", job.revision_id, job.tenant_id, media::fast_start(d, &job, Some(&job.workflow_id()))))
             .await
             .map_err(to_activity_error)
     }
@@ -143,7 +145,8 @@ impl Activities {
         ctx: ActivityContext,
         job: AssetJob,
     ) -> Result<StageOutcome, ActivityError> {
-        heartbeating(&ctx, media::encode_ladder(&self.deps, &job, Some(&job.workflow_id())))
+        let d = &self.deps;
+        heartbeating(&ctx, steps::traced(d, "activity.encode_ladder", job.revision_id, job.tenant_id, media::encode_ladder(d, &job, Some(&job.workflow_id()))))
             .await
             .map_err(to_activity_error)
     }
@@ -154,7 +157,8 @@ impl Activities {
         ctx: ActivityContext,
         job: RungJob,
     ) -> Result<Option<EncodePlan>, ActivityError> {
-        heartbeating(&ctx, media::rung_plan(&self.deps, &job, Some(&job.workflow_id())))
+        let d = &self.deps;
+        heartbeating(&ctx, steps::traced(d, "activity.rung_plan", job.job_id, job.tenant_id, media::rung_plan(d, &job, Some(&job.workflow_id()))))
             .await
             .map_err(to_activity_error)
     }
@@ -165,7 +169,8 @@ impl Activities {
         ctx: ActivityContext,
         task: ChunkTask,
     ) -> Result<ChunkDone, ActivityError> {
-        heartbeating(&ctx, media::rung_chunk(&self.deps, &task))
+        let d = &self.deps;
+        heartbeating(&ctx, steps::traced(d, "activity.rung_chunk", task.job.job_id, task.job.tenant_id, media::rung_chunk(d, &task)))
             .await
             .map_err(to_activity_error)
     }
@@ -177,7 +182,8 @@ impl Activities {
         input: RungCommitInput,
     ) -> Result<StageOutcome, ActivityError> {
         let job = input.job;
-        heartbeating(&ctx, media::rung_job(&self.deps, &job, Some(&job.workflow_id()), input.chunks))
+        let d = &self.deps;
+        heartbeating(&ctx, steps::traced(d, "activity.rung_job", job.job_id, job.tenant_id, media::rung_job(d, &job, Some(&job.workflow_id()), input.chunks)))
             .await
             .map_err(to_activity_error)
     }
@@ -188,7 +194,8 @@ impl Activities {
         _ctx: ActivityContext,
         input: FailRungInput,
     ) -> Result<(), ActivityError> {
-        media::fail_rung_job(&self.deps, &input.job, &input.code, &input.detail)
+        let (d, j) = (&self.deps, &input.job);
+        steps::traced(d, "activity.fail_rung_job", j.job_id, j.tenant_id, media::fail_rung_job(d, j, &input.code, &input.detail))
             .await
             .map_err(to_activity_error)
     }
@@ -199,7 +206,8 @@ impl Activities {
         _ctx: ActivityContext,
         input: FailInput,
     ) -> Result<(), ActivityError> {
-        steps::fail_revision(&self.deps, &input.job, &input.code, &input.detail)
+        let (d, j) = (&self.deps, &input.job);
+        steps::traced(d, "activity.fail_revision", j.revision_id, j.tenant_id, steps::fail_revision(d, j, &input.code, &input.detail))
             .await
             .map_err(to_activity_error)
     }
@@ -223,6 +231,21 @@ macro_rules! step {
             }
         }
     }};
+}
+
+/// Which worker of this process polls a task queue: (region, worker id).
+/// (Several workers of one process on one queue, as in tests, share the region; the id
+/// is then one of theirs.)
+static POLLED: std::sync::Mutex<Option<std::collections::HashMap<String, (String, String)>>> = std::sync::Mutex::new(None);
+
+/// The workflow's own span in the job's trace, tagged with the region of the worker
+/// that took it. Made once: a replay (on this or another worker) makes none.
+fn workflow_span(queue: &str, replaying: bool, name: &str, job: uuid::Uuid, tenant: uuid::Uuid) {
+    if replaying {
+        return;
+    }
+    let (region, worker) = POLLED.lock().unwrap().as_ref().and_then(|p| p.get(queue)).cloned().unwrap_or_default();
+    drop(tessera_telemetry::job_span(name, job, tenant, &region, &worker));
 }
 
 /// How long a step waits for the worker that holds the revision's D1 copy before
@@ -252,6 +275,7 @@ impl AssetWorkflow {
     /// idempotent; a retried or replayed step converges on one result.
     #[run]
     pub async fn run(ctx: &mut WorkflowContext<Self>, job: AssetJob) -> WorkflowResult<String> {
+        workflow_span(ctx.task_queue(), ctx.is_replaying(), "workflow.asset", job.revision_id, job.tenant_id);
         // Tier B probes include the one full read of the source (minutes to hours).
         let probed = step!(ctx, Activities::probe, job, step_options(Duration::from_secs(6 * 3600)));
         let outcome = match probed {
@@ -265,7 +289,8 @@ impl AssetWorkflow {
             ));
         }
         // Encodes run up to several times real time: generous start-to-close. Tier B:
-        // on the worker holding the D1 copy, falling back to any worker.
+        // on the worker holding the D1 copy, falling back to any worker of the job's
+        // region (the workflow's own queue: never another region).
         let pinned = |timeout: Duration| {
             let mut o = step_options(timeout);
             if let Some(q) = &outcome.worker_queue {
@@ -329,6 +354,7 @@ pub struct RungWorkflow;
 impl RungWorkflow {
     #[run]
     pub async fn run(ctx: &mut WorkflowContext<Self>, job: RungJob) -> WorkflowResult<String> {
+        workflow_span(ctx.task_queue(), ctx.is_replaying(), "workflow.rungs", job.job_id, job.tenant_id);
         match Self::steps(ctx, &job).await {
             Ok(o) => Ok(format!("generation {}", o.generation)),
             Err(e) => {
@@ -393,6 +419,12 @@ pub async fn run_worker(
     task_queue: &str,
 ) -> anyhow::Result<()> {
     let runtime = Runtime::from_current_tokio(Default::default())?;
+    let task_queue = &tessera_core::region::scoped_queue(task_queue, deps.region.as_deref());
+    POLLED
+        .lock()
+        .unwrap()
+        .get_or_insert_default()
+        .insert(task_queue.clone(), (deps.region.clone().unwrap_or_default(), deps.worker_id.clone()));
     let client = client(&target, namespace, &deps.worker_id).await?;
     let deps_worker_id = deps.worker_id.clone();
     let own_deps = deps.clone();
@@ -450,12 +482,17 @@ impl Starter {
     }
 
     pub async fn start(&self, job: &AssetJob) -> anyhow::Result<String> {
+        self.start_in(job, None).await
+    }
+
+    /// Start on `region`'s queues: only that region's workers can take any of it.
+    pub async fn start_in(&self, job: &AssetJob, region: Option<&str>) -> anyhow::Result<String> {
         let id = job.workflow_id();
         self.client
             .start_workflow(
                 AssetWorkflow::run,
                 job.clone(),
-                WorkflowStartOptions::new(self.task_queue.clone(), id.clone())
+                WorkflowStartOptions::new(tessera_core::region::scoped_queue(&self.task_queue, region), id.clone())
                     .id_reuse_policy(WorkflowIdReusePolicy::RejectDuplicate)
                     .build(),
             )
@@ -464,14 +501,20 @@ impl Starter {
     }
 
     pub async fn start_rungs(&self, job: &RungJob) -> anyhow::Result<String> {
+        self.start_rungs_in(job, None).await
+    }
+
+    /// [`Self::start_rungs`] on `region`'s queues, chunk fan-out included.
+    pub async fn start_rungs_in(&self, job: &RungJob, region: Option<&str>) -> anyhow::Result<String> {
         let id = job.workflow_id();
+        let queue = tessera_core::region::scoped_queue(&self.task_queue, region);
         let mut job = job.clone();
-        job.chunk_queue = Some(format!("{}{CHUNK_QUEUE_SUFFIX}", self.task_queue));
+        job.chunk_queue = Some(format!("{queue}{CHUNK_QUEUE_SUFFIX}"));
         self.client
             .start_workflow(
                 RungWorkflow::run,
                 job,
-                WorkflowStartOptions::new(self.task_queue.clone(), id.clone())
+                WorkflowStartOptions::new(queue, id.clone())
                     .id_reuse_policy(WorkflowIdReusePolicy::RejectDuplicate)
                     .build(),
             )

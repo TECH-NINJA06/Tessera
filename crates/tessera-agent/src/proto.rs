@@ -14,13 +14,23 @@
 //!   frame. [`Msg::ReadOk`] is followed by exactly `len` raw bytes and the end of the
 //!   stream; a short stream means the tunnel dropped, and the reader resumes from the
 //!   bytes it has with a new `Read` carrying the same `version`.
-//! - Reserved for write-back and the change feed (week 28): [`Msg::Write`],
-//!   [`Msg::Delete`], [`Msg::Watch`] and [`Msg::Event`]. Agents of protocol 1.0 answer
-//!   them with `Error { code: "unsupported" }`; a relay learns what an agent supports
-//!   from `Hello.protocol` (minor version) and `Hello.features`.
+//! - Write-back (protocol 1.1, feature `write`; spec: "write-back of outputs"): the
+//!   relay opens a stream, sends [`Msg::Write`] followed by exactly `len` raw bytes,
+//!   and ends the stream. The agent appends them to a hidden part file next to the
+//!   target (`.tessera-part.<md5 prefix>.<name>`) at `offset` and answers
+//!   [`Msg::WriteOk`] with the part's size: the writer always continues from that
+//!   size, so a dropped tunnel (or a restarted agent) resumes instead of restarting.
+//!   A write whose `offset` is past the part's end writes nothing and only reports
+//!   the size (a probe). With `last`, the agent checks the whole part against `md5`,
+//!   syncs it and renames it over the target: readers never see a partial output.
+//!   Only roots exported with `read_only = false` accept writes.
+//! - [`Msg::Delete`] (feature `delete`) removes a file or folder under a writable root.
+//! - Reserved for the local change feed: [`Msg::Watch`] and [`Msg::Event`]; agents
+//!   answer them with `Error { code: "unsupported" }`. A relay learns what an agent
+//!   supports from `Hello.protocol` (minor version) and `Hello.features`.
 //!
 //! Frames: a 4-byte big-endian length, then that many bytes of JSON (at most
-//! [`MAX_FRAME`]). Unknown fields are ignored, so minor versions can add fields.
+//! [`MAX_FRAME`]; answers to requests, such as a long folder listing, [`MAX_ANSWER`]). Unknown fields are ignored, so minor versions can add fields.
 
 use serde::{Deserialize, Serialize, Serializer};
 use tessera_core::SecretString;
@@ -29,8 +39,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// ALPN of protocol major version 1.
 pub const ALPN: &[u8] = b"tessera-agent/1";
 /// `major.minor` of this implementation; the relay refuses another major.
-pub const PROTOCOL: Version = Version { major: 1, minor: 0 };
+pub const PROTOCOL: Version = Version { major: 1, minor: 1 };
+/// What this agent implements beyond protocol 1.0 (announced in `Hello.features`).
+pub const FEATURES: &[&str] = &[feature::WRITE, feature::DELETE];
+
+pub mod feature {
+    pub const WRITE: &str = "write";
+    pub const DELETE: &str = "delete";
+}
 pub const MAX_FRAME: usize = 64 << 10;
+/// An agent's answer to a request may be this long (a folder of about 40,000 files).
+pub const MAX_ANSWER: usize = 8 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
@@ -126,17 +145,33 @@ pub enum Msg {
         code: String,
         message: String,
     },
-    // Reserved (week 28: write-back of outputs and the local change feed).
+    // Write-back (protocol 1.1).
+    /// Followed by `len` raw bytes and the end of the stream.
     Write {
         path: String,
         offset: u64,
         len: u64,
         #[serde(default)]
         last: bool,
+        /// Hex MD5 of the whole file: names the part file (so a resumed write only
+        /// continues a part of the same content) and is checked before the rename.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        md5: Option<String>,
+    },
+    /// `size`: bytes the part (or, when `done`, the target) now holds.
+    WriteOk {
+        size: u64,
+        done: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        md5: Option<String>,
     },
     Delete {
         path: String,
     },
+    DeleteOk {
+        existed: bool,
+    },
+    // Reserved (the local change feed).
     Watch {
         path: String,
     },
@@ -154,6 +189,8 @@ pub mod code {
     pub const PATH_FORBIDDEN: &str = "path.forbidden";
     pub const NOT_FOUND: &str = "path.not_found";
     pub const CHANGED: &str = "source.changed";
+    pub const READ_ONLY: &str = "path.read_only";
+    pub const CHECKSUM: &str = "write.checksum";
     pub const IO: &str = "io";
     pub const AUTH_INVALID: &str = "auth.invalid_token";
     pub const AUTH_REVOKED: &str = "auth.revoked";
@@ -170,7 +207,7 @@ impl Msg {
 pub enum ProtoError {
     #[error("i/o: {0}")]
     Io(#[from] std::io::Error),
-    #[error("frame of {0} bytes is over the {MAX_FRAME} byte limit")]
+    #[error("frame of {0} bytes is over the limit")]
     TooLarge(usize),
     #[error("malformed frame: {0}")]
     Malformed(#[from] serde_json::Error),
@@ -179,8 +216,12 @@ pub enum ProtoError {
 }
 
 pub fn encode(m: &Msg) -> Result<Vec<u8>, ProtoError> {
+    encode_max(m, MAX_FRAME)
+}
+
+fn encode_max(m: &Msg, max: usize) -> Result<Vec<u8>, ProtoError> {
     let body = serde_json::to_vec(m)?;
-    if body.len() > MAX_FRAME {
+    if body.len() > max {
         return Err(ProtoError::TooLarge(body.len()));
     }
     let mut out = Vec::with_capacity(body.len() + 4);
@@ -201,7 +242,21 @@ pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<(), 
     Ok(())
 }
 
+/// An answer to a request (up to [`MAX_ANSWER`]).
+pub async fn write_answer<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<(), ProtoError> {
+    w.write_all(&encode_max(m, MAX_ANSWER)?).await?;
+    Ok(())
+}
+
 pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg, ProtoError> {
+    read_max(r, MAX_FRAME).await
+}
+
+pub async fn read_answer<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg, ProtoError> {
+    read_max(r, MAX_ANSWER).await
+}
+
+async fn read_max<R: AsyncRead + Unpin>(r: &mut R, max: usize) -> Result<Msg, ProtoError> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
@@ -209,12 +264,12 @@ pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg, ProtoError
         Err(e) => return Err(e.into()),
     }
     let n = u32::from_be_bytes(len) as usize;
-    if n > MAX_FRAME {
+    if n > max {
         return Err(ProtoError::TooLarge(n));
     }
     let mut body = vec![0u8; n];
     r.read_exact(&mut body).await?;
-    decode(&body)
+    Ok(serde_json::from_slice(&body)?)
 }
 
 #[cfg(test)]
@@ -242,7 +297,9 @@ mod tests {
                 entry: Entry { path: "media/a.mp4".into(), dir: false, size: 10, modified_ms: Some(1), version: "10-1".into(), md5: None },
             },
             Msg::error(code::NOT_FOUND, "no such file"),
-            Msg::Write { path: "media/out".into(), offset: 0, len: 1, last: true },
+            Msg::Write { path: "media/out".into(), offset: 0, len: 1, last: true, md5: Some("00".into()) },
+            Msg::WriteOk { size: 1, done: true, md5: None },
+            Msg::DeleteOk { existed: false },
         ];
         let mut wire = vec![];
         for m in &msgs {
@@ -279,5 +336,10 @@ mod tests {
         assert!(matches!(decode(br#"{"type":"teleport"}"#), Err(ProtoError::Malformed(_))));
         let big = Msg::error(code::IO, "x".repeat(MAX_FRAME));
         assert!(matches!(encode(&big), Err(ProtoError::TooLarge(_))));
+        // Answers (long listings) may be longer, but only where one is expected.
+        let mut wire = vec![];
+        write_answer(&mut wire, &big).await.unwrap();
+        assert_eq!(read_answer(&mut &wire[..]).await.unwrap(), big);
+        assert!(matches!(read_msg(&mut &wire[..]).await, Err(ProtoError::TooLarge(_))));
     }
 }

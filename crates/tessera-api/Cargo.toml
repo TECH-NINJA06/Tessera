@@ -9,6 +9,8 @@ publish.workspace = true
 [features]
 # Start job graphs on Temporal (needs `protoc` to build).
 temporal = ["tessera-workflow/temporal"]
+# Export traces over OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+otlp = ["tessera-telemetry/otlp"]
 
 [dependencies]
 tessera-core.workspace = true
@@ -20,6 +22,7 @@ tessera-workflow = { path = "../tessera-workflow" }
 tessera-rangeproxy = { path = "../tessera-rangeproxy" }
 tessera-tokens = { path = "../tessera-tokens" }
 tessera-analytics = { path = "../tessera-analytics" }
+tessera-telemetry = { path = "../tessera-telemetry" }
 rand.workspace = true
 futures.workspace = true
 axum.workspace = true
@@ -60,4 +63,6 @@ tessera-relay = { path = "../tessera-relay" }
 tessera-agent = { path = "../tessera-agent" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tessera-telemetry = { path = "../tessera-telemetry", features = ["testing"] }
+tessera-shield = { path = "../tessera-shield" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }

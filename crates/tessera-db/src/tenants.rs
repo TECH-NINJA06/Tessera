@@ -54,3 +54,14 @@ pub async fn set_grace_days(conn: &mut PgConnection, id: Uuid, days: i32) -> Res
         .await
         .map(|_| ())
 }
+
+/// Region pinning (spec: "a tenant can restrict workers, shields and D3 to chosen
+/// regions"): empty allows every region.
+pub async fn set_regions_allowed(conn: &mut PgConnection, id: Uuid, regions: &[String]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE tenants SET regions_allowed = $2 WHERE id = $1")
+        .bind(id)
+        .bind(regions)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}

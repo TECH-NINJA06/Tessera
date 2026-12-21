@@ -105,8 +105,7 @@ impl Provider {
 
 /// Is a connection's source read once and its renditions delivered from D3 only?
 /// Tier B drives, and Tier C through the agent (spec: "Storage tiers": Tier C is read
-/// "Once, streamed by the agent"; until write-back (Phase 3 week 28) D3 holds the
-/// only copy). The `fs` development provider is Tier C on paper but stands in for an
+/// "Once, streamed by the agent"; write-back gives the customer their copy). The `fs` development provider is Tier C on paper but stands in for an
 /// object store, so it is not.
 pub fn read_once(provider: &str, tier: &str) -> bool {
     tier == Tier::B.as_str() || provider == Provider::Agent.as_str()

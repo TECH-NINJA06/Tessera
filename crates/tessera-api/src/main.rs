@@ -136,11 +136,11 @@ enum AdminCmd {
 
 fn main() -> anyhow::Result<()> {
     load_secrets_file()?;
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(
-            tessera_connector::log_filter("info,sqlx=warn"),
-        ))
-        .init();
+    // Traces over OTLP when OTEL_EXPORTER_OTLP_ENDPOINT is set (feature `otlp`).
+    let _telemetry = tessera_telemetry::init(
+        "tessera-api",
+        tracing_subscriber::EnvFilter::new(tessera_connector::log_filter("info,sqlx=warn")),
+    );
     let cli = Cli::parse();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -175,16 +175,12 @@ fn load_secrets_file() -> anyhow::Result<()> {
         "TESSERA_CDN_URL",
         "TESSERA_CDN_KEY",
         "TESSERA_CDN_BUCKET",
+        "TESSERA_STEERING_TTL_S",
         "TESSERA_GOOGLE_CLIENT_ID",
         "TESSERA_GOOGLE_CLIENT_SECRET",
         "TESSERA_GOOGLE_PICKER_API_KEY",
         "TESSERA_GOOGLE_APP_ID",
         "TESSERA_PUBLIC_URL",
-        "TESSERA_D3",
-        "TESSERA_D3_REGION",
-        "TESSERA_D3_ENDPOINT",
-        "TESSERA_D3_ACCESS_KEY_ID",
-        "TESSERA_D3_SECRET_ACCESS_KEY",
         "TESSERA_RELAY_URL",
         "TESSERA_RELAY_KEY",
         "TESSERA_STRIPE_SECRET_KEY",
@@ -195,6 +191,11 @@ fn load_secrets_file() -> anyhow::Result<()> {
         "TESSERA_CLICKHOUSE_DATABASE",
         "TESSERA_CLICKHOUSE_USER",
         "TESSERA_CLICKHOUSE_PASSWORD",
+        "TESSERA_REGION",
+        "TESSERA_REGIONS",
+        "TESSERA_SHIELDS",
+        "TESSERA_SHIELD_KEY",
+        "TESSERA_DATABASE_READ_URL",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -224,6 +225,7 @@ fn key_wrapper() -> anyhow::Result<KeyWrapper> {
     Ok(KeyWrapper::Local(MasterKey::from_base64(&raw)?))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn orchestrator(
     engine: &str,
     temporal_url: &str,
@@ -232,6 +234,7 @@ async fn orchestrator(
     media: MediaConfig,
     db: &Db,
     keys: &KeyWrapper,
+    region: Option<String>,
 ) -> anyhow::Result<Option<Orchestrator>> {
     Ok(match engine {
         "none" => None,
@@ -247,7 +250,7 @@ async fn orchestrator(
                 proxy: ProxyConfig::default(),
                 worker_id: format!("api-inline-{}", std::process::id()),
                 media,
-                d3: tessera_connector::d3::D3::from_env()?,
+                region,
             })))
         }
         #[cfg(feature = "temporal")]
@@ -292,9 +295,16 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             edge_url,
         } => {
             let keys = key_wrapper()?;
-            let db = Db::connect(&database_url, max_db_connections)
+            let mut db = Db::connect(&database_url, max_db_connections)
                 .await
                 .context("connecting to Postgres as tessera_app")?;
+            // Read-heavy paths (edge resolution, analytics) on a read replica.
+            if let Some(url) = std::env::var("TESSERA_DATABASE_READ_URL").ok().filter(|u| !u.is_empty()) {
+                let replica = Db::connect_replica(&url, max_db_connections).await.context("connecting to the read replica")?;
+                db = db.with_replica(replica);
+                tracing::info!("read replica configured");
+            }
+            let regions = tessera_core::region::Regions::from_env().map_err(anyhow::Error::msg)?;
             let edge_base = edge_url.or_else(|| {
                 (edge_listen != "none").then(|| format!("http://{edge_listen}"))
             });
@@ -319,7 +329,6 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 edge_base_url: edge_base,
                 cdn,
                 google,
-                d3: tessera_connector::d3::D3::from_env()?,
                 stripe: tessera_api::billing::StripeConfig::from_env(),
                 analytics: match tessera_analytics::ClickHouse::from_env()? {
                     Some(ch) => {
@@ -329,6 +338,18 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     }
                     None => None,
                 },
+                // TESSERA_STEERING_TTL_S: content steering manifest TTL (default 10).
+                steering_ttl_s: std::env::var("TESSERA_STEERING_TTL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(10).max(1),
+                shields: tessera_api::ShieldCluster::parse_map(
+                    &std::env::var("TESSERA_SHIELDS").unwrap_or_default(),
+                    std::env::var("TESSERA_SHIELD_KEY").ok(),
+                )
+                .map_err(anyhow::Error::msg)?,
+                playback_trace_sample: std::env::var("TESSERA_TRACE_PLAYBACK_SAMPLE")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0.01),
+                regions,
                 ..Default::default()
             };
             if dev {
@@ -341,9 +362,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 ..Default::default()
             };
             let orchestrator =
-                orchestrator(&engine, &temporal_url, &task_queue, &ffprobe, media, &db, &keys).await?;
+                orchestrator(&engine, &temporal_url, &task_queue, &ffprobe, media, &db, &keys, config.regions.local.clone()).await?;
             if let Some(o) = &orchestrator {
-                let n = tessera_workflow::resume_in_flight(o, &db).await?;
+                let n = tessera_workflow::resume_in_flight(o, &db, &config.regions).await?;
                 if n > 0 {
                     tracing::info!(revisions = n, "resumed revisions left in flight");
                 }
@@ -376,6 +397,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 .unwrap_or(30u64);
             tokio::spawn(tessera_api::watch::background(state.clone(), std::time::Duration::from_secs(watch_every)));
             tokio::spawn(tessera_api::webhooks::background(state.clone(), std::time::Duration::from_secs(1)));
+            // Tenants' CDNs: health probes for content steering (week 31).
+            tokio::spawn(tessera_api::cdns::health_loop(state.clone(), std::time::Duration::from_secs(5)));
             let listener = tokio::net::TcpListener::bind(listen).await?;
             tracing::info!(%listen, "tessera-api listening");
             axum::serve(listener, router(state))

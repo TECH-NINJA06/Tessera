@@ -86,6 +86,8 @@ pub fn examples() -> Vec<Example> {
                 json!({"id": UUID, "name": "studio-nas", "provider": "agent", "tier": "C", "state": "verifying", "enrollment_token": "tsa_…",
                        "agent": {"online": false, "last_seen": null, "agent_version": null, "token_created_at": TS}}))
         },
+        ex("PATCH", "/v1/connections/{id}", &["agent_conn"], Some(json!({"streaming_connection_id": "{conn}"})), 200,
+            json!({"id": UUID, "provider": "agent", "streaming_connection_id": UUID})),
         ex("POST", "/v1/connections/{id}/agent-token", &["agent_conn"], None, 200,
             json!({"id": UUID, "provider": "agent", "enrollment_token": "tsa_…", "agent": {"online": false, "token_created_at": TS}})),
         Example {
@@ -100,6 +102,9 @@ pub fn examples() -> Vec<Example> {
             ..ex("POST", "/v1/assets/{id}/rungs", &["asset"], Some(json!({"rungs": ["480p"]})), 202, json!({"asset_id": UUID, "revision_id": UUID, "job_id": UUID, "state": "queued", "rungs": ["480p"]}))
         },
         ex("POST", "/v1/assets/{id}/check-source", &["asset"], None, 200, json!({"changed": false})),
+        // Write-back is for Tier C (agent) assets; this one is on a bucket.
+        ex("POST", "/v1/assets/{id}/writeback", &["asset"], None, 409,
+            json!({"type": "urn:tessera:problem:writeback.not_agent", "title": "Not a Tier C asset", "status": 409, "code": "writeback.not_agent", "detail": "write-back copies the outputs of assets on agent connections to the agent's folder; other assets are written to their storage directly"})),
         Example {
             capture: &[("pid", "/id")],
             ..ex("POST", "/v1/playback-ids", &[], Some(json!({"asset_id": "{asset}", "policy": "public"})), 201, playback.clone())
@@ -170,9 +175,12 @@ pub fn examples() -> Vec<Example> {
                 json!({"id": UUID, "connection_id": UUID, "filename": "keynote.mp4", "path": "tessera/uploads/…/keynote.mp4", "size": 1048576, "offset": 0, "state": "open", "url": "https://api.example/v1/tus/…", "expires_at": TS}))
         },
         ex("GET", "/v1/uploads/{id}", &["upload"], None, 200, json!({"id": UUID, "state": "open", "offset": 0, "size": 1048576, "url": "https://api.example/v1/tus/…"})),
-        ex("GET", "/v1/usage", &[], None, 200, json!({"from": TS, "to": TS, "usage": [{"kind": "encode.source_minutes", "quantity": 0.1, "events": 1}]})),
-        ex("GET", "/v1/settings", &[], None, 200, json!({"tenant_id": UUID, "name": "Example Films", "superseded_grace_days": 7})),
-        ex("PATCH", "/v1/settings", &[], Some(json!({"superseded_grace_days": 14})), 200, json!({"tenant_id": UUID, "superseded_grace_days": 14})),
+        ex("GET", "/v1/usage", &[], None, 200, json!({"from": TS, "to": TS, "usage": [{"kind": "encode.source_minutes", "quantity": 0.1, "events": 1}],
+            "streaming_copies": {"bytes": 0, "objects": 0, "revisions": 0, "evicted_revisions": 0, "idle_days": null}})),
+        ex("GET", "/v1/settings", &[], None, 200, json!({"tenant_id": UUID, "name": "Example Films", "superseded_grace_days": 7, "streaming_idle_days": null, "regions_allowed": []})),
+        ex("PATCH", "/v1/settings", &[], Some(json!({"superseded_grace_days": 14, "streaming_idle_days": 60})), 200, json!({"tenant_id": UUID, "superseded_grace_days": 14, "streaming_idle_days": 60, "regions_allowed": []})),
+        // With TESSERA_REGIONS=ap-south=ap-south-1;us-east=us-east-1 this lists both.
+        ex("GET", "/v1/regions", &[], None, 200, json!({"region": null, "regions": []})),
         ex("GET", "/v1/analytics/views", &[], None, 200, json!({"from": TS, "to": TS, "source": "postgres", "views": {"sessions": 0, "watch_seconds": 0.0, "rebuffer_seconds": 0.0, "sessions_with_errors": 0}})),
         // The examples run without ClickHouse; with it this streams NDJSON rows such as
         // {"asset_id": "…", "session_id": "…", "started": "2026-12-13 09:00:00.000", "startup_ms": 640, …}.
@@ -192,8 +200,37 @@ pub fn examples() -> Vec<Example> {
     ];
     // The connect flow's callback creates `{gdrive}` between authorize and picker
     // (the test runner does it; it is a browser redirect, not an API call).
+    let logout = v.len() - 1;
+    v.splice(logout..logout, cdn_examples());
     v.shrink_to_fit();
     v
+}
+
+/// `/v1/cdns` (week 31).
+fn cdn_examples() -> Vec<Example> {
+    let health = json!({"state": "healthy", "probe_ok": true, "checked_at": TS, "latency_ms": 12, "consecutive_failures": 0, "error": null, "beacons": null, "beacon_errors": null, "throughput_kbps": null});
+    let cdn = json!({"id": UUID, "name": "cdn-a", "base_url": "https://cdn-a.example.net", "token_type": "cat", "token_parameter": "cat", "priority": 1, "weight": 100, "enabled": true,
+                     "keys": [{"kid": "ck_5f0e9a2b7c4d1e3f", "created_at": TS, "retire_at": null}], "health": health, "created_at": TS, "updated_at": TS});
+    let with = |extra: Value| {
+        let mut c = cdn.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            c[k] = v.clone();
+        }
+        c
+    };
+    vec![
+        Example {
+            capture: &[("cdn", "/id")],
+            ..ex("POST", "/v1/cdns", &[], Some(json!({"name": "cdn-a", "base_url": "https://cdn-a.example.net", "token_type": "cat", "priority": 1, "weight": 100})), 201,
+                with(json!({"kid": "ck_5f0e9a2b7c4d1e3f", "key": "shown once: configure it in the CDN's token validation"})))
+        },
+        ex("GET", "/v1/cdns", &[], None, 200, json!({"data": [cdn.clone()], "next_cursor": null})),
+        ex("GET", "/v1/cdns/{id}", &["cdn"], None, 200, cdn.clone()),
+        ex("PATCH", "/v1/cdns/{id}", &["cdn"], Some(json!({"enabled": false})), 200, with(json!({"enabled": false, "health": {"state": "disabled"}}))),
+        ex("POST", "/v1/cdns/{id}/rotate-key", &["cdn"], Some(json!({"grace_seconds": 3600})), 200,
+            with(json!({"kid": "ck_0a1b2c3d4e5f6a7b", "key": "shown once", "keys": [{"kid": "ck_0a1b2c3d4e5f6a7b", "created_at": TS, "retire_at": null}, {"kid": "ck_5f0e9a2b7c4d1e3f", "created_at": TS, "retire_at": TS}]}))),
+        ex("DELETE", "/v1/cdns/{id}", &["cdn"], None, 200, json!({"id": UUID, "name": "cdn-a", "deleted": true})),
+    ]
 }
 
 /// Fill `{name}` placeholders in a JSON value from `vars`.

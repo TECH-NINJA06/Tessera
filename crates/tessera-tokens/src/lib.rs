@@ -13,6 +13,7 @@
 //!   verification, and stay pinned to the revision the session started on.
 //!
 //! [`rewrite_playlist`] does the rewriting.
+//! - **Common Access Tokens** ([`cat`]): CTA-5007 tokens for CDNs (week 31).
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -22,6 +23,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
+
+pub mod cat;
+pub mod cbor;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TokenError {
@@ -35,6 +39,12 @@ pub enum TokenError {
     Expired,
     #[error("token is for another playback ID or audience")]
     WrongSubject,
+    #[error("token is not valid yet")]
+    NotYetValid,
+    #[error("token carries a restriction this validator cannot enforce")]
+    UnsupportedClaim,
+    #[error("token was already used")]
+    Replayed,
 }
 
 impl TokenError {
@@ -46,6 +56,9 @@ impl TokenError {
             TokenError::BadSignature => "token.bad_signature",
             TokenError::Expired => "token.expired",
             TokenError::WrongSubject => "token.wrong_subject",
+            TokenError::NotYetValid => "token.not_yet_valid",
+            TokenError::UnsupportedClaim => "token.unsupported_claim",
+            TokenError::Replayed => "token.replayed",
         }
     }
 }
@@ -229,6 +242,25 @@ pub fn cdn_token(key: &[u8], revision_prefix: &str, exp: i64) -> String {
 /// The edge's own check of a CDN token (tests; the CDN does this in JavaScript).
 pub fn check_cdn_token(key: &[u8], object_path: &str, token: &str, now: i64) -> Result<(), TokenError> {
     let prefix = cdn_prefix(object_path).ok_or(TokenError::WrongSubject)?;
+    let (e, m) = token.split_once('.').ok_or(TokenError::Malformed)?;
+    let exp: i64 = e.parse().map_err(|_| TokenError::Malformed)?;
+    let want = cdn_mac(key, prefix, exp);
+    let equal = want.len() == m.len() && want.bytes().zip(m.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    if !equal {
+        return Err(TokenError::BadSignature);
+    }
+    if exp <= now {
+        return Err(TokenError::Expired);
+    }
+    Ok(())
+}
+
+/// Check a CDN token issued with [`cdn_token`] for a known `prefix` (CDNs in front
+/// of the edge use the playback prefix `<base path>/<playback id>/`).
+pub fn check_cdn_token_prefix(key: &[u8], prefix: &str, path: &str, token: &str, now: i64) -> Result<(), TokenError> {
+    if !path.starts_with(prefix) || path.contains("..") {
+        return Err(TokenError::WrongSubject);
+    }
     let (e, m) = token.split_once('.').ok_or(TokenError::Malformed)?;
     let exp: i64 = e.parse().map_err(|_| TokenError::Malformed)?;
     let want = cdn_mac(key, prefix, exp);

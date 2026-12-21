@@ -34,13 +34,47 @@ pub struct ApiConfig {
     /// Tessera's own Google OAuth client: Drive's default mode (`drive.file` plus
     /// the Google Picker).
     pub google: Option<GoogleConfig>,
-    /// D3: Tier B assets are delivered from here, never from the drive.
-    pub d3: Option<tessera_connector::d3::D3>,
     /// Stripe (test mode during the beta); `None`: billing endpoints answer 503.
     pub stripe: Option<crate::billing::StripeConfig>,
     /// Viewer QoE store (ClickHouse); `None`: beacons go to Postgres (`qoe_beacons`)
     /// and CMCD request logs are not kept.
     pub analytics: Option<Arc<tessera_analytics::Analytics>>,
+    /// How long players keep a content steering manifest (`TTL`, seconds): the
+    /// longest a CDN failover waits for the steering server (week 31).
+    pub steering_ttl_s: u32,
+    /// Regions and this API's own (Phase 3 week 30). Empty: one unnamed region.
+    pub regions: tessera_core::region::Regions,
+    /// Each region's shield cluster: the edge reads media of a connection homed in
+    /// a region through that region's shield (spec: "shields are placed in the
+    /// customer's region by default"). A region without one is read directly.
+    pub shields: HashMap<String, ShieldCluster>,
+    /// Share of playback sessions traced (spec: "a sampled trace per playback session").
+    pub playback_trace_sample: f64,
+}
+
+/// One region's shield cluster: any node routes a request to its owner.
+#[derive(Debug, Clone)]
+pub struct ShieldCluster {
+    pub urls: Vec<String>,
+    /// `x-tessera-shield-key`.
+    pub key: Option<String>,
+}
+
+impl ShieldCluster {
+    /// `TESSERA_SHIELDS=ap-south=http://a1:18080,http://a2:18080;us-east=http://b1:18080`
+    /// with the cluster key `TESSERA_SHIELD_KEY`.
+    pub fn parse_map(spec: &str, key: Option<String>) -> Result<HashMap<String, ShieldCluster>, String> {
+        let mut out = HashMap::new();
+        for part in spec.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            let (region, urls) = part.split_once('=').ok_or_else(|| format!("expected region=url,...: {part}"))?;
+            let urls: Vec<String> = urls.split(',').map(|u| u.trim().trim_end_matches('/').to_string()).filter(|u| !u.is_empty()).collect();
+            if urls.is_empty() {
+                return Err(format!("region {region} has no shield urls"));
+            }
+            out.insert(region.trim().to_string(), ShieldCluster { urls, key: key.clone() });
+        }
+        Ok(out)
+    }
 }
 
 /// Tessera's Google OAuth client and Picker settings.
@@ -92,9 +126,12 @@ impl Default for ApiConfig {
             edge_base_url: None,
             cdn: None,
             google: None,
-            d3: None,
             stripe: None,
             analytics: None,
+            steering_ttl_s: 10,
+            regions: Default::default(),
+            shields: HashMap::new(),
+            playback_trace_sample: 0.01,
         }
     }
 }
@@ -119,12 +156,16 @@ pub struct Inner {
     /// Delivery usage not yet written: (tenant, asset) -> (bytes, requests).
     delivery: Mutex<HashMap<(Uuid, Uuid), (f64, f64)>>,
     pub(crate) edge_cache: crate::edge::EdgeCache,
+    /// Tenants' CDNs and their health (content steering).
+    pub cdns: crate::cdns::Registry,
     /// Google connect flows waiting for their callback: state nonce -> pending.
     pub(crate) google_pending: Mutex<HashMap<String, crate::oauth::Pending>>,
     /// Sign-up and login rate limits.
     pub(crate) signup_limiter: crate::accounts::Limiter,
     /// Free-tier delivery check per tenant: (checked at, over the limit).
     pub(crate) delivery_gate: Mutex<HashMap<Uuid, (Instant, bool)>>,
+    /// One D3 eviction or re-materialization at a time per revision.
+    d3_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Deref for AppState {
@@ -152,9 +193,11 @@ impl AppState {
             upload_sessions: Mutex::new(HashMap::new()),
             delivery: Mutex::new(HashMap::new()),
             edge_cache: Default::default(),
+            cdns: Default::default(),
             google_pending: Mutex::new(HashMap::new()),
             signup_limiter: Default::default(),
             delivery_gate: Mutex::new(HashMap::new()),
+            d3_locks: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -167,6 +210,23 @@ impl AppState {
             .keys
             .unwrap(&row.dek_wrapper, tenant, &row.wrapped_dek)
             .await?)
+    }
+
+    /// A connection's home region (`None`: no regions configured).
+    pub fn home_of(&self, c: &tessera_db::connections::ConnectionRow) -> Option<String> {
+        self.config.regions.resolve(c.region.as_deref(), c.options.0.get("region").and_then(|r| r.as_str()))
+    }
+
+    /// A connection, opened (once per process).
+    pub(crate) async fn open_connection(&self, tx: &mut Tx, row: &tessera_db::connections::ConnectionRow) -> Result<Arc<Connection>, Problem> {
+        if let Some(c) = self.cached_connection(row.tenant_id, row.id) {
+            return Ok(c);
+        }
+        let dek = self.tenant_dek(tx, row.tenant_id).await?;
+        let (c, _) = crate::verify::open_row(row, &dek, false)?;
+        let c = Arc::new(c);
+        self.cache_connection(row.tenant_id, row.id, c.clone());
+        Ok(c)
     }
 
     pub(crate) fn cached_connection(&self, tenant: Uuid, id: Uuid) -> Option<Arc<Connection>> {
@@ -188,7 +248,29 @@ impl AppState {
         std::mem::take(&mut *self.delivery.lock().unwrap())
     }
 
+    pub(crate) fn d3_lock(&self, revision: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut m = self.d3_locks.lock().unwrap();
+        if m.len() > 10_000 {
+            m.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        m.entry(revision).or_default().clone()
+    }
+
     pub(crate) fn forget_connection(&self, tenant: Uuid, id: Uuid) {
         self.connections.lock().unwrap().remove(&(tenant, id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shield_map() {
+        let m = ShieldCluster::parse_map("ap-south=http://a1:1/, http://a2:1; us-east=http://b1:1", Some("k".into())).unwrap();
+        assert_eq!(m["ap-south"].urls, ["http://a1:1", "http://a2:1"]);
+        assert_eq!((m["us-east"].urls.len(), m["us-east"].key.as_deref()), (1, Some("k")));
+        assert!(ShieldCluster::parse_map("", None).unwrap().is_empty());
+        assert!(ShieldCluster::parse_map("ap-south", None).is_err() && ShieldCluster::parse_map("ap-south=", None).is_err());
     }
 }

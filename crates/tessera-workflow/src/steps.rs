@@ -37,16 +37,64 @@ pub struct Deps {
     /// Recorded on job rows.
     pub worker_id: String,
     pub media: crate::media::MediaConfig,
-    /// D3: where Tier B renditions are pinned for delivery (`None`: not configured;
-    /// Tier B media is then only in the drive).
-    pub d3: Option<tessera_connector::d3::D3>,
+    /// This worker's region (`TESSERA_REGION`; Phase 3 week 30). `None`: no regions configured; pinned tenants' jobs are refused.
+    pub region: Option<String>,
 }
 
-/// A second copy of everything a revision writes (Tier B: D3).
+/// Tasks (steps, chunks) each worker has started, by worker id: evidence of where
+/// jobs ran.
+static TASKS: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+
+pub fn tasks_started() -> std::collections::HashMap<String, u64> {
+    TASKS.lock().unwrap().clone().unwrap_or_default()
+}
+
+/// Run step `name` of job `job` (a revision or a rung job) as a span of the job's
+/// trace (spec: "one trace per job"), tagged with this worker's region and id.
+pub async fn traced<T>(
+    deps: &Deps,
+    name: &str,
+    job: Uuid,
+    tenant: Uuid,
+    step: impl std::future::Future<Output = Result<T, StepError>>,
+) -> Result<T, StepError> {
+    *TASKS.lock().unwrap().get_or_insert_default().entry(deps.worker_id.clone()).or_default() += 1;
+    let span = tessera_telemetry::job_span(name, job, tenant, deps.region.as_deref().unwrap_or(""), &deps.worker_id);
+    // Held, not entered: a task spawned inside an entered span (a connection pool's,
+    // a client's) keeps a reference and would hold the span open.
+    let r = step.await;
+    span.record("outcome", match &r {
+        Ok(_) => "ok",
+        Err(StepError::Paused { .. }) => "paused",
+        Err(StepError::Retryable(_)) => "retry",
+        Err(StepError::Fatal { .. }) => "failed",
+    });
+    r
+}
+
+/// Region pinning (spec: "a tenant can restrict workers, shields and D3 to chosen
+/// regions; jobs never leave them"): a worker outside the tenant's allowed regions
+/// never works on its media, whatever routed the task here. The revision fails.
+pub async fn in_region(deps: &Deps, job: &AssetJob) -> Result<(), StepError> {
+    let t = job.tenant_id;
+    let mut tx = deps.db.tenant_read_tx(t).await.map_err(retry)?;
+    let allowed = tenants::get(&mut tx, t).await.map_err(retry)?.map(|r| r.regions_allowed).unwrap_or_default();
+    tx.commit().await.map_err(retry)?;
+    let here = deps.region.as_deref().unwrap_or("");
+    if tessera_core::region::allows(&allowed, here) {
+        return Ok(());
+    }
+    tracing::error!(tenant = %t, revision = %job.revision_id, region = here, "job outside the tenant's regions refused");
+    let detail = format!("worker region {here:?} is not one of the tenant's allowed regions ({})", allowed.join(", "));
+    Err(fatal(deps, job, "region.not_allowed", detail).await)
+}
+
+/// A second copy of everything a revision writes (Tier B: the customer's streaming
+/// bucket).
 #[derive(Clone)]
 pub struct Mirror {
     pub conn: Arc<Connection>,
-    /// `d3/<tenant>/<asset>/<revision>`
+    /// `<bucket root>/<asset>/<revision>`
     pub prefix: String,
 }
 
@@ -57,7 +105,7 @@ pub struct Loaded {
     pub conn: Arc<Connection>,
     /// Tessera root prefix of the connection.
     pub root: String,
-    /// Tier B with D3 configured: every object written also goes to D3.
+    /// Tier B: every object written also goes to the streaming bucket.
     pub mirror: Option<Mirror>,
 }
 
@@ -70,6 +118,7 @@ impl Loaded {
 
 /// Load the revision, its asset and its (active) connection, opened.
 pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> {
+    in_region(deps, job).await?;
     let t = job.tenant_id;
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
     let rev = revisions::get(&mut tx, t, job.revision_id)
@@ -92,6 +141,11 @@ pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> 
         return Err(fatal(deps, job, "connection.not_active", "the asset's connection is not active".into()).await);
     };
     let dek = tenant_dek(deps, &mut tx, t).await?;
+    // Drives and agents stream from the customer's own bucket.
+    let store = match tessera_core::model::read_once(&conn_row.provider, &conn_row.tier) {
+        true => Some(crate::d3::store(&mut tx, &dek, &conn_row).await.map_err(retry)?),
+        false => None,
+    };
     tx.commit().await.map_err(retry)?;
     let opened = provider::open_sealed(
         &SealedConnection {
@@ -106,34 +160,24 @@ pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> 
         false,
     );
     drop(dek);
-    match opened {
-        // Tier C through the agent, before write-back (Phase 3 week 28): sources come
-        // through the agent and every output goes to D3 alone, at the same keys a
-        // Tier B mirror uses, so delivery is the same as for Tier B.
-        Ok((c, _)) if c.agent().is_some() => match deps.d3.as_ref() {
-            Some(d3) => Ok(Loaded {
-                conn: Arc::new(c.with_output_store(&d3.conn)),
-                root: tessera_connector::d3::D3::tenant_root(t),
-                rev,
-                asset,
-                mirror: None,
-            }),
-            None => Err(fatal(deps, job, "d3.not_configured", "Tier C (agent) assets need D3 for their renditions".into()).await),
-        },
-        Ok((c, _)) => {
-            let mirror = deps.d3.as_ref().filter(|_| c.tier() == tessera_connector::Tier::B).map(|d3| Mirror {
-                conn: d3.conn.clone(),
-                prefix: tessera_connector::d3::D3::revision_prefix(t, asset.id, rev.id),
-            });
-            Ok(Loaded {
-                rev,
-                asset,
-                conn: Arc::new(c),
-                root: conn_row.root,
-                mirror,
-            })
+    let store = match store {
+        Some(Err(why)) => return Err(fatal(deps, job, "connection.streaming_required", why).await),
+        Some(Ok(s)) => Some(s),
+        None => None,
+    };
+    match (opened, store) {
+        // Tier C through the agent: sources come through the agent and every output
+        // goes to the streaming bucket first, so delivery never needs the agent; after
+        // each commit the revision is written back to the customer's folder through it
+        // (crate::writeback).
+        (Ok((c, _)), Some(d3)) if c.agent().is_some() => {
+            Ok(Loaded { conn: Arc::new(c.with_output_store(&d3.conn)), root: d3.root, rev, asset, mirror: None })
         }
-        Err(e) => Err(fatal(deps, job, "connection.invalid", e.to_string()).await),
+        (Ok((c, _)), store) => {
+            let mirror = store.map(|d3| Mirror { prefix: d3.revision_prefix(asset.id, rev.id), conn: d3.conn });
+            Ok(Loaded { rev, asset, conn: Arc::new(c), root: conn_row.root, mirror })
+        }
+        (Err(e), _) => Err(fatal(deps, job, "connection.invalid", e.to_string()).await),
     }
 }
 
@@ -258,6 +302,25 @@ pub async fn fail_revision(
     Ok(())
 }
 
+/// Record (or, with `None` or a non-pause, clear) a revision's pause marker, shown
+/// by the API while a job waits for its source (spec EC-S10: "job paused, not
+/// failed"). Best effort: the pause itself does not depend on it.
+pub async fn note_pause(deps: &Deps, tenant: Uuid, revision: Uuid, e: Option<&StepError>) {
+    let marker = match e {
+        Some(StepError::Paused { code, detail, retry_after }) => Some(json!({"code": code, "detail": detail, "retry_after_s": retry_after.as_secs()})),
+        _ => None,
+    };
+    let r = async {
+        let mut tx = deps.db.tenant_tx(tenant).await?;
+        revisions::set_paused(&mut tx, tenant, revision, marker.as_ref()).await?;
+        tx.commit().await
+    }
+    .await;
+    if let Err(e) = r {
+        tracing::debug!(%revision, error = %e, "pause marker not recorded");
+    }
+}
+
 /// Fail the revision with `code`, then return the matching fatal error.
 pub async fn fatal(deps: &Deps, job: &AssetJob, code: &str, detail: String) -> StepError {
     if let Err(e) = fail_revision(deps, job, code, &detail).await {
@@ -291,6 +354,7 @@ pub async fn probe(
     job: &AssetJob,
     workflow_id: Option<&str>,
 ) -> Result<ProbeOutcome, StepError> {
+    in_region(deps, job).await?;
     let t = job.tenant_id;
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
     let Some(rev) = revisions::get(&mut tx, t, job.revision_id)
@@ -375,7 +439,11 @@ pub async fn probe(
             )
             .await);
         }
-        Err(e @ ConnectorError::AgentOffline(_)) => return Err(crate::d1::classify(e)),
+        Err(e @ ConnectorError::AgentOffline(_)) => {
+            let paused = crate::d1::classify(e);
+            note_pause(deps, t, job.revision_id, Some(&paused)).await;
+            return Err(paused);
+        }
         Err(e) => return Err(retry(e)),
     };
     let source_version = source_version(&conn, &asset.source_path, &meta).await?;

@@ -12,6 +12,12 @@
 //! name = "media"
 //! path = "/volume1/video"
 //! read_only = true
+//!
+//! # Finished renditions are written back here (the connection's `root`).
+//! [[root]]
+//! name = "tessera"
+//! path = "/volume1/tessera"
+//! read_only = false
 //! ```
 
 use std::path::{Path, PathBuf};

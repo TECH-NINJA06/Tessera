@@ -11,6 +11,9 @@
 //!   customer-set idle period"): a demote job drops idle on-demand rungs from the
 //!   manifests (a new `tessera.json` generation); their objects are deleted a day
 //!   later, once sessions that started on the old ladder have finished.
+//! - D3 and Tier C (week 28, [`crate::d3`]): write-backs run in their own loop; each
+//!   retention pass evicts idle streaming copies (opt-in) and flags agents
+//!   offline for too long.
 
 use std::time::Duration;
 
@@ -48,11 +51,7 @@ async fn open(state: &AppState, tenant: Uuid, connection: Uuid) -> Result<(std::
 }
 
 async fn delete_folder(conn: &tessera_connector::Connection, prefix: &str) -> Result<(), Problem> {
-    conn.operator()
-        .delete_with(&format!("{}/", prefix.trim_end_matches('/')))
-        .recursive(true)
-        .await
-        .map_err(|e| Problem::new(StatusCode::BAD_GATEWAY, "storage.error", "Storage error").detail(e.to_string()))
+    crate::d3::delete_customer_folder(conn, prefix).await
 }
 
 pub async fn delete_asset(
@@ -84,18 +83,24 @@ pub async fn delete_asset(
     ))
 }
 
-/// Delete a D3 prefix (Tier B pinned renditions), if D3 is configured.
-async fn purge_d3(state: &AppState, prefix: &str) -> Result<(), Problem> {
-    if let Some(d3) = &state.config.d3 {
-        d3.delete_prefix(prefix)
-            .await
-            .map_err(|e| Problem::new(StatusCode::BAD_GATEWAY, "storage.error", "D3 error").detail(e.to_string()))?;
-    }
-    Ok(())
+/// Delete an asset's streaming copy (or one revision's) from the customer's bucket.
+async fn purge_streaming(state: &AppState, tenant: Uuid, connection: Uuid, asset: Uuid, revision: Option<Uuid>) -> Result<(), Problem> {
+    let mut tx = state.db.tenant_read_tx(tenant).await?;
+    let source = connections::get(&mut tx, tenant, connection).await?;
+    tx.commit().await?;
+    let Some(source) = source.filter(|c| c.streaming_connection_id.is_some()) else { return Ok(()) };
+    let (_, d3) = crate::d3::store_of(state, tenant, &source).await?;
+    let prefix = match revision {
+        Some(r) => d3.revision_prefix(asset, r),
+        None => d3.asset_prefix(asset),
+    };
+    d3.delete_prefix(&prefix)
+        .await
+        .map_err(|e| Problem::new(StatusCode::BAD_GATEWAY, "storage.error", "Streaming bucket error").detail(e.to_string()))
 }
 
 async fn purge_asset(state: &AppState, tenant: Uuid, asset: &assets::AssetRow, in_flight: bool) -> Result<(), Problem> {
-    purge_d3(state, &tessera_connector::d3::D3::asset_prefix(tenant, asset.id)).await?;
+    purge_streaming(state, tenant, asset.connection_id, asset.id, None).await?;
     if let Some(a) = &state.config.analytics {
         a.delete_asset(tenant, asset.id).await.map_err(analytics_error)?;
     }
@@ -105,7 +110,11 @@ async fn purge_asset(state: &AppState, tenant: Uuid, asset: &assets::AssetRow, i
     if asset.source_path.starts_with(&format!("{folder}/")) {
         return Err(Problem::internal("source inside the asset folder; refusing to delete"));
     }
-    delete_folder(&conn, &folder).await?;
+    match delete_folder(&conn, &folder).await {
+        // Tier C with the agent away: the asset goes; its folder stays on the agent.
+        Err(p) if conn.agent().is_some() => tracing::warn!(asset = %asset.id, detail = ?p.detail, "folder left in the agent's storage"),
+        r => r?,
+    }
     let mut tx = state.db.tenant_tx(tenant).await?;
     assets::hard_delete(&mut tx, tenant, asset.id).await?;
     tx.commit().await?;
@@ -113,6 +122,7 @@ async fn purge_asset(state: &AppState, tenant: Uuid, asset: &assets::AssetRow, i
         // A job that was running may still write a few objects before it notices
         // the asset is gone: sweep once more.
         tokio::time::sleep(Duration::from_secs(30)).await;
+        purge_streaming(state, tenant, asset.connection_id, asset.id, None).await?;
         delete_folder(&conn, &folder).await?;
     }
     tracing::info!(asset = %asset.id, "asset deleted");
@@ -128,6 +138,11 @@ pub struct JanitorReport {
     pub tokens_checked: usize,
     pub tokens_unhealthy: usize,
     pub usage_reports: usize,
+    pub streaming_evicted_revisions: usize,
+    pub streaming_evicted_bytes: u64,
+    pub streaming_evicted_objects: u64,
+    pub agents_flagged_offline: usize,
+    pub agents_back_online: usize,
     pub errors: usize,
 }
 
@@ -142,7 +157,12 @@ pub async fn run_once(state: &AppState) -> Result<JanitorReport, Problem> {
             let mut tx = state.db.tenant_tx(tenant).await?;
             let asset = assets::get(&mut tx, tenant, asset_id).await?;
             tx.commit().await?;
-            purge_d3(state, &tessera_connector::d3::D3::revision_prefix(tenant, asset_id, rev)).await?;
+            if let Some(a) = &asset {
+                purge_streaming(state, tenant, a.connection_id, asset_id, Some(rev)).await?;
+            }
+            let mut tx = state.db.tenant_tx(tenant).await?;
+            tessera_db::d3::release(&mut tx, tenant, rev).await?;
+            tx.commit().await?;
             if let Some(asset) = asset {
                 let (conn, root) = open(state, tenant, asset.connection_id).await?;
                 delete_folder(&conn, &format!("{root}/{asset_id}/{rev}")).await?;
@@ -175,6 +195,11 @@ pub async fn run_once(state: &AppState) -> Result<JanitorReport, Problem> {
     }
     demote_idle_rungs(state, &mut report).await?;
     token_health(state, &mut report).await?;
+    // Agent health first: copies on an agent that is away are not evicted.
+    (report.agents_flagged_offline, report.agents_back_online) = crate::d3::agent_health(state, crate::d3::AGENT_OFFLINE_ALERT).await?;
+    let e = crate::d3::evict_idle(state).await?;
+    (report.streaming_evicted_revisions, report.streaming_evicted_bytes, report.streaming_evicted_objects) = (e.revisions, e.bytes, e.objects);
+    report.errors += e.errors;
     match crate::billing::report_usage(state).await {
         Ok(n) => report.usage_reports = n,
         Err(p) => {
@@ -294,6 +319,8 @@ pub async fn flush_usage(state: &AppState) -> Result<(), Problem> {
         let mut tx = state.db.tenant_tx(tenant).await?;
         usage::record(&mut tx, tenant, usage::DELIVERY_BYTES, bytes, Some(asset), None, None).await?;
         usage::record(&mut tx, tenant, usage::DELIVERY_REQUESTS, requests, Some(asset), None, None).await?;
+        // Retention: a played asset's D3 copies are not idle.
+        tessera_db::d3::touch(&mut tx, tenant, asset).await?;
         tx.commit().await?;
     }
     Ok(())
@@ -301,15 +328,30 @@ pub async fn flush_usage(state: &AppState) -> Result<(), Problem> {
 
 /// Background loop: flush usage every 10 s, retention every `retention_every`.
 pub async fn background(state: AppState, retention_every: Duration) {
+    tokio::join!(retention_loop(&state, retention_every), writeback_loop(&state));
+}
+
+/// Tier C write-backs that are queued or wait for their agent: a loop of its own,
+/// since one copy can take as long as the customer's uplink needs.
+async fn writeback_loop(state: &AppState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        if let Err(p) = crate::d3::run_writebacks(state).await {
+            tracing::warn!(error = %p.title, "write-backs not run");
+        }
+    }
+}
+
+async fn retention_loop(state: &AppState, retention_every: Duration) {
     let mut last_retention = std::time::Instant::now() - retention_every;
     loop {
         tokio::time::sleep(Duration::from_secs(10)).await;
-        if let Err(p) = flush_usage(&state).await {
+        if let Err(p) = flush_usage(state).await {
             tracing::warn!(error = %p.title, "usage flush failed");
         }
         if last_retention.elapsed() >= retention_every {
             last_retention = std::time::Instant::now();
-            match run_once(&state).await {
+            match run_once(state).await {
                 Ok(r) if r.purged_revisions + r.demotions_started + r.demoted_rungs_deleted + r.errors > 0 => {
                     tracing::info!(
                         purged = r.purged_revisions,
@@ -375,13 +417,22 @@ pub async fn get_usage(
         "to": crate::ts(to),
         "asset_id": q.asset_id,
         "usage": lines.iter().map(|l| json!({"kind": l.kind, "quantity": l.quantity, "events": l.events})).collect::<Vec<_>>(),
+        "streaming_copies": crate::d3::usage_view(&state, auth.tenant_id).await?,
     })))
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
-    pub superseded_grace_days: i32,
+    #[serde(default)]
+    pub superseded_grace_days: Option<i32>,
+    /// Drive and agent videos: delete streaming copies nobody played for this many
+    /// days from the bucket (the next play copies them back). 0 (default): never.
+    #[serde(default)]
+    pub streaming_idle_days: Option<i32>,
+    /// Region pinning (Phase 3 week 30); `[]` unpins.
+    #[serde(default)]
+    pub regions_allowed: Option<Vec<String>>,
 }
 
 pub async fn get_settings(State(state): State<AppState>, auth: AuthContext) -> Result<Json<Value>, Problem> {
@@ -389,8 +440,15 @@ pub async fn get_settings(State(state): State<AppState>, auth: AuthContext) -> R
     let t = tenants::get(&mut tx, auth.tenant_id)
         .await?
         .ok_or_else(|| Problem::internal("tenant row missing"))?;
+    let d3 = tessera_db::d3::usage(&mut tx, auth.tenant_id).await?;
     tx.commit().await?;
-    Ok(Json(json!({"tenant_id": t.id, "name": t.name, "superseded_grace_days": t.superseded_grace_days})))
+    Ok(Json(json!({
+        "tenant_id": t.id,
+        "name": t.name,
+        "superseded_grace_days": t.superseded_grace_days,
+        "streaming_idle_days": d3.idle_days,
+        "regions_allowed": t.regions_allowed,
+    })))
 }
 
 pub async fn patch_settings(
@@ -398,14 +456,33 @@ pub async fn patch_settings(
     auth: AuthContext,
     ApiJson(s): ApiJson<Settings>,
 ) -> Result<Json<Value>, Problem> {
-    if !(0..=365).contains(&s.superseded_grace_days) {
-        return Err(Problem::invalid(
-            "settings.invalid",
-            vec![FieldError::new("superseded_grace_days", "must be 0-365")],
-        ));
+    let mut errs = vec![];
+    if s.superseded_grace_days.is_some_and(|d| !(0..=365).contains(&d)) {
+        errs.push(FieldError::new("superseded_grace_days", "must be 0-365"));
     }
+    if s.streaming_idle_days.is_some_and(|d| !(0..=3650).contains(&d)) {
+        errs.push(FieldError::new("streaming_idle_days", "must be 0-3650"));
+    }
+    if s.superseded_grace_days.is_none() && s.streaming_idle_days.is_none() && s.regions_allowed.is_none() {
+        errs.push(FieldError::new("superseded_grace_days", "set superseded_grace_days, streaming_idle_days and/or regions_allowed"));
+    }
+    if !errs.is_empty() {
+        return Err(Problem::invalid("settings.invalid", errs));
+    }
+    let regions = match &s.regions_allowed {
+        Some(r) => Some(crate::regions::validate_allowed(&state, r).map_err(|e| Problem::invalid("settings.invalid", vec![e]))?),
+        None => None,
+    };
     let mut tx = state.db.tenant_tx(auth.tenant_id).await?;
-    tenants::set_grace_days(&mut tx, auth.tenant_id, s.superseded_grace_days).await?;
+    if let Some(d) = s.superseded_grace_days {
+        tenants::set_grace_days(&mut tx, auth.tenant_id, d).await?;
+    }
+    if let Some(d) = s.streaming_idle_days {
+        tessera_db::d3::set_idle_days(&mut tx, auth.tenant_id, (d > 0).then_some(d)).await?;
+    }
+    if let Some(r) = &regions {
+        tenants::set_regions_allowed(&mut tx, auth.tenant_id, r).await?;
+    }
     tx.commit().await?;
     get_settings(State(state), auth).await
 }

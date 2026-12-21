@@ -29,6 +29,33 @@ pub struct ConnectionRow {
     /// OAuth connections: the last token health check (`{"ok": bool, ...}`).
     pub health: Option<Json<Value>>,
     pub health_checked_at: Option<OffsetDateTime>,
+    /// Home region (Phase 3 week 30): where its jobs run, its D3 and its shield.
+    /// `None`: no regions configured.
+    pub region: Option<String>,
+    /// Drives and agents: the tenant's own bucket their renditions stream from.
+    pub streaming_connection_id: Option<Uuid>,
+}
+
+/// Name a drive's or agent's streaming bucket.
+pub async fn set_streaming(conn: &mut PgConnection, tenant: Uuid, id: Uuid, bucket: Uuid) -> Result<Option<ConnectionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE connections SET streaming_connection_id = $3, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL RETURNING *",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(bucket)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Live connections that stream from bucket `id`.
+pub async fn count_streaming_from(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM connections WHERE tenant_id = $1 AND streaming_connection_id = $2 AND deleted_at IS NULL")
+        .bind(tenant)
+        .bind(id)
+        .fetch_one(conn)
+        .await
 }
 
 /// Active Drive connections due for their daily token check, across tenants.
@@ -61,6 +88,7 @@ pub struct NewConnection<'a> {
     pub options: &'a Value,
     pub credentials: &'a [u8],
     pub verification_id: Uuid,
+    pub region: Option<&'a str>,
 }
 
 /// Unique index on (tenant, name) among live connections.
@@ -73,8 +101,8 @@ pub async fn insert(
 ) -> Result<ConnectionRow, sqlx::Error> {
     sqlx::query_as(
         "INSERT INTO connections
-            (id, tenant_id, name, provider, tier, root, options, credentials, state, verification_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'verifying', $9)
+            (id, tenant_id, name, provider, tier, root, options, credentials, state, verification_id, region)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'verifying', $9, $10)
          RETURNING *",
     )
     .bind(c.id)
@@ -86,6 +114,7 @@ pub async fn insert(
     .bind(Json(c.options))
     .bind(c.credentials)
     .bind(c.verification_id)
+    .bind(c.region)
     .fetch_one(conn)
     .await
 }

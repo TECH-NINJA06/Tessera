@@ -13,13 +13,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub mod d1;
+pub mod d3;
 pub mod media;
+pub mod placement;
 pub mod recovery;
 pub mod steps;
 #[cfg(feature = "temporal")]
 pub mod temporal;
+pub mod writeback;
 
 pub use media::MediaConfig;
+pub use placement::{PlaceError, Placement};
 pub use steps::{AssetJob, Deps, ProbeOutcome, RungJob, StepError};
 
 /// How the API starts a revision's job graph.
@@ -33,30 +37,58 @@ pub enum Orchestrator {
 }
 
 impl Orchestrator {
-    /// Start the job graph; returns the workflow id.
+    /// Start the job graph; returns the workflow id. Unplaced: for deployments
+    /// without regions, and tests; jobs of a known asset go through [`Self::start_in`].
     pub async fn start(&self, job: AssetJob) -> anyhow::Result<String> {
+        self.start_in(job, &Placement::default()).await
+    }
+
+    /// Start the job graph in its placement's region (Phase 3 week 30). An error
+    /// that downcasts to [`PlaceError`] means no node here may run it.
+    pub async fn start_in(&self, job: AssetJob, p: &Placement) -> anyhow::Result<String> {
+        let id = job.workflow_id();
+        let _span = tessera_telemetry::job_span("job.start", job.revision_id, job.tenant_id, p.placed_from.as_deref().unwrap_or(""), "api");
         match self {
             #[cfg(feature = "temporal")]
-            Orchestrator::Temporal(s) => s.start(&job).await,
+            Orchestrator::Temporal(s) => s.start_in(&job, p.region.as_deref()).await,
             Orchestrator::Inline(deps) => {
-                let id = job.workflow_id();
+                Self::inline_here(deps, p)?;
                 tokio::spawn(run_inline(deps.clone(), job));
                 Ok(id)
             }
             Orchestrator::Queue(tx) => {
-                let id = job.workflow_id();
                 tx.send(job).map_err(|_| anyhow::anyhow!("job queue closed"))?;
                 Ok(id)
             }
         }
     }
 
+    /// The in-process runner is a worker in this node's region: another region's job
+    /// is refused, pinned or not (its renditions belong in that region's D3).
+    fn inline_here(deps: &Deps, p: &Placement) -> Result<(), PlaceError> {
+        let none = || "none".to_string();
+        if !p.allows(deps.region.as_deref()) {
+            return Err(PlaceError::NotAllowed { region: deps.region.clone().unwrap_or_else(none), allowed: p.allowed.clone() });
+        }
+        match (&p.region, &deps.region) {
+            (Some(r), here) if here.as_ref() != Some(r) => Err(PlaceError::NoWorker { region: r.clone(), here: here.clone().unwrap_or_else(none) }),
+            _ => Ok(()),
+        }
+    }
+
     /// Start a rung job (materialize or demote) claimed in D0; returns the workflow id.
     pub async fn start_rungs(&self, job: RungJob) -> anyhow::Result<String> {
+        self.start_rungs_in(job, &Placement::default()).await
+    }
+
+    /// [`Self::start_rungs`] in the placement's region.
+    pub async fn start_rungs_in(&self, job: RungJob, p: &Placement) -> anyhow::Result<String> {
+        let _span = tessera_telemetry::job_span("job.start", job.job_id, job.tenant_id, p.placed_from.as_deref().unwrap_or(""), "api");
         match self {
             #[cfg(feature = "temporal")]
-            Orchestrator::Temporal(s) => s.start_rungs(&job).await,
+            Orchestrator::Temporal(s) => s.start_rungs_in(&job, p.region.as_deref()).await,
             Orchestrator::Inline(deps) => {
+                Self::inline_here(deps, p)?;
                 let id = job.workflow_id();
                 tokio::spawn(run_rungs_inline(deps.clone(), job));
                 Ok(id)
@@ -68,17 +100,26 @@ impl Orchestrator {
 
 /// Restart the job graphs of revisions left in flight by a crash. Temporal resumes
 /// its own workflows; starting one that is still running is refused, harmlessly.
-pub async fn resume_in_flight(o: &Orchestrator, db: &tessera_db::Db) -> anyhow::Result<usize> {
+/// Each goes back to its placement's region.
+pub async fn resume_in_flight(o: &Orchestrator, db: &tessera_db::Db, regions: &tessera_core::region::Regions) -> anyhow::Result<usize> {
     let jobs = recovery::in_flight(db).await?;
     let rung_jobs = recovery::rung_jobs_in_flight(db).await?;
     let n = jobs.len() + rung_jobs.len();
     for job in jobs {
-        if let Err(e) = o.start(job.clone()).await {
+        let started = match placement::place(db, regions, job.tenant_id, job.asset_id).await {
+            Ok(p) => o.start_in(job.clone(), &p).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = started {
             tracing::debug!(revision = %job.revision_id, error = %e, "not resumed");
         }
     }
     for job in rung_jobs {
-        if let Err(e) = o.start_rungs(job.clone()).await {
+        let started = match placement::place(db, regions, job.tenant_id, job.asset_id).await {
+            Ok(p) => o.start_rungs_in(job.clone(), &p).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = started {
             tracing::debug!(job = %job.job_id, error = %e, "rung job not resumed");
         }
     }
@@ -130,16 +171,17 @@ macro_rules! retrying {
 pub async fn run_inline(deps: Arc<Deps>, job: AssetJob) {
     let d: &Deps = &deps;
     let j = &job;
-    let Some(probe) = retrying!(d, j, "probe", steps::probe(d, j, None)) else {
+    let (r, t) = (j.revision_id, j.tenant_id);
+    let Some(probe) = retrying!(d, j, "probe", steps::traced(d, "step.probe", r, t, steps::probe(d, j, None))) else {
         return;
     };
     if !probe.accepted {
         return;
     }
-    if retrying!(d, j, "fast_start", media::fast_start(d, j, None)).is_none() {
+    if retrying!(d, j, "fast_start", steps::traced(d, "step.fast_start", r, t, media::fast_start(d, j, None))).is_none() {
         return;
     }
-    let _ = retrying!(d, j, "ladder", media::encode_ladder(d, j, None));
+    let _ = retrying!(d, j, "ladder", steps::traced(d, "step.encode_ladder", r, t, media::encode_ladder(d, j, None)));
 }
 
 /// A rung job without an engine: bounded retries, then the job row is failed. The
@@ -148,7 +190,7 @@ pub async fn run_rungs_inline(deps: Arc<Deps>, job: RungJob) {
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match media::rung_job(&deps, &job, None, None).await {
+        match steps::traced(&deps, "step.rung_job", job.job_id, job.tenant_id, media::rung_job(&deps, &job, None, None)).await {
             Ok(_) => return,
             Err(StepError::Paused { retry_after, .. }) if retry_after <= steps::MAX_PAUSE => {
                 attempt -= 1;

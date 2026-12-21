@@ -37,6 +37,7 @@ async fn connection(t: &TestDb, tenant: Uuid, name: &str) -> Uuid {
             options: &json!({"bucket": "b"}),
             credentials: b"sealed",
             verification_id: Uuid::now_v7(),
+            region: None,
         },
     )
     .await
@@ -88,6 +89,7 @@ async fn row_level_security_isolates_tenants() {
             options: &json!({}),
             credentials: b"x",
             verification_id: Uuid::now_v7(),
+            region: None,
         },
     )
     .await
@@ -170,6 +172,7 @@ async fn names_are_unique_among_live_connections() {
             options: &json!({}),
             credentials: b"x",
             verification_id: Uuid::now_v7(),
+            region: None,
         },
     )
     .await

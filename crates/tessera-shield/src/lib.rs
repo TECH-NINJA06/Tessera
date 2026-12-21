@@ -8,6 +8,8 @@
 //!   per-origin budget (token bucket), serve-stale for manifests, circuit breaker.
 //! - [`origin`]: HTTP origins and tenants' own storage through the connector.
 //! - [`node`]: auth, routing, forwarding, stats and Prometheus metrics.
+//! - [`region`]: region pinning; a node refuses tenants not allowed in its region
+//!   (Phase 3 week 30). Requests are spans of the playback session's trace.
 //!
 //! OQ-5 (Phase 0 gate): the shield fronts Tier B/C assets and quota-limited origins;
 //! Tier A direct-origin assets use the CDN's managed tiered cache.
@@ -17,10 +19,12 @@ pub mod cache;
 pub mod node;
 pub mod origin;
 pub mod qoe;
+pub mod region;
 pub mod ring;
 pub mod shield;
 
 pub use node::{Node, NodeRequest, NodeResponse};
 pub use origin::{ConnectorOrigin, FetchError, HttpOrigin, Origin};
+pub use region::RegionGate;
 pub use ring::{Peer, Ring};
 pub use shield::{CacheStatus, Shield, ShieldConfig, ShieldStats, split_segment_number};

@@ -55,3 +55,35 @@ assert.equal(h.sample(0, 0), null);
 assert.equal(h.sample(250, 5), null, "2% dropped is fine");
 assert.equal(h.sample(500, 70), "fallback", "26% dropped is not");
 console.log("player codec tests passed");
+
+// Week 31: content steering. The CDN in beacons, and one codec family per pathway.
+import { cdnOf, levelsToDrop, parseDashLocations } from "./tessera-player.js";
+
+const edge = "https://edge.example";
+assert.equal(cdnOf("https://a.example/PID/cmaf/360p/seg_00001.m4s?t=D&cdn=cdn-a&cat=X", edge), "cdn-a");
+assert.equal(cdnOf("/PID/cmaf/360p/seg_00001.m4s?t=D", edge), "edge", "no CDN: the edge itself");
+assert.equal(cdnOf("https://d111.cloudfront.net/tessera/A/R/cmaf/x.m4s?t=D", edge), "d111.cloudfront.net", "a bucket CDN");
+const locations = parseDashLocations(`<MPD type="static">
+  <BaseURL serviceLocation="cdn-a">https://a.example/PID/</BaseURL>
+  <BaseURL serviceLocation="cdn-b">https://b.example/PID/</BaseURL>
+  <Period><Representation><BaseURL>captions/cc.vtt?t=D</BaseURL></Representation></Period></MPD>`);
+assert.deepEqual(locations.map((l) => l.id), ["cdn-a", "cdn-b"]);
+assert.equal(cdnOf("https://b.example/PID/cmaf/720p/seg_00002.m4s?t=D&cat=X&cat=Y", edge, locations), "cdn-b");
+assert.equal(cdnOf("http://[", edge), null);
+
+t = 0;
+const s = new QoeTracker("sess-0123456789", () => t);
+assert.equal(s.beacon("start").cdn, undefined, "unknown until a segment arrives");
+s.requested();
+assert.equal(s.served("cdn-a"), null);
+s.playing();
+assert.equal(s.beacon("start").cdn, "cdn-a");
+assert.equal(s.served("cdn-a"), null);
+assert.equal(s.served("cdn-b"), "heartbeat", "a pathway switch is reported at once");
+assert.equal(s.beacon("heartbeat").cdn, "cdn-b");
+
+const ladder = ["av01.0.04M.08", "avc1.64001e", "av01.0.01M.08", "avc1.640015"];
+assert.deepEqual(levelsToDrop(ladder, "h264"), [2, 0], "highest index first");
+assert.deepEqual(levelsToDrop(ladder, "hevc"), [], "never drops every level");
+assert.deepEqual(levelsToDrop(ladder, null), []);
+console.log("player steering tests passed");

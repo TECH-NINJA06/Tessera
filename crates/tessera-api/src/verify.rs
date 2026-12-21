@@ -163,7 +163,7 @@ async fn run(state: &AppState, tenant: Uuid, id: Uuid, profile: KitProfile) -> O
     };
     // Tier C: nothing to probe from here. The agent proves itself to the relay with
     // its token, the relay records its presence, and its folders are confined on
-    // the customer's machine; outputs go to D3 until write-back (week 28).
+    // the customer's machine; outputs go to D3, then back by write-back.
     if row.provider == tessera_core::Provider::Agent.as_str() {
         return Some(Verification {
             state: ConnectionState::Active,

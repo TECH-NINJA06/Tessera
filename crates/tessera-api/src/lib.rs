@@ -25,7 +25,9 @@ pub mod api_keys;
 pub mod assets;
 pub mod auth;
 pub mod billing;
+pub mod cdns;
 pub mod connections;
+pub mod d3;
 pub mod demand;
 pub mod edge;
 pub mod examples;
@@ -36,14 +38,16 @@ pub mod oauth;
 pub mod openapi;
 pub mod playback;
 pub mod problem;
+pub mod regions;
 pub mod state;
 pub mod status;
+pub mod steering;
 pub mod uploads;
 pub mod verify;
 pub mod watch;
 pub mod webhooks;
 
-pub use state::{ApiConfig, AppState, CdnConfig, GoogleConfig};
+pub use state::{ApiConfig, AppState, CdnConfig, GoogleConfig, ShieldCluster};
 
 use problem::Problem;
 
@@ -57,7 +61,7 @@ pub fn router(state: AppState) -> Router {
         .route("/connections", post(connections::create).get(connections::list))
         .route(
             "/connections/{id}",
-            get(connections::get).delete(connections::delete),
+            get(connections::get).patch(connections::patch).delete(connections::delete),
         )
         .route("/connections/google/authorize", post(oauth::authorize))
         .route("/connections/{id}/picker", get(oauth::picker))
@@ -68,10 +72,12 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/{id}", get(assets::get).delete(janitor::delete_asset))
         .route("/assets/{id}/check-source", post(assets::check_source))
         .route("/assets/{id}/rungs", post(assets::add_rungs))
+        .route("/assets/{id}/writeback", post(assets::writeback))
         .route("/usage", get(janitor::get_usage))
         .route("/analytics/views", get(analytics::get_views))
         .route("/analytics/export", get(analytics::get_export))
         .route("/settings", get(janitor::get_settings).patch(janitor::patch_settings))
+        .route("/regions", get(regions::list))
         .route("/watch-folders", post(watch::create).get(watch::list))
         .route("/watch-folders/{id}", get(watch::get).delete(watch::delete))
         .route("/webhook-endpoints", post(webhooks::create).get(webhooks::list))
@@ -94,6 +100,9 @@ pub fn router(state: AppState) -> Router {
         .route("/logout", post(accounts::logout))
         .route("/api-keys", post(api_keys::create).get(api_keys::list))
         .route("/api-keys/{id}", delete(api_keys::revoke))
+        .route("/cdns", post(cdns::create).get(cdns::list))
+        .route("/cdns/{id}", get(cdns::get).patch(cdns::patch).delete(cdns::delete))
+        .route("/cdns/{id}/rotate-key", post(cdns::rotate_key))
         // Layers run outermost-last-added: auth, then idempotency, then the handler.
         .layer(middleware::from_fn_with_state(
             state.clone(),

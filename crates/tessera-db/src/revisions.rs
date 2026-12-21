@@ -226,3 +226,28 @@ pub async fn mark_purged(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> Res
         .await
         .map(|_| ())
 }
+
+/// Mark a revision paused (`{code, detail, since}`) or, with `None`, resumed.
+pub async fn set_paused(conn: &mut PgConnection, tenant: Uuid, id: Uuid, paused: Option<&Value>) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE revisions SET paused = CASE WHEN $3::jsonb IS NULL THEN NULL
+                                            ELSE jsonb_set($3, '{since}', COALESCE(paused->'since', to_jsonb(now()))) END
+         WHERE tenant_id = $1 AND id = $2 AND paused IS DISTINCT FROM $3",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(paused.map(Json))
+    .execute(conn)
+    .await
+    .map(|_| ())
+}
+
+/// The pause marker of a revision, if paused.
+pub async fn paused(conn: &mut PgConnection, tenant: Uuid, id: Uuid) -> Result<Option<Value>, sqlx::Error> {
+    let v: Option<Option<Json<Value>>> = sqlx::query_scalar("SELECT paused FROM revisions WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(id)
+        .fetch_optional(conn)
+        .await?;
+    Ok(v.flatten().map(|j| j.0))
+}

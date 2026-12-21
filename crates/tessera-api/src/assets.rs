@@ -198,8 +198,33 @@ async fn full_view(state: &AppState, tx: &mut Tx, tenant: Uuid, a: &AssetRow) ->
         } else {
             None
         };
-        out.push(revision_view(r, jobs.as_deref()));
+        let mut rv = revision_view(r, jobs.as_deref());
+        if let Some(p) = revisions::paused(tx, tenant, r.id).await? {
+            rv["paused"] = p;
+        }
+        out.push(rv);
     }
+    // Tier B/C: the streaming copy and the write-back to the customer's folder.
+    let d3 = tessera_db::d3::list_for_asset(tx, tenant, a.id).await?;
+    let wb = tessera_db::writebacks::list_for_asset(tx, tenant, a.id).await?;
+    for rv in out.iter_mut() {
+        let id = rv["id"].as_str().and_then(|s| s.parse::<Uuid>().ok());
+        if let Some(d) = d3.iter().find(|d| Some(d.revision_id) == id) {
+            rv["streaming_copy"] = json!({
+                "resident": d.evicted_at.is_none(),
+                "bytes": d.bytes,
+                "objects": d.objects,
+                "last_access_at": ts(d.last_access_at),
+                "evicted_at": d.evicted_at.map(ts),
+                "evictions": d.evictions,
+                "restores": d.rematerializations,
+            });
+        }
+        if let Some(w) = wb.iter().find(|w| Some(w.revision_id) == id) {
+            rv["writeback"] = writeback_view(w);
+        }
+    }
+    v["paused"] = out.iter().find(|r| r["id"] == json!(a.current_revision_id)).map(|r| r["paused"].clone()).unwrap_or(Value::Null);
     v["revisions"] = out.into();
     v["playback_ids"] = tessera_db::playback::list_for_asset(tx, tenant, a.id)
         .await?
@@ -312,6 +337,14 @@ pub async fn register(
             conn.state
         )));
     }
+    // Region pinning: refused before anything is created (week 30).
+    let allowed = tessera_db::tenants::get(&mut tx, tenant).await?.map(|t| t.regions_allowed).unwrap_or_default();
+    let home = state.home_of(&conn);
+    if let Err(tessera_workflow::PlaceError::NotAllowed { region, allowed }) =
+        (tessera_workflow::Placement { region: home, allowed, placed_from: None }).check()
+    {
+        return Err(crate::regions::not_allowed(&region, &allowed));
+    }
     let tier: Tier = conn.tier.parse().unwrap_or(Tier::A);
     let invalid = |field: &str, msg: &str| Problem::invalid("asset.invalid", vec![FieldError::new(field, msg)]);
     let by_id = path.starts_with(tessera_connector::drive::ID_PREFIX);
@@ -335,6 +368,19 @@ pub async fn register(
     // A Tier B or agent source is read once: every rung is made from that one read.
     if tessera_core::model::read_once(&conn.provider, &conn.tier) && policy.is_some_and(|p| p != StoragePolicy::Eager) {
         return Err(invalid("storage_policy", "a Tier B (drive) or agent source is read once, so its rungs are all made at ingest: only eager"));
+    }
+    // Its renditions stream from the customer's own bucket: Tessera hosts none.
+    if tessera_core::model::read_once(&conn.provider, &conn.tier) {
+        let streaming = |detail: &str| Problem::new(StatusCode::CONFLICT, "connection.streaming_required", "Streaming bucket required").detail(detail.to_string());
+        let Some(id) = conn.streaming_connection_id else {
+            return Err(streaming(
+                "videos from Google Drive or a local agent stream from your own bucket (Backblaze B2, Cloudflare R2, S3, ...): connect one, then set it as streaming_connection_id on this connection",
+            ));
+        };
+        let bucket = connections::get(&mut tx, tenant, id).await?;
+        if !bucket.is_some_and(|b| b.state == tessera_core::ConnectionState::Active.as_str()) {
+            return Err(streaming("the streaming bucket's connection is not active: check its state and verify it again"));
+        }
     }
     let policy = policy.unwrap_or_else(|| StoragePolicy::default_for(tier));
     let (asset_id, revision_id) = (ids::new_id(), ids::new_id());
@@ -384,12 +430,24 @@ async fn start_graph(
         asset_id,
         revision_id,
     };
-    if let Err(e) = orchestrator.start(job).await {
+    // In the connection's home region; a pinned tenant's job never leaves its regions.
+    let started = match tessera_workflow::placement::place(&state.db, &state.config.regions, tenant, asset_id).await {
+        Ok(p) => orchestrator.start_in(job, &p).await,
+        Err(e) => Err(e.into()),
+    };
+    if let Err(e) = started {
         tracing::error!(error = %e, revision = %revision_id, "could not start job graph");
+        let refused = crate::regions::place_problem(&e);
         let mut tx = state.db.tenant_tx(tenant).await?;
-        let err = json!({"code": "workflow.unavailable", "detail": "the job engine did not accept the job"});
+        let err = match &refused {
+            Some(p) => json!({"code": p.code, "detail": p.detail.clone()}),
+            None => json!({"code": "workflow.unavailable", "detail": "the job engine did not accept the job"}),
+        };
         revisions::transition(&mut tx, tenant, revision_id, RevisionState::Failed, Some(&err)).await?;
         tx.commit().await?;
+        if let Some(p) = refused {
+            return Err(p.with("asset_id", asset_id.to_string()));
+        }
         return Err(Problem::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "workflow.unavailable",
@@ -543,6 +601,57 @@ pub async fn add_rungs(
             Json(json!({"asset_id": id, "revision_id": rev.id, "state": "materialized", "rungs": req.rungs})),
         )),
     }
+}
+
+fn writeback_view(w: &tessera_db::writebacks::Writeback) -> Value {
+    json!({
+        "state": w.state,
+        "generation": w.generation,
+        "done_generation": w.done_generation,
+        "attempts": w.attempts,
+        "files": w.files,
+        "files_skipped": w.files_skipped,
+        "bytes": w.bytes,
+        "error": w.last_error.as_ref().map(|e| &e.0),
+        "next_attempt_at": (w.state == "pending").then(|| ts(w.next_attempt_at)),
+        "completed_at": w.completed_at.map(ts),
+    })
+}
+
+/// `POST /v1/assets/{id}/writeback`: copy the current revision of a Tier C asset to
+/// the customer's folder again (for example after it was deleted there). Queued:
+/// runs now if the agent is online, else when it reconnects. Files already there
+/// with the same content are not resent.
+pub async fn writeback(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, Problem> {
+    let tenant = auth.tenant_id;
+    let id = path_id(&id, "asset")?;
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let asset = assets::get(&mut tx, tenant, id).await?.ok_or_else(|| Problem::not_found("asset"))?;
+    let conn = connections::get(&mut tx, tenant, asset.connection_id).await?;
+    if !conn.is_some_and(|c| c.provider == Provider::Agent.as_str()) {
+        return Err(Problem::new(StatusCode::CONFLICT, "writeback.not_agent", "Not a Tier C asset")
+            .detail("write-back copies the outputs of assets on agent connections to the agent's folder; other assets are written to their storage directly"));
+    }
+    let rev = match asset.current_revision_id {
+        Some(r) => revisions::get(&mut tx, tenant, r).await?,
+        None => None,
+    }
+    .filter(|r| r.commit_generation >= 1)
+    .ok_or_else(|| Problem::new(StatusCode::CONFLICT, "asset.not_ready", "Asset not ready").detail("nothing is committed yet"))?;
+    tessera_db::writebacks::enqueue(&mut tx, tenant, id, rev.id, asset.connection_id, rev.commit_generation as i64).await?;
+    let w = tessera_db::writebacks::get(&mut tx, tenant, rev.id).await?.ok_or_else(|| Problem::internal("write-back row missing"))?;
+    tx.commit().await?;
+    let (db, keys) = (state.db.clone(), state.keys.clone());
+    tokio::spawn(async move {
+        if let Err(e) = tessera_workflow::writeback::run(&db, &keys, Some(rev.id)).await {
+            tracing::warn!(revision = %rev.id, error = %e, "write-back not run; the janitor retries");
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(json!({"asset_id": id, "revision_id": rev.id, "writeback": writeback_view(&w)}))))
 }
 
 pub async fn get(

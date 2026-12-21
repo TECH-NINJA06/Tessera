@@ -3,7 +3,11 @@
 //!
 //! - **Edge-to-shield auth:** every request must carry `x-tessera-shield-key` equal to
 //!   the cluster key (the CDN adds it as a custom origin header; the Tessera edge
-//!   adds it itself). Only `/_health` is open.
+//!   adds it itself). Only `/_health` is open. Alternatively (week 31) a CDN can
+//!   present a CTA-5007 Common Access Token (`cat` query parameter or
+//!   `CTA-Common-Access-Token` header) signed with one of the node's CAT keys and
+//!   scoped (`catu`) to the requested path: it expires and covers only what it
+//!   names, unlike a static shared header.
 //! - **Routing:** a request belongs to the node that ranks highest for its key
 //!   ([`crate::ring`]). Other nodes forward it there, marked `x-tessera-forwarded`
 //!   so it is never forwarded twice. If the owner cannot be reached it is marked down
@@ -14,6 +18,10 @@
 //!   (`x-tessera-prefetch: 1`), so the cluster still fetches every slice once.
 //! - **Health:** peers are probed every second; a peer that answers again is
 //!   brought back.
+//! - **Region (Phase 3 week 30):** with a [`RegionGate`], tenants not allowed in the
+//!   node's region get 403 `region.not_allowed` before cache or origin. Requests
+//!   with a `traceparent` are spans of the playback session's trace, tagged with
+//!   tenant, region, node and cache outcome.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +29,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde_json::json;
 
+use crate::region::RegionGate;
 use crate::ring::{Ring, route_key};
 use crate::shield::Shield;
 
@@ -36,6 +45,10 @@ pub struct NodeRequest<'a> {
     pub forwarded_by: Option<&'a str>,
     /// A peer's read-ahead hint (`x-tessera-prefetch: 1`): warm the cache, send no body.
     pub prefetch: bool,
+    /// Common Access Tokens the request carries (header, then `cat` parameters).
+    pub cat: Vec<&'a str>,
+    /// W3C `traceparent` of the edge's (or forwarding peer's) span.
+    pub traceparent: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -59,7 +72,11 @@ pub struct Node {
     pub shield: Arc<Shield>,
     pub ring: Arc<Ring>,
     key: Option<String>,
+    /// CAT keys (kid, key) accepted instead of the cluster key.
+    cat_keys: Vec<(String, Vec<u8>)>,
     http: reqwest::Client,
+    /// This node's region and its pinning check.
+    gate: Option<Arc<RegionGate>>,
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -107,17 +124,60 @@ impl Node {
                 false
             }));
         }
-        Node { shield, ring, key, http }
+        Node { shield, ring, key, cat_keys: vec![], http, gate: None }
+    }
+
+    /// Accept Common Access Tokens under these keys (`TESSERA_SHIELD_CAT_KEYS`).
+    pub fn with_cat_keys(mut self, keys: Vec<(String, Vec<u8>)>) -> Self {
+        self.cat_keys = keys;
+        self
+    }
+
+    /// A valid CAT for this path under one of the node's keys.
+    fn cat_ok(&self, req: &NodeRequest<'_>) -> bool {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        req.cat.iter().any(|t| {
+            let Ok(kid) = tessera_tokens::cat::key_id(t) else { return false };
+            self.cat_keys.iter().filter(|(k, _)| *k == kid).any(|(_, key)| {
+                tessera_tokens::cat::validate(t, key, &tessera_tokens::cat::Request::path(req.path), now, None).is_ok()
+            })
+        })
+    }
+
+    /// Enforce region pinning for this node's region.
+    pub fn with_region(mut self, gate: Arc<RegionGate>) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    pub fn region(&self) -> Option<&str> {
+        self.gate.as_ref().map(|g| g.region.as_str())
     }
 
     pub async fn handle(&self, req: NodeRequest<'_>) -> NodeResponse {
+        let tenant = RegionGate::tenant_of(req.path);
+        let span = match (tenant, req.traceparent.and_then(tessera_telemetry::parse_traceparent)) {
+            (Some(t), Some(parent)) => {
+                tessera_telemetry::span("shield.request", parent, t, None, self.region().unwrap_or(""), &self.ring.self_id)
+            }
+            _ => tracing::Span::none(),
+        };
+        let r = self.handle_inner(req, tenant, &span).await;
+        let cache = r.headers.iter().find(|(k, _)| *k == "x-shield").map(|(_, v)| v.as_str()).unwrap_or("none");
+        span.record("cache", cache);
+        span.record("outcome", r.status);
+        r
+    }
+
+    async fn handle_inner(&self, req: NodeRequest<'_>, tenant: Option<uuid::Uuid>, span: &tracing::Span) -> NodeResponse {
         if req.path == "/_health" {
             return NodeResponse::text(200, "ok");
         }
         if let Some(k) = &self.key
             && !req.auth.is_some_and(|a| ct_eq(a, k))
+            && !self.cat_ok(&req)
         {
-            return NodeResponse::text(401, "missing or wrong x-tessera-shield-key");
+            return NodeResponse::text(401, "missing or wrong x-tessera-shield-key or Common Access Token");
         }
         match req.path {
             "/_stats" => return self.stats_response(),
@@ -126,6 +186,13 @@ impl Node {
         }
         if req.method != "GET" && req.method != "HEAD" {
             return NodeResponse::text(405, "GET and HEAD only");
+        }
+        if let (Some(gate), Some(t)) = (&self.gate, tenant) {
+            match gate.allows(t).await {
+                Ok(true) => {}
+                Ok(false) => return NodeResponse::text(403, "region.not_allowed: the tenant is not allowed in this shield's region"),
+                Err(e) => return NodeResponse::text(503, &e.to_string()),
+            }
         }
         if req.prefetch && req.forwarded_by.is_some() {
             self.shield.prefetch(req.path);
@@ -137,7 +204,7 @@ impl Node {
                 if self.ring.is_self(&peer) {
                     break;
                 }
-                match self.forward(&peer.url, &req).await {
+                match self.forward(&peer.url, &req, span).await {
                     Ok(mut r) => {
                         peer.forwarded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         r.headers.push(("x-shield-route", format!("{}->{}", self.ring.self_id, peer.id)));
@@ -183,7 +250,7 @@ impl Node {
 
     /// Forward to the owner. A connection failure is an `Err` (fail over); any HTTP
     /// answer, even an error status, is the owner's answer.
-    async fn forward(&self, base: &str, req: &NodeRequest<'_>) -> Result<NodeResponse, reqwest::Error> {
+    async fn forward(&self, base: &str, req: &NodeRequest<'_>, span: &tracing::Span) -> Result<NodeResponse, reqwest::Error> {
         let mut r = self
             .http
             .request(
@@ -196,6 +263,9 @@ impl Node {
         }
         if let Some(range) = req.range {
             r = r.header("range", range);
+        }
+        if let Some(tp) = tessera_telemetry::traceparent(span).or_else(|| req.traceparent.map(str::to_string)) {
+            r = r.header(tessera_telemetry::TRACEPARENT, tp);
         }
         let resp = r.send().await?;
         let status = resp.status().as_u16();
@@ -295,5 +365,80 @@ pub async fn health_loop(ring: Arc<Ring>, every: Duration) {
             p.set_healthy(up);
         }
         tokio::time::sleep(every).await;
+    }
+}
+
+/// Serve a node over plain HTTP with axum (development, tests; production nodes run
+/// on Pingora, `tessera-shield`).
+pub fn router(node: Arc<Node>) -> axum::Router {
+    use axum::http::{HeaderMap, Method, Uri};
+    async fn serve(axum::extract::State(node): axum::extract::State<Arc<Node>>, method: Method, uri: Uri, h: HeaderMap) -> axum::response::Response {
+        let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+        let r = node
+            .handle(NodeRequest {
+                method: method.as_str(),
+                path: uri.path(),
+                range: get("range"),
+                auth: get(AUTH_HEADER),
+                forwarded_by: get(FORWARDED_HEADER),
+                prefetch: get(PREFETCH_HEADER) == Some("1"),
+                cat: tessera_tokens::cat::from_request(uri.query(), get(tessera_tokens::cat::HEADER)).into_iter().collect(),
+                traceparent: get(tessera_telemetry::TRACEPARENT),
+            })
+            .await;
+        let mut resp = axum::response::Response::new(axum::body::Body::from(r.body));
+        *resp.status_mut() = axum::http::StatusCode::from_u16(r.status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+        for (k, v) in r.headers {
+            if let Ok(v) = axum::http::HeaderValue::from_str(&v) {
+                resp.headers_mut().insert(k, v);
+            }
+        }
+        resp
+    }
+    axum::Router::new().fallback(serve).with_state(node)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::origin::{FetchError, Origin};
+    use crate::shield::ShieldConfig;
+    use tessera_tokens::cat;
+
+    struct Fixed;
+
+    #[async_trait::async_trait]
+    impl Origin for Fixed {
+        async fn read(&self, _path: &str, start: u64, len: u64, _m: bool) -> Result<(Bytes, u64), FetchError> {
+            let end = (start + len).min(100);
+            Ok((Bytes::from(vec![7u8; (end - start) as usize]), 100))
+        }
+    }
+
+    /// Week 31: a CDN may authenticate with a CAT instead of the cluster key.
+    #[tokio::test]
+    async fn common_access_tokens_authenticate_cdn_requests() {
+        let shield = crate::Shield::new(ShieldConfig::default(), Arc::new(Fixed)).unwrap();
+        let ring = Arc::new(Ring::single("s1", "http://127.0.0.1:1"));
+        let key = b"cdn-origin-cat-key-0123456789abc".to_vec();
+        let node = Node::new(shield, ring, Some("cluster".into())).with_cat_keys(vec![("ck_origin".into(), key.clone())]);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let good = cat::issue(&cat::Claims::delivery("cdn-b", "/t/tenant-1/", now, now + 600), "ck_origin", &key);
+        let expired = cat::issue(&cat::Claims::delivery("cdn-b", "/t/tenant-1/", now - 900, now - 300), "ck_origin", &key);
+        let other_key = cat::issue(&cat::Claims::delivery("cdn-b", "/t/tenant-1/", now, now + 600), "ck_origin", b"another key");
+        let status = |path: &'static str, auth: Option<&'static str>, cat: Vec<String>| {
+            let node = &node;
+            async move {
+                let cat: Vec<&str> = cat.iter().map(String::as_str).collect();
+                node.handle(NodeRequest { method: "GET", path, range: None, auth, forwarded_by: None, prefetch: false, cat, traceparent: None }).await.status
+            }
+        };
+        assert_eq!(status("/t/tenant-1/c/seg.m4s", Some("cluster"), vec![]).await, 200);
+        assert_eq!(status("/t/tenant-1/c/seg.m4s", None, vec![]).await, 401);
+        assert_eq!(status("/t/tenant-1/c/seg.m4s", None, vec![good.clone()]).await, 200);
+        assert_eq!(status("/t/tenant-2/c/seg.m4s", None, vec![good.clone()]).await, 401, "outside catu");
+        assert_eq!(status("/t/tenant-1/c/seg.m4s", None, vec![expired]).await, 401);
+        assert_eq!(status("/t/tenant-1/c/seg.m4s", None, vec![other_key]).await, 401);
+        assert_eq!(status("/_stats", None, vec![good]).await, 401);
     }
 }

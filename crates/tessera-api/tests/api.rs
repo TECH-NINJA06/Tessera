@@ -80,7 +80,7 @@ impl Env {
         mode: Mode,
         media: MediaConfig,
     ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
-        Self::build_full(dev_mode, mode, media, None, None).await
+        Self::build_full(dev_mode, mode, media, None).await
     }
 
     async fn build_full(
@@ -88,9 +88,8 @@ impl Env {
         mode: Mode,
         media: MediaConfig,
         google: Option<tessera_api::GoogleConfig>,
-        d3: Option<tessera_connector::d3::D3>,
     ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
-        Self::build_config(dev_mode, mode, media, ApiConfig { google, d3, ..Default::default() }).await
+        Self::build_config(dev_mode, mode, media, ApiConfig { google, ..Default::default() }).await
     }
 
     /// `base` supplies every setting the harness does not fix itself.
@@ -100,7 +99,6 @@ impl Env {
         media: MediaConfig,
         base: ApiConfig,
     ) -> Option<(Env, Option<tokio::sync::mpsc::UnboundedReceiver<AssetJob>>, Arc<Deps>)> {
-        let d3 = base.d3.clone();
         let t = TestDb::create().await?;
         let keys_b64 = MasterKey::generate_base64();
         let keys = KeyWrapper::Local(MasterKey::from_base64(&keys_b64).unwrap());
@@ -111,7 +109,7 @@ impl Env {
             proxy: ProxyConfig::default(),
             worker_id: "test".into(),
             media,
-            d3: d3.clone(),
+            region: None,
         });
         let mut rx = None;
         let orchestrator = match mode {
@@ -544,6 +542,18 @@ impl Env {
         let id = v["id"].as_str().unwrap().to_string();
         assert_eq!(self.settled(t, &id).await["state"], "active");
         id
+    }
+
+    /// Give drive or agent connection `source` a streaming bucket: the tenant's own
+    /// `fs` "bucket" at `dir`. Copies land in `dir/tessera/<asset>/<revision>`.
+    async fn stream_from(&self, t: &Tenant, source: &str, dir: &std::path::Path) -> String {
+        let (s, _, v) = self.call(Some(t), Method::POST, "/v1/connections", Some(fs_body(&format!("bucket-{source}"), dir)), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        let bucket = v["id"].as_str().unwrap().to_string();
+        assert_eq!(self.settled(t, &bucket).await["state"], "active");
+        let (s, _, c) = self.call(Some(t), Method::PATCH, &format!("/v1/connections/{source}"), Some(json!({"streaming_connection_id": bucket})), None).await;
+        assert_eq!((s, c["streaming_connection_id"].as_str()), (StatusCode::OK, Some(bucket.as_str())), "{c}");
+        bucket
     }
 
     /// Poll an asset until its probe job finished (or the revision failed).
@@ -1659,7 +1669,7 @@ async fn temporal_rung_chunks_fan_out_across_workers() {
             proxy: ProxyConfig::default(),
             worker_id: name.into(),
             media,
-            d3: None,
+            region: None,
         });
         let (url, queue) = (url.clone(), queue.clone());
         std::thread::spawn(move || {
@@ -1730,7 +1740,7 @@ async fn temporal_tier_b_steps_stay_with_the_d1_copy() {
             proxy: ProxyConfig::default(),
             worker_id: name.into(),
             media,
-            d3: None,
+            region: None,
         });
         let (url, queue) = (url.clone(), queue.clone());
         std::thread::spawn(move || {
@@ -1749,6 +1759,8 @@ async fn temporal_tier_b_steps_stay_with_the_d1_copy() {
     let (_, _, c) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body), None).await;
     let conn = c["id"].as_str().unwrap().to_string();
     assert_eq!(env.settled(&t, &conn).await["state"], "active");
+    let bucket = tempfile::tempdir().unwrap();
+    env.stream_from(&t, &conn, bucket.path()).await;
     let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/b.mp4"})), None).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let id = v["id"].as_str().unwrap().to_string();
@@ -2324,6 +2336,26 @@ async fn drive_emulation_reads_once_and_writes_chunk_files() {
     let conn = c["id"].as_str().unwrap().to_string();
     assert_eq!(env.settled(&t, &conn).await["state"], "active");
 
+    // Its videos stream from the customer's own bucket: without one, a clear refusal.
+    let register = json!({"connection_id": conn, "path": "in/drive.mp4"});
+    let (s, _, e) = env.call(Some(&t), Method::POST, "/v1/assets", Some(register.clone()), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("connection.streaming_required")), "{e}");
+    let patch = async |id: &str, to: &str| env.call(Some(&t), Method::PATCH, &format!("/v1/connections/{id}"), Some(json!({"streaming_connection_id": to})), None).await;
+    let (s, _, e) = patch(&conn, &conn).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("connection.invalid_options")), "a drive cannot stream: {e}");
+    let bucket_dir = tempfile::tempdir().unwrap();
+    let bucket = env.stream_from(&t, &conn, bucket_dir.path()).await;
+    let (s, _, e) = patch(&bucket, &conn).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "a bucket streams by itself: {e}");
+    let (other, id) = (env.tenant("other").await, conn.clone());
+    let (s, _, _) = env.call(Some(&other), Method::PATCH, &format!("/v1/connections/{id}"), Some(json!({"streaming_connection_id": bucket})), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let theirs = env.active_fs_connection(&other, bucket_dir.path()).await;
+    let (s, _, _) = patch(&conn, &theirs).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "another tenant's bucket");
+    let (s, _, e) = env.call(Some(&t), Method::DELETE, &format!("/v1/connections/{bucket}"), None, None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::CONFLICT, Some("connection.in_use")), "{e}");
+
     // Tier B is read once: no lazy or archive, no Drive ids on a non-Drive connection.
     let (s, _, e) = env
         .call(Some(&t), Method::POST, "/v1/assets",
@@ -2434,6 +2466,8 @@ async fn drive_real_read_once() {
     let conn = c["id"].as_str().unwrap().to_string();
     let c = env.settled(&t, &conn).await;
     assert_eq!(c["state"], "active", "{c:#}");
+    let bucket = tempfile::tempdir().unwrap();
+    env.stream_from(&t, &conn, bucket.path()).await;
     let (s, _, v) = env
         .call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "drive_file_id": file_id, "rungs": rungs})), None)
         .await;
@@ -2527,7 +2561,7 @@ async fn google_connect_flow_and_token_health() {
     google.token_url = format!("{fake}/token");
     google.picker_api_key = Some("picker-key".into());
     google.app_id = Some("123456789".into());
-    let Some((env, _, _)) = Env::build_full(true, Mode::None, test_media(), Some(google), None).await else { return };
+    let Some((env, _, _)) = Env::build_full(true, Mode::None, test_media(), Some(google)).await else { return };
     let t = env.tenant("a").await;
 
     let (s, _, a) = env.call(Some(&t), Method::POST, "/v1/connections/google/authorize", Some(json!({"name": "My Drive"})), None).await;
@@ -2615,8 +2649,7 @@ async fn google_connect_flow_and_token_health() {
 #[tokio::test]
 async fn tier_b_plays_from_d3_with_the_drive_disconnected() {
     let d3_dir = tempfile::tempdir().unwrap();
-    let d3 = tessera_connector::d3::D3::fs(d3_dir.path()).unwrap();
-    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None, Some(d3)).await else { return };
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None).await else { return };
     let t = env.tenant("a").await;
     let drive = tempfile::tempdir().unwrap();
     if !make_av_clip(&drive.path().join("in/b.mp4"), "1280x720", 20).await {
@@ -2628,15 +2661,15 @@ async fn tier_b_plays_from_d3_with_the_drive_disconnected() {
     let (_, _, c) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body), None).await;
     let conn = c["id"].as_str().unwrap().to_string();
     assert_eq!(env.settled(&t, &conn).await["state"], "active");
+    env.stream_from(&t, &conn, d3_dir.path()).await;
     let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/b.mp4"})), None).await;
     let id = v["id"].as_str().unwrap().to_string();
     let v = env.until_state(&t, &id, &["committed"], 300).await;
     assert_eq!(v["state"], "committed", "{v:#}");
     let rev = v["revisions"][0]["id"].as_str().unwrap().to_string();
-    let tenant: uuid::Uuid = tessera_db::sqlx::query_scalar("SELECT tenant_id FROM assets").fetch_one(&env.t.owner).await.unwrap();
 
     // Pinned: D3 holds the same revision, commit record included.
-    let pinned = d3_dir.path().join("d3").join(tenant.to_string()).join(&id).join(&rev);
+    let pinned = d3_dir.path().join("tessera").join(&id).join(&rev);
     let archive = drive.path().join("tessera").join(&id).join(&rev);
     for f in ["tessera.json", "index.json", "hls/master.m3u8", "dash/manifest.mpd", "cmaf/720p/init.mp4", "cmaf/720p/chunk_00001.mp4", "thumbs/poster.jpg"] {
         let (a, b) = (std::fs::read(archive.join(f)).unwrap(), std::fs::read(pinned.join(f)).unwrap_or_default());
@@ -2646,7 +2679,7 @@ async fn tier_b_plays_from_d3_with_the_drive_disconnected() {
     // Disconnect the drive: its files are gone and the connection's credentials
     // destroyed (what a revoke or a DELETE leaves).
     std::fs::remove_dir_all(drive.path()).unwrap();
-    tessera_db::sqlx::query("UPDATE connections SET state = 'failed', credentials = NULL")
+    tessera_db::sqlx::query("UPDATE connections SET state = 'failed', credentials = NULL WHERE tier = 'B'")
         .execute(&env.t.owner)
         .await
         .unwrap();
@@ -2667,7 +2700,7 @@ async fn tier_b_plays_from_d3_with_the_drive_disconnected() {
     let (s, _, _) = env.call(Some(&t), Method::DELETE, &format!("/v1/assets/{id}"), None, None).await;
     assert_eq!(s, StatusCode::ACCEPTED);
     let deadline = Instant::now() + Duration::from_secs(30);
-    while d3_dir.path().join("d3").join(tenant.to_string()).join(&id).exists() {
+    while d3_dir.path().join("tessera").join(&id).exists() {
         assert!(Instant::now() < deadline, "D3 copy not deleted");
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -2693,7 +2726,7 @@ async fn google_customer_owned_client_mode() {
     google.token_url = format!("{fake}/token");
     google.picker_api_key = Some("picker-key".into());
     google.app_id = Some("123456789".into());
-    let Some((env, _, _)) = Env::build_full(true, Mode::None, test_media(), Some(google), None).await else { return };
+    let Some((env, _, _)) = Env::build_full(true, Mode::None, test_media(), Some(google)).await else { return };
     let t = env.tenant("a").await;
     let authorize = |body: Value| env.call(Some(&t), Method::POST, "/v1/connections/google/authorize", Some(body), None);
 
@@ -2765,10 +2798,10 @@ async fn drive_real_plays_from_d3_disconnected() {
     };
     let work = std::path::PathBuf::from("D:/tessera-media/e20").join(format!("run-{}", time::OffsetDateTime::now_utc().unix_timestamp()));
     std::fs::create_dir_all(&work).unwrap();
-    let d3 = tessera_connector::d3::D3::fs(&work.join("d3")).unwrap();
+    std::fs::create_dir_all(work.join("bucket")).unwrap();
     let mut media = MediaConfig::default();
     media.scratch_dir = work.join("scratch");
-    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, media, None, Some(d3)).await else { return };
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, media, None).await else { return };
     let t = env.tenant("drive").await;
     let (s, _, c) = env
         .call(Some(&t), Method::POST, "/v1/connections", Some(json!({
@@ -2779,6 +2812,7 @@ async fn drive_real_plays_from_d3_disconnected() {
     assert_eq!(s, StatusCode::CREATED, "{c}");
     let conn = c["id"].as_str().unwrap().to_string();
     assert_eq!(env.settled(&t, &conn).await["state"], "active");
+    env.stream_from(&t, &conn, &work.join("bucket")).await;
     let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "drive_file_id": file_id})), None).await;
     assert_eq!(s, StatusCode::CREATED, "{v}");
     let asset = v["id"].as_str().unwrap().to_string();
@@ -2925,10 +2959,10 @@ async fn drive_real_watch_folder() {
 
     let work = std::path::PathBuf::from("D:/tessera-media/e21").join(format!("run-{stamp}"));
     std::fs::create_dir_all(&work).unwrap();
-    let d3 = tessera_connector::d3::D3::fs(&work.join("d3")).unwrap();
+    std::fs::create_dir_all(work.join("bucket")).unwrap();
     let mut media = MediaConfig::default();
     media.scratch_dir = work.join("scratch");
-    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, media, None, Some(d3)).await else { return };
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, media, None).await else { return };
     let t = env.tenant("drive").await;
     let (_, _, c) = env
         .call(Some(&t), Method::POST, "/v1/connections", Some(json!({
@@ -2938,6 +2972,7 @@ async fn drive_real_watch_folder() {
         .await;
     let conn = c["id"].as_str().unwrap().to_string();
     assert_eq!(env.settled(&t, &conn).await["state"], "active");
+    env.stream_from(&t, &conn, &work.join("bucket")).await;
     let (s, _, w) = env
         .call(Some(&t), Method::POST, "/v1/watch-folders", Some(json!({"connection_id": conn, "drive_folder_id": folder_id, "settle_seconds": 0, "rungs": ["360p", "720p"]})), None)
         .await;
@@ -3722,7 +3757,7 @@ async fn every_endpoint_has_a_tested_example() {
         proxy: ProxyConfig::default(),
         worker_id: "examples".into(),
         media: test_media(),
-        d3: None,
+        region: None,
     });
     let mut google = tessera_api::GoogleConfig::new(
         "tessera-client.apps.googleusercontent.com".into(),
@@ -4376,9 +4411,9 @@ impl Env {
 /// the API, relay and edge listen too.)
 #[tokio::test]
 async fn nas_file_behind_nat_ingests_through_the_agent() {
+    let _relay = AGENT_TESTS.lock().await;
     let d3_dir = tempfile::tempdir().unwrap();
-    let d3 = tessera_connector::d3::D3::fs(d3_dir.path()).unwrap();
-    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None, Some(d3)).await else { return };
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None).await else { return };
     let nas = tempfile::tempdir().unwrap();
     let clip = nas.path().join("video/clips/a.mp4");
     if !make_av_clip(&clip, "1280x720", 20).await {
@@ -4398,6 +4433,7 @@ async fn nas_file_behind_nat_ingests_through_the_agent() {
     let v = env.settled(&t, &conn).await;
     assert_eq!(v["state"], "active", "{v:#}");
     assert!(v.get("enrollment_token").is_none(), "the token is shown once");
+    env.stream_from(&t, &conn, d3_dir.path()).await;
     let stored: Vec<u8> = tessera_db::sqlx::query_scalar("SELECT token_sha256 FROM agents").fetch_one(&env.t.owner).await.unwrap();
     assert_eq!(stored, tessera_core::ids::agent_token_sha256(&token));
     let (s, _, bad) = env.call(Some(&t), Method::POST, "/v1/connections", Some(json!({"name": "nas2", "provider": "agent", "bucket": "x"})), None).await;
@@ -4442,9 +4478,8 @@ async fn nas_file_behind_nat_ingests_through_the_agent() {
     assert_eq!((ingest["md5_verified"].as_bool(), ingest["provider_read_requests"].as_u64()), (Some(true), Some(1)), "{ingest}");
 
     // Renditions are pinned in D3, in the Tier B/C chunk layout; nothing is written
-    // to the NAS before write-back.
-    let tenant: uuid::Uuid = tessera_db::sqlx::query_scalar("SELECT tenant_id FROM assets").fetch_one(&env.t.owner).await.unwrap();
-    let pinned = d3_dir.path().join("d3").join(tenant.to_string()).join(&id).join(&rev);
+    // to the NAS, which exports no writable root here.
+    let pinned = d3_dir.path().join("tessera").join(&id).join(&rev);
     for f in ["tessera.json", "index.json", "hls/master.m3u8", "cmaf/720p/init.mp4", "cmaf/720p/chunk_00001.mp4"] {
         assert!(pinned.join(f).is_file(), "{f} pinned in D3");
     }
@@ -4768,5 +4803,1341 @@ async fn mkv_and_c608_subtitle_tracks_become_webvtt() {
         let master = std::fs::read_to_string(folder.join("hls/master.m3u8")).unwrap();
         assert!(master.contains("TYPE=SUBTITLES") && !master.contains("auto-generated"), "{master}");
     }
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 28 ----
+
+/// The relay a process uses is global (`set_relay`): agent tests run one at a time.
+static AGENT_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// An agent exporting `<nas>/media` read-only and `<nas>/tessera` writable.
+fn start_writable_agent(relay: &tessera_relay::Relay, pin: &str, token: &str, nas: &std::path::Path) -> Arc<tessera_agent::Agent> {
+    use tessera_agent::tls::{Trust, client_config};
+    std::fs::create_dir_all(nas.join("tessera")).unwrap();
+    let root = |name: &str, read_only| tessera_agent::RootConfig { name: name.into(), path: nas.join(name), read_only };
+    let roots = tessera_agent::Roots::new(&[root("media", true), root("tessera", false)]).unwrap();
+    let mut o = tessera_agent::AgentOptions::new(
+        relay.quic_addr().to_string(),
+        "localhost".into(),
+        tessera_core::SecretString::new(token),
+        client_config(&Trust::Pin(pin.into())).unwrap(),
+        roots,
+    );
+    (o.backoff_min, o.backoff_max) = (Duration::from_millis(50), Duration::from_millis(500));
+    (o.keep_alive, o.idle_timeout) = (Duration::from_millis(500), Duration::from_secs(5));
+    let agent = tessera_agent::Agent::new(o).unwrap();
+    tokio::spawn(agent.clone().run());
+    agent
+}
+
+impl Env {
+    /// Poll an asset until `pred` holds on its view.
+    async fn until_asset(&self, t: &Tenant, id: &str, what: &str, secs: u64, pred: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let (_, _, v) = self.call(Some(t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+            if pred(&v) {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "asset never got {what}: {v:#}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// An agent connection: (id, enrollment token), active.
+    async fn agent_connection(&self, t: &Tenant) -> (String, String) {
+        let (s, _, c) = self.call(Some(t), Method::POST, "/v1/connections", Some(json!({"name": "nas", "provider": "agent"})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{c:#}");
+        let conn = c["id"].as_str().unwrap().to_string();
+        assert_eq!(self.settled(t, &conn).await["state"], "active");
+        (conn, c["enrollment_token"].as_str().unwrap().to_string())
+    }
+
+    /// Register a source, wait for the commit; (asset id, revision id).
+    async fn ingest(&self, t: &Tenant, conn: &str, path: &str) -> (String, String) {
+        let (s, _, a) = self.call(Some(t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": path})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{a:#}");
+        let id = a["id"].as_str().unwrap().to_string();
+        let v = self.until_state(t, &id, &["committed"], 300).await;
+        assert_eq!(v["state"], "committed", "{v:#}");
+        (id, v["current_revision_id"].as_str().unwrap().to_string())
+    }
+
+    async fn public_playback(&self, t: &Tenant, asset: &str) -> String {
+        let (_, _, pb) = self.call(Some(t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+        pb["id"].as_str().unwrap().to_string()
+    }
+
+    async fn sql(&self, q: &'static str) {
+        tessera_db::sqlx::query(q).execute(&self.t.owner).await.unwrap();
+    }
+}
+
+fn written_back(v: &Value) -> bool {
+    let r = &v["revisions"][0];
+    r["writeback"]["state"] == "done" && r["writeback"]["done_generation"] == r["commit_generation"]
+}
+
+/// (files, bytes) of a folder, after checking that `copy` holds exactly the same.
+fn assert_same_tree(original: &std::path::Path, copy: &std::path::Path) -> (usize, u64) {
+    let (mut a, mut b) = (walk(original), walk(copy));
+    a.sort();
+    b.sort();
+    assert_eq!(a, b);
+    let mut bytes = 0;
+    for f in &a {
+        let (x, y) = (std::fs::read(original.join(f)).unwrap(), std::fs::read(copy.join(f)).unwrap());
+        assert_eq!(tessera_packager::sha256_hex(&x), tessera_packager::sha256_hex(&y), "{f}");
+        bytes += x.len() as u64;
+    }
+    (a.len(), bytes)
+}
+
+/// Fetch everything a player can reach from the master playlist: every media
+/// playlist, init segment and media object. (playlists, objects, media bytes).
+async fn play_everything(master: &str) -> (usize, usize, u64) {
+    let (mut todo, mut seen) = (vec![reqwest::Url::parse(master).unwrap()], std::collections::HashSet::new());
+    let (mut playlists, mut objects, mut bytes) = (0, 0, 0);
+    while let Some(url) = todo.pop() {
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let r = reqwest::get(url.clone()).await.unwrap();
+        assert_eq!(r.status(), 200, "{url}");
+        if !url.path().ends_with(".m3u8") {
+            objects += 1;
+            bytes += r.bytes().await.unwrap().len() as u64;
+            continue;
+        }
+        playlists += 1;
+        for line in r.text().await.unwrap().lines() {
+            let uri = match line.strip_prefix('#') {
+                None => Some(line.trim()).filter(|l| !l.is_empty()),
+                Some(tag) => tag.split("URI=\"").nth(1).and_then(|u| u.split('"').next()),
+            };
+            if let Some(u) = uri {
+                todo.push(url.join(u).unwrap());
+            }
+        }
+    }
+    (playlists, objects, bytes)
+}
+
+/// Phase 3 week 28, "Tier C asset keeps playing with the agent switched off".
+///
+/// The outputs of an agent asset are written back to the agent's folder, byte for
+/// byte. Then the agent is switched off: the whole asset (every playlist and object)
+/// plays through the edge without one request to the agent; a new ingest pauses, a
+/// queued write-back waits, and the connection turns unhealthy. The agent comes back:
+/// the ingest completes by itself, the write-back runs and resends nothing.
+#[tokio::test]
+async fn tier_c_asset_keeps_playing_with_the_agent_switched_off() {
+    let _relay = AGENT_TESTS.lock().await;
+    let d3_dir = tempfile::tempdir().unwrap();
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None).await else { return };
+    let nas = tempfile::tempdir().unwrap();
+    if !make_av_clip(&nas.path().join("media/a.mp4"), "1280x720", 20).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    assert!(make_av_clip(&nas.path().join("media/b.mp4"), "640x360", 6).await);
+    tessera_connector::agent::set_offline_wait(Duration::from_secs(1));
+    let (relay, pin) = start_relay(&env).await;
+    let t = env.tenant("a").await;
+    let (s, _, _) = env.call(Some(&t), Method::POST, "/v1/webhook-endpoints", Some(json!({"url": "https://example.com/hook"})), None).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (conn, token) = env.agent_connection(&t).await;
+    env.stream_from(&t, &conn, d3_dir.path()).await;
+    let agent = start_writable_agent(&relay, &pin, &token, nas.path());
+    env.until_connection(&t, &conn, "an online agent", |v| v["agent"]["online"] == true).await;
+
+    // Ingest; the customer's folder gets the canonical copy, commit record included.
+    let (id, rev) = env.ingest(&t, &conn, "media/a.mp4").await;
+    let v = env.until_asset(&t, &id, "its write-back", 60, written_back).await;
+    let pinned = d3_dir.path().join("tessera").join(&id).join(&rev);
+    let theirs = nas.path().join("tessera").join(&id).join(&rev);
+    let (files, bytes) = assert_same_tree(&pinned, &theirs);
+    let body = tessera_connector::commit::unseal(&std::fs::read(theirs.join("tessera.json")).unwrap()).unwrap();
+    assert_eq!(body["generation"], v["revisions"][0]["commit_generation"]);
+    assert_eq!((v["revisions"][0]["streaming_copy"]["bytes"].as_u64(), v["revisions"][0]["streaming_copy"]["objects"].as_u64()), (Some(bytes), Some(files as u64)));
+
+    // The agent is switched off.
+    let pid = env.public_playback(&t, &id).await;
+    agent.stop();
+    env.until_connection(&t, &conn, "an offline agent", |v| v["agent"]["online"] == false).await;
+    let asked = relay.reads().len();
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{pid}.m3u8");
+    let (playlists, objects, played) = play_everything(&url).await;
+    let u = url.clone();
+    let frames = tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap();
+    assert_eq!(frames, 500);
+    assert_eq!(relay.reads().len(), asked, "playback asked the agent for nothing");
+    eprintln!("agent off: {files} files / {bytes} B written back and identical; played {playlists} playlists, {objects} objects, {played} B, {frames} frames");
+    assert!(playlists >= 4 && objects >= 8 && played > 1_000_000);
+
+    // A new ingest pauses (it does not fail); a write-back queues.
+    let (s, _, b) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "media/b.mp4"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{b:#}");
+    let b = b["id"].as_str().unwrap().to_string();
+    let v = env.until_asset(&t, &b, "a pause", 20, |v| v["paused"]["code"] == "agent.offline").await;
+    let since = v["paused"]["since"].clone();
+    let (s, _, w) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{id}/writeback"), None, None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{w:#}");
+    env.until_asset(&t, &id, "a queued write-back", 10, |v| {
+        let w = &v["revisions"][0]["writeback"];
+        w["state"] == "pending" && w["error"]["code"] == "agent.offline"
+    })
+    .await;
+    // Well past three pauses it still waits.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{b}"), None, None).await;
+    assert!(v["state"] != "failed" && v["paused"]["code"] == "agent.offline" && v["paused"]["since"] == since, "{v:#}");
+
+    // Offline for 20 minutes: unhealthy, once, with a webhook.
+    env.sql("UPDATE agents SET last_seen = now() - interval '20 minutes'").await;
+    let r = tessera_api::janitor::run_once(&env.state).await.unwrap();
+    assert_eq!((r.agents_flagged_offline, r.errors), (1, 0), "{r:?}");
+    assert_eq!(tessera_api::janitor::run_once(&env.state).await.unwrap().agents_flagged_offline, 0);
+    let (_, _, c) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{conn}"), None, None).await;
+    assert_eq!(c["agent"]["writeback"]["pending"], 1, "{c:#}");
+    assert!(c["agent"]["offline_for_s"].as_i64().unwrap() >= 1200);
+    let (_, _, h) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{conn}/health"), None, None).await;
+    assert!(h.to_string().contains("agent.offline"), "{h:#}");
+    let alerts: i64 = tessera_db::sqlx::query_scalar("SELECT count(*) FROM webhook_events WHERE type = 'connection.unhealthy'").fetch_one(&env.t.owner).await.unwrap();
+    assert_eq!(alerts, 1);
+
+    // The agent comes back (a new process, same token): everything catches up.
+    let agent = start_writable_agent(&relay, &pin, &token, nas.path());
+    let v = env.until_asset(&t, &b, "its commit and write-back", 180, |v| v["state"] == "committed" && written_back(v)).await;
+    assert_eq!(v["paused"], Value::Null, "{v:#}");
+    let b_rev = v["current_revision_id"].as_str().unwrap();
+    assert_same_tree(&d3_dir.path().join("tessera").join(&b).join(b_rev), &nas.path().join("tessera").join(&b).join(b_rev));
+    let received = agent.bytes_received();
+    env.sql("UPDATE writebacks SET next_attempt_at = now()").await;
+    tessera_api::d3::run_writebacks(&env.state).await.unwrap();
+    let v = env.until_asset(&t, &id, "its queued write-back", 30, written_back).await;
+    assert_eq!(v["revisions"][0]["writeback"]["files_skipped"], files, "identical files are not resent");
+    assert_eq!(agent.bytes_received(), received);
+    assert_eq!(tessera_api::janitor::run_once(&env.state).await.unwrap().agents_back_online, 1);
+
+    agent.stop();
+    tessera_connector::agent::set_offline_wait(tessera_connector::agent::OFFLINE_WAIT);
+    env.t.cleanup().await;
+}
+
+/// Idle eviction (opt-in) of a Tier C copy
+/// (only when the customer's folder holds all of it), its metrics and metering, and
+/// re-materialization through the agent on the next play.
+#[tokio::test]
+async fn idle_eviction_and_restore_through_the_agent() {
+    let _relay = AGENT_TESTS.lock().await;
+    let d3_dir = tempfile::tempdir().unwrap();
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None).await else { return };
+    let nas = tempfile::tempdir().unwrap();
+    if !make_av_clip(&nas.path().join("media/a.mp4"), "640x360", 6).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let (relay, pin) = start_relay(&env).await;
+    let t = env.tenant("a").await;
+    let (conn, token) = env.agent_connection(&t).await;
+    env.stream_from(&t, &conn, d3_dir.path()).await;
+    let agent = start_writable_agent(&relay, &pin, &token, nas.path());
+    env.until_connection(&t, &conn, "an online agent", |v| v["agent"]["online"] == true).await;
+    let (id, rev) = env.ingest(&t, &conn, "media/a.mp4").await;
+    env.until_asset(&t, &id, "its write-back", 60, written_back).await;
+    let tenant_dir = d3_dir.path().join("tessera");
+    let (pinned, theirs) = (tenant_dir.join(&id).join(&rev), nas.path().join("tessera").join(&id).join(&rev));
+    let (files, bytes) = assert_same_tree(&pinned, &theirs);
+    let usage = async || env.call(Some(&t), Method::GET, "/v1/usage", None, None).await.2;
+    let u = usage().await;
+    assert_eq!((u["streaming_copies"]["bytes"].as_u64(), &u["streaming_copies"]["idle_days"]), (Some(bytes), &Value::Null), "{u:#}");
+
+    // Played recently: kept. Idle, but a file is gone from the customer's folder:
+    // kept too, and written back again.
+    let (s, _, st) = env.call(Some(&t), Method::PATCH, "/v1/settings", Some(json!({"streaming_idle_days": 10})), None).await;
+    assert_eq!((s, st["streaming_idle_days"].as_i64()), (StatusCode::OK, Some(10)), "{st:#}");
+    assert_eq!(tessera_api::d3::evict_idle(&env.state).await.unwrap().revisions, 0);
+    let idle = "UPDATE d3_revisions SET last_access_at = now() - interval '11 days'";
+    env.sql(idle).await;
+    std::fs::remove_file(theirs.join("cmaf/360p/init.mp4")).unwrap();
+    assert_eq!(tessera_api::d3::evict_idle(&env.state).await.unwrap().revisions, 0);
+    assert!(pinned.join("tessera.json").exists());
+    assert_eq!(tessera_api::d3::run_writebacks(&env.state).await.unwrap().files, 1, "only the lost file is sent");
+    assert_same_tree(&pinned, &theirs);
+
+    // Idle and safe: evicted, and counted.
+    let e = tessera_api::d3::evict_idle(&env.state).await.unwrap();
+    assert_eq!((e.revisions, e.bytes, e.objects, e.errors), (1, bytes, files as u64, 0));
+    assert!(!pinned.join("tessera.json").exists());
+    let u = usage().await;
+    let kind = |k: &str| u["usage"].as_array().unwrap().iter().find(|l| l["kind"] == k).map(|l| l["quantity"].as_f64().unwrap());
+    assert_eq!((kind("streaming.bytes_evicted"), kind("streaming.objects_evicted")), (Some(bytes as f64), Some(files as f64)), "{u:#}");
+    assert_eq!((u["streaming_copies"]["bytes"].as_u64(), u["streaming_copies"]["evicted_revisions"].as_u64()), (Some(0), Some(1)));
+
+    // The next play brings it back through the agent (with the agent off: a clear 503).
+    let pid = env.public_playback(&t, &id).await;
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{pid}.m3u8");
+    agent.stop();
+    env.until_connection(&t, &conn, "an offline agent", |v| v["agent"]["online"] == false).await;
+    let (s, p) = http_text(&url).await;
+    assert!(s == 503 && p.contains("streaming.restore_unavailable"), "{s} {p}");
+    let agent = start_writable_agent(&relay, &pin, &token, nas.path());
+    env.until_connection(&t, &conn, "an online agent", |v| v["agent"]["online"] == true).await;
+    let u = url.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 150);
+    assert_eq!(assert_same_tree(&theirs, &pinned), (files, bytes));
+    let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+    let d = &v["revisions"][0]["streaming_copy"];
+    assert_eq!((d["resident"].as_bool(), d["evictions"].as_i64(), d["restores"].as_i64()), (Some(true), Some(1), Some(1)), "{d:#}");
+    eprintln!("evicted and re-materialized {files} objects, {bytes} B");
+
+    // Deleting the asset deletes its folder on the NAS, never the source.
+    let (s, _, _) = env.call(Some(&t), Method::DELETE, &format!("/v1/assets/{id}"), None, None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while nas.path().join("tessera").join(&id).exists() {
+        assert!(Instant::now() < deadline, "folder not deleted from the NAS");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(nas.path().join("media/a.mp4").is_file());
+    agent.stop();
+    env.t.cleanup().await;
+}
+
+/// Idle eviction of a Tier B copy, and its return from the drive's archive.
+#[tokio::test]
+async fn idle_tier_b_copy_is_evicted_and_refilled_from_the_drive() {
+    let d3_dir = tempfile::tempdir().unwrap();
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None).await else { return };
+    let t = env.tenant("a").await;
+    let drive = tempfile::tempdir().unwrap();
+    if !make_av_clip(&drive.path().join("in/b.mp4"), "640x360", 6).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let mut body = fs_body("drive", drive.path());
+    body["emulate_drive"] = json!(true);
+    let (_, _, c) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body), None).await;
+    let conn = c["id"].as_str().unwrap().to_string();
+    assert_eq!(env.settled(&t, &conn).await["state"], "active");
+    env.stream_from(&t, &conn, d3_dir.path()).await;
+    let (id, rev) = env.ingest(&t, &conn, "in/b.mp4").await;
+    let pinned = d3_dir.path().join("tessera").join(&id).join(&rev);
+    // Off unless the customer asks for it.
+    env.sql("UPDATE d3_revisions SET last_access_at = now() - interval '900 days'").await;
+    assert_eq!(tessera_api::d3::evict_idle(&env.state).await.unwrap().revisions, 0);
+    env.sql("UPDATE tenants SET d3_idle_days = 30").await;
+    env.sql("UPDATE d3_revisions SET last_access_at = now() - interval '31 days'").await;
+    // An unhealthy drive could not refill it: kept.
+    env.sql("UPDATE connections SET health = '{\"ok\": false}' WHERE tier = 'B'").await;
+    assert_eq!(tessera_api::d3::evict_idle(&env.state).await.unwrap().revisions, 0);
+    env.sql("UPDATE connections SET health = NULL").await;
+    let e = tessera_api::d3::evict_idle(&env.state).await.unwrap();
+    assert_eq!((e.revisions, e.errors), (1, 0));
+    assert!(!pinned.join("tessera.json").exists());
+    let pid = env.public_playback(&t, &id).await;
+    let url = format!("{}/{pid}.m3u8", serve_edge(&env).await);
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 150);
+    assert!(pinned.join("tessera.json").exists());
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 31 ----
+
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::SeqCst};
+
+const CDN_UP: u8 = 0;
+/// Answers 503 to everything, health probes included.
+const CDN_503: u8 = 1;
+/// Accepts connections and never answers.
+const CDN_HANG: u8 = 2;
+
+/// A simulated CDN: a caching reverse proxy in front of the edge that validates its
+/// own token (CAT, or HMAC `ct`) with its own keys and shares nothing with Tessera
+/// but the key it was given.
+#[derive(Default)]
+struct SimCdn {
+    origin: String,
+    /// kid -> key (HMAC-type CDNs have one entry, any kid).
+    keys: StdMutex<HashMap<String, Vec<u8>>>,
+    hmac: bool,
+    mode: AtomicU8,
+    /// Path + revision -> (content type, body); immutable objects only.
+    cache: StdMutex<HashMap<String, (String, bytes::Bytes)>>,
+    segments: AtomicU64,
+    rejected: AtomicU64,
+    http: reqwest::Client,
+}
+
+fn b64url(s: &str) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s).unwrap()
+}
+
+fn unix_now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp()
+}
+
+async fn sim_cdn(
+    axum::extract::State(c): axum::extract::State<Arc<SimCdn>>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use tessera_tokens::{TokenError, cat};
+    match c.mode.load(SeqCst) {
+        CDN_503 => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        CDN_HANG => std::future::pending::<()>().await,
+        _ => {}
+    }
+    let (path, query) = (uri.path(), uri.query().unwrap_or(""));
+    if path != "/_health" {
+        let r = if c.hmac {
+            let prefix = format!("/{}/", path.split('/').nth(1).unwrap_or(""));
+            let key = c.keys.lock().unwrap().values().next().unwrap().clone();
+            query
+                .split('&')
+                .filter_map(|kv| kv.strip_prefix("ct="))
+                .map(|ct| tessera_tokens::check_cdn_token_prefix(&key, &prefix, path, ct, unix_now()))
+                .find(Result::is_ok)
+                .unwrap_or(Err(TokenError::BadSignature))
+        } else {
+            let tokens = cat::from_request(Some(query), headers.get(cat::HEADER).and_then(|v| v.to_str().ok()));
+            let keys = c.keys.lock().unwrap();
+            match cat::pick(&tokens, |kid| keys.get(kid).cloned()) {
+                None => Err(TokenError::UnknownKey),
+                Some((t, _, key)) => cat::validate(t, &key, &cat::Request::path(path), unix_now(), None).map(|_| ()),
+            }
+        };
+        if let Err(e) = r {
+            c.rejected.fetch_add(1, SeqCst);
+            return (StatusCode::FORBIDDEN, e.code()).into_response();
+        }
+    }
+    let media = path.contains("/cmaf/") as u64;
+    let revision = query.split('&').find_map(|kv| kv.strip_prefix("t=")).and_then(|t| t.split('.').next()).unwrap_or("");
+    let key = format!("{path}|{revision}");
+    let cached = c.cache.lock().unwrap().get(&key).cloned();
+    if let Some((ty, body)) = cached {
+        c.segments.fetch_add(media, SeqCst);
+        return ([("content-type", ty)], body).into_response();
+    }
+    let Ok(r) = c.http.get(format!("{}{}", c.origin, uri.path_and_query().unwrap())).send().await else {
+        return StatusCode::BAD_GATEWAY.into_response();
+    };
+    let status = StatusCode::from_u16(r.status().as_u16()).unwrap();
+    let head = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let (ty, immutable) = (head("content-type"), head("cache-control").contains("immutable"));
+    let body = r.bytes().await.unwrap_or_default();
+    if status.is_success() {
+        if immutable {
+            c.cache.lock().unwrap().insert(key, (ty.clone(), body.clone()));
+        }
+        c.segments.fetch_add(media, SeqCst);
+    }
+    (status, [("content-type", ty)], body).into_response()
+}
+
+async fn start_sim_cdn(origin: &str, hmac: bool) -> (String, Arc<SimCdn>) {
+    let c = Arc::new(SimCdn { origin: origin.into(), hmac, ..Default::default() });
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let app = axum::Router::new().fallback(sim_cdn).with_state(c.clone());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (url, c)
+}
+
+/// Create a CDN through the API and give the simulated one the key it returned.
+async fn add_cdn(env: &Env, t: &Tenant, url: &str, sim: &SimCdn, mut body: Value) -> String {
+    body["base_url"] = json!(url);
+    let (s, _, v) = env.call(Some(t), Method::POST, "/v1/cdns", Some(body), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    sim.keys.lock().unwrap().insert(v["kid"].as_str().unwrap().into(), b64url(v["key"].as_str().unwrap()));
+    v["id"].as_str().unwrap().to_string()
+}
+
+/// An attribute of an HLS tag, unquoted.
+fn hls_attr(line: &str, name: &str) -> Option<String> {
+    let i = [':', ','].iter().find_map(|s| line.find(&format!("{s}{name}=")))?;
+    let v = &line[i + name.len() + 2..];
+    Some(match v.strip_prefix('"') {
+        Some(q) => q.split('"').next()?.to_string(),
+        None => v.split(',').next()?.to_string(),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct Delivered {
+    /// Path without the query: identifies the segment whatever the CDN.
+    path: String,
+    pathway: String,
+    at: Instant,
+    len: usize,
+    sha: [u8; 32],
+}
+
+/// What a steered playback did.
+#[derive(Default)]
+struct PlayLog {
+    delivered: StdMutex<Vec<Delivered>>,
+    errors: StdMutex<Vec<String>>,
+    /// (when, from, to, "steering" or "error")
+    switches: StdMutex<Vec<(Instant, String, String, &'static str)>>,
+    steering: StdMutex<Vec<(Instant, Vec<String>)>>,
+    stalls: AtomicUsize,
+    /// Segment numbers fully delivered (0 is the init segments).
+    position: AtomicUsize,
+}
+
+impl PlayLog {
+    async fn until_position(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.position.load(SeqCst) < n {
+            assert!(Instant::now() < deadline, "playback never reached segment {n}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn count(&self, pathway: &str, since: Instant) -> usize {
+        self.delivered.lock().unwrap().iter().filter(|d| d.pathway == pathway && d.at >= since).count()
+    }
+}
+
+/// Media seconds played per wall second.
+const SPEED: f64 = 4.0;
+const BUFFER_GOAL_S: f64 = 24.0;
+
+async fn fetch(http: &reqwest::Client, url: &str, timeout_ms: u64) -> Result<bytes::Bytes, String> {
+    let why = |e: reqwest::Error| if e.is_timeout() { "timeout".to_string() } else { e.to_string() };
+    let r = http.get(url).timeout(Duration::from_millis(timeout_ms)).send().await.map_err(why)?;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status()));
+    }
+    r.bytes().await.map_err(why)
+}
+
+/// A client that follows HLS content steering as hls.js does: start on the
+/// `PATHWAY-ID` of `EXT-X-CONTENT-STEERING`, poll the steering server every `TTL`
+/// (sending `_HLS_pathway` and `_HLS_throughput`), move to the first pathway of
+/// `PATHWAY-PRIORITY` that is not penalized, and on a segment error retry once, then
+/// penalize the pathway and fetch the same segment from the next one. The playhead
+/// runs at `SPEED`; running out of buffer is a stall. `Err` is a playback failure.
+async fn steered_playback(master_url: String, log: Arc<PlayLog>) -> Result<(), String> {
+    use sha2::Digest;
+    let http = reqwest::Client::new();
+    let text = async |u: &str, ms: u64| fetch(&http, u, ms).await.map(|b| String::from_utf8_lossy(&b).into_owned());
+    let master = text(&master_url, 5000).await?;
+    let lines: Vec<&str> = master.lines().collect();
+    let tag = lines.iter().find(|l| l.starts_with("#EXT-X-CONTENT-STEERING:")).ok_or("no steering tag")?;
+    let mut steer_url = url::Url::parse(&master_url).unwrap().join(&hls_attr(tag, "SERVER-URI").unwrap()).unwrap();
+    let mut pathway = hls_attr(tag, "PATHWAY-ID").unwrap();
+    // Pathway -> [video, audio] media playlist of the 360p variant.
+    let mut pathways: Vec<(String, [String; 2])> = vec![];
+    for (i, l) in lines.iter().enumerate().filter(|(_, l)| l.starts_with("#EXT-X-STREAM-INF:") && l.contains("x360")) {
+        let group = hls_attr(l, "AUDIO");
+        let audio = lines.iter().find(|m| m.starts_with("#EXT-X-MEDIA:") && hls_attr(m, "GROUP-ID") == group).unwrap();
+        pathways.push((hls_attr(l, "PATHWAY-ID").unwrap(), [lines[i + 1].to_string(), hls_attr(audio, "URI").unwrap()]));
+    }
+    let mut priority: Vec<String> = pathways.iter().map(|p| p.0.clone()).collect();
+    let mut penalized: Vec<String> = vec![];
+    // Pathway -> [video, audio] segments (URL, duration), init segments first.
+    let mut playlists: HashMap<String, [Vec<(String, f64)>; 2]> = HashMap::new();
+    let mut throughput = 0.0f64;
+    let mut steer_due = Instant::now();
+    let mut started: Option<Instant> = None;
+    let (mut buffered, mut n) = (0.0f64, 0usize);
+    loop {
+        if Instant::now() >= steer_due {
+            let mut u = steer_url.clone();
+            u.query_pairs_mut().append_pair("_HLS_pathway", &pathway).append_pair("_HLS_throughput", &(throughput as u64).to_string());
+            let m: Value = serde_json::from_str(&text(u.as_str(), 5000).await?).map_err(|e| e.to_string())?;
+            assert_eq!(m["VERSION"], 1);
+            steer_due = Instant::now() + Duration::from_secs(m["TTL"].as_u64().unwrap());
+            steer_url = steer_url.join(m["RELOAD-URI"].as_str().unwrap()).unwrap();
+            priority = m["PATHWAY-PRIORITY"].as_array().unwrap().iter().map(|p| p.as_str().unwrap().to_string()).collect();
+            log.steering.lock().unwrap().push((Instant::now(), priority.clone()));
+            let want = priority.iter().find(|p| !penalized.contains(p) && pathways.iter().any(|x| x.0 == **p)).cloned();
+            if let Some(w) = want.filter(|w| *w != pathway) {
+                log.switches.lock().unwrap().push((Instant::now(), pathway.clone(), w.clone(), "steering"));
+                pathway = w;
+            }
+        }
+        let playhead = started.map_or(0.0, |s| s.elapsed().as_secs_f64() * SPEED);
+        if buffered - playhead > BUFFER_GOAL_S {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            continue;
+        }
+        let step: Result<Option<f64>, String> = async {
+            if !playlists.contains_key(&pathway) {
+                let mut tracks: [Vec<(String, f64)>; 2] = Default::default();
+                for (k, u) in pathways.iter().find(|p| p.0 == pathway).unwrap().1.iter().enumerate() {
+                    let mut dur = 0.0;
+                    for l in text(u, 1000).await?.lines() {
+                        if l.starts_with("#EXT-X-MAP:") {
+                            tracks[k].push((hls_attr(l, "URI").unwrap(), 0.0));
+                        } else if let Some(d) = l.strip_prefix("#EXTINF:") {
+                            dur = d.trim_end_matches(',').parse().unwrap();
+                        } else if !l.is_empty() && !l.starts_with('#') {
+                            tracks[k].push((l.to_string(), dur));
+                        }
+                    }
+                }
+                playlists.insert(pathway.clone(), tracks);
+            }
+            let tracks = &playlists[&pathway];
+            if n >= tracks[0].len().max(tracks[1].len()) {
+                return Ok(None);
+            }
+            for (u, _) in tracks.iter().filter_map(|track| track.get(n)) {
+                let path = url::Url::parse(u).unwrap().path().to_string();
+                if log.delivered.lock().unwrap().iter().any(|d| d.path == path) {
+                    continue; // the other track of this number failed; this one is buffered
+                }
+                let mut attempt = 0;
+                let body = loop {
+                    let at = Instant::now();
+                    match fetch(&http, u, 1000).await {
+                        Ok(b) => {
+                            throughput = b.len() as f64 * 8.0 / at.elapsed().as_secs_f64();
+                            break b;
+                        }
+                        Err(e) => {
+                            log.errors.lock().unwrap().push(format!("{pathway} {path}: {e}"));
+                            attempt += 1;
+                            if attempt > 1 {
+                                return Err(e);
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
+                };
+                log.delivered.lock().unwrap().push(Delivered {
+                    path,
+                    pathway: pathway.clone(),
+                    at: Instant::now(),
+                    len: body.len(),
+                    sha: sha2::Sha256::digest(&body).into(),
+                });
+            }
+            Ok(Some(tracks[0].get(n).map_or(0.0, |s| s.1)))
+        }
+        .await;
+        match step {
+            Ok(None) => return Ok(()),
+            Ok(Some(d)) => {
+                if let Some(s) = started
+                    && s.elapsed().as_secs_f64() * SPEED > buffered
+                {
+                    log.stalls.fetch_add(1, SeqCst);
+                    started = Some(Instant::now() - Duration::from_secs_f64(buffered / SPEED));
+                }
+                buffered += d;
+                if d > 0.0 && started.is_none() {
+                    started = Some(Instant::now());
+                }
+                n += 1;
+                log.position.store(n, SeqCst);
+            }
+            Err(e) => {
+                penalized.push(pathway.clone());
+                let next = priority.iter().chain(pathways.iter().map(|p| &p.0)).find(|p| !penalized.contains(p)).cloned();
+                let Some(next) = next else { return Err(format!("no pathway left at segment {n}: {e}")) };
+                log.switches.lock().unwrap().push((Instant::now(), pathway.clone(), next.clone(), "error"));
+                pathway = next;
+            }
+        }
+    }
+}
+
+/// Phase 3 week 31: "Disabling the primary CDN shifts traffic with no playback
+/// failure". Two caching proxies in front of the edge, each with its own CAT key; a
+/// client that follows the steering protocol plays the whole asset while the primary
+/// (1) starts answering 503, (2) is switched off through the API while perfectly
+/// healthy, (3) stops answering at all.
+#[tokio::test]
+async fn disabling_the_primary_cdn_shifts_traffic_without_a_playback_failure() {
+    const TTL_S: u32 = 1;
+    const PROBE_EVERY: Duration = Duration::from_millis(200);
+    let base = ApiConfig { steering_ttl_s: TTL_S, ..Default::default() };
+    let Some((env, _, _)) = Env::build_config(true, Mode::Inline, test_media(), base).await else { return };
+    let t = env.tenant("multi-cdn").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("v.mp4"), "640x360", 60).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "v.mp4", "storage_policy": "eager", "rungs": ["360p"]})), None).await;
+    let asset = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &asset, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let edge = serve_edge(&env).await;
+
+    let (url_a, sim_a) = start_sim_cdn(&edge, false).await;
+    let (url_b, sim_b) = start_sim_cdn(&edge, false).await;
+    let id_a = add_cdn(&env, &t, &url_a, &sim_a, json!({"name": "cdn-a", "priority": 1})).await;
+    add_cdn(&env, &t, &url_b, &sim_b, json!({"name": "cdn-b", "priority": 2})).await;
+    tokio::spawn(tessera_api::cdns::health_loop(env.state.clone(), PROBE_EVERY));
+    let master_url = format!("{edge}/{pid}.m3u8");
+
+    let health = async |want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/cdns/{id_a}"), None, None).await;
+            if v["health"]["state"] == want {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "cdn-a never became {want}: {v:#}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    health("healthy").await;
+
+    // An independent player (FFmpeg) plays the steered master through the CDNs.
+    let u = master_url.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 1500);
+    assert!(sim_a.segments.load(SeqCst) + sim_b.segments.load(SeqCst) > 0);
+
+    let mut whole: Option<Vec<(String, usize, [u8; 32])>> = None;
+    for scenario in ["503", "manual switch", "hang"] {
+        for s in [&sim_a, &sim_b] {
+            s.cache.lock().unwrap().clear();
+        }
+        let log = Arc::new(PlayLog::default());
+        let begin = Instant::now();
+        let play = tokio::spawn(steered_playback(master_url.clone(), log.clone()));
+        log.until_position(10).await;
+        let off = Instant::now();
+        match scenario {
+            "503" => sim_a.mode.store(CDN_503, SeqCst),
+            "hang" => sim_a.mode.store(CDN_HANG, SeqCst),
+            _ => {
+                let (s, _, v) = env.call(Some(&t), Method::PATCH, &format!("/v1/cdns/{id_a}"), Some(json!({"enabled": false})), None).await;
+                assert_eq!((s, v["health"]["state"].as_str()), (StatusCode::OK, Some("disabled")), "{v}");
+            }
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(60), play).await.expect("playback hung").unwrap();
+        let errors = log.errors.lock().unwrap().clone();
+        assert_eq!(outcome, Ok(()), "{scenario}: playback failed; errors {errors:?}");
+
+        let mut got: Vec<_> = log.delivered.lock().unwrap().iter().map(|d| (d.path.clone(), d.len, d.sha)).collect();
+        got.sort();
+        // 15 segments of 4 s: video and audio, plus their init segments.
+        assert!(got.iter().filter(|g| g.0.contains("/360p/seg_")).count() == 15 && got.len() >= 32, "{scenario}: {got:?}");
+        // Every scenario delivered the same segments with the same bytes.
+        assert_eq!(whole.get_or_insert(got.clone()), &got, "{scenario}");
+        assert_eq!(log.stalls.load(SeqCst), 0, "{scenario}: the buffer ran dry");
+
+        let switches = log.switches.lock().unwrap().clone();
+        assert_eq!(switches.len(), 1, "{scenario}: {switches:?}");
+        let (at, from, to, why) = &switches[0];
+        assert_eq!((from.as_str(), to.as_str()), ("cdn-a", "cdn-b"));
+        let (a, a_after) = (log.count("cdn-a", begin), log.count("cdn-a", *at));
+        let (b, b_after) = (log.count("cdn-b", begin), log.count("cdn-b", *at));
+        assert!(a > 0 && a_after == 0 && b_after == b && b > 0, "{scenario}: a {a}/{a_after}, b {b}/{b_after}");
+
+        // The steering server moves within its TTL, after detection (probes) or at
+        // once (manual switch).
+        let steered = log.steering.lock().unwrap().iter().find(|(t, p)| *t >= off && p[0] == "cdn-b").map(|(t, _)| *t - off);
+        let steered = steered.unwrap_or_else(|| panic!("{scenario}: steering never preferred cdn-b"));
+        let detect = match scenario {
+            "manual switch" => Duration::ZERO,
+            // Two failed probes; a hung one takes its timeout (4 intervals).
+            "503" => PROBE_EVERY * 3,
+            _ => PROBE_EVERY * 11,
+        };
+        let slack = Duration::from_millis(700);
+        assert!(steered <= detect + Duration::from_secs(TTL_S as u64) + slack, "{scenario}: steering took {steered:?}");
+        if scenario == "manual switch" {
+            assert!(errors.is_empty() && *why == "steering", "{why}: {errors:?}");
+        }
+        let first_b = log.delivered.lock().unwrap().iter().find(|d| d.pathway == "cdn-b").unwrap().at;
+        eprintln!(
+            "week 31 [{scenario}]: {} segments, 0 playback failures, 0 stalls; before the switch cdn-a {a} cdn-b {}, after it cdn-a {a_after} cdn-b {b_after}; \
+             {} failed requests, all recovered; moved by {why} {} ms after the CDN went off; first cdn-b segment at {} ms; steering changed at {} ms (TTL {TTL_S} s)",
+            got.len(),
+            b - b_after,
+            errors.len(),
+            (*at - off).as_millis(),
+            (first_b - off).as_millis(),
+            steered.as_millis(),
+        );
+        // The primary recovers; probes bring it back to first place.
+        sim_a.mode.store(CDN_UP, SeqCst);
+        env.call(Some(&t), Method::PATCH, &format!("/v1/cdns/{id_a}"), Some(json!({"enabled": true})), None).await;
+        let v = health("healthy").await;
+        assert!(v["health"]["throughput_kbps"].as_f64().is_some_and(|x| x > 0.0), "client throughput is kept: {v}");
+        let (_, master) = http_text(&master_url).await;
+        let tag = master.lines().find(|l| l.starts_with("#EXT-X-CONTENT-STEERING")).unwrap();
+        assert!(tag.ends_with("PATHWAY-ID=\"cdn-a\""), "back on cdn-a: {tag}");
+    }
+    env.t.cleanup().await;
+}
+
+/// CATs are required and checked at the CDN and at the edge; keys rotate without
+/// breaking sessions; DASH lists every CDN as a service location with tokens each of
+/// them accepts, HMAC-type CDNs included; tenants cannot see each other's CDNs.
+#[tokio::test]
+async fn cdn_tokens_rotation_dash_locations_and_api() {
+    use tessera_tokens::cat;
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("v.mp4"), "640x360", 8).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "v.mp4", "storage_policy": "eager", "rungs": ["360p"]})), None).await;
+    let asset = v["id"].as_str().unwrap().to_string();
+    assert_eq!(env.until_state(&t, &asset, &["committed"], 300).await["state"], "committed");
+    let mut pids = vec![];
+    for _ in 0..2 {
+        let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+        pids.push(pb["id"].as_str().unwrap().to_string());
+    }
+    let pid = &pids[0];
+    let edge = serve_edge(&env).await;
+    // Without CDNs nothing changes: one copy of each variant, on the edge.
+    let (_, plain) = http_text(&format!("{edge}/{pid}.m3u8")).await;
+    assert!(!plain.contains("STEERING") && !plain.contains("PATHWAY-ID"), "{plain}");
+
+    let (url_a, sim_a) = start_sim_cdn(&edge, false).await;
+    let (url_h, sim_h) = start_sim_cdn(&edge, true).await;
+    let id_a = add_cdn(&env, &t, &url_a, &sim_a, json!({"name": "cdn-a"})).await;
+    add_cdn(&env, &t, &url_h, &sim_h, json!({"name": "cdn-h", "token_type": "hmac", "priority": 2})).await;
+
+    // HLS: a segment URL on each CDN.
+    let segment = async |cdn: &str| {
+        let (_, master) = http_text(&format!("{edge}/{pid}.m3u8")).await;
+        let ls: Vec<&str> = master.lines().collect();
+        let i = ls.iter().position(|l| l.starts_with("#EXT-X-STREAM-INF") && l.ends_with(&format!("PATHWAY-ID=\"{cdn}\""))).unwrap();
+        let (st, media) = http_text(ls[i + 1]).await;
+        assert_eq!(st, 200, "{media}");
+        media.lines().find(|l| l.contains("seg_00001.m4s")).unwrap().to_string()
+    };
+    let seg = segment("cdn-a").await;
+    assert!(seg.starts_with(&url_a) && seg.contains("&cdn=cdn-a&cat="), "{seg}");
+    assert_eq!(http_text(&seg).await.0, 200);
+    let hmac_seg = segment("cdn-h").await;
+    assert!(hmac_seg.starts_with(&url_h) && hmac_seg.contains("&ct="), "{hmac_seg}");
+    assert_eq!(http_text(&hmac_seg).await.0, 200);
+    assert_eq!(http_text(hmac_seg.split_once("&ct=").unwrap().0).await.0, 403);
+
+    // The CDN refuses a missing, expired, foreign, forged or tampered CAT, even for
+    // an object in its cache; so does the edge when it is given one.
+    let (bare, token) = seg.split_once("&cat=").unwrap();
+    let kid = cat::key_id(token).unwrap();
+    let key = sim_a.keys.lock().unwrap()[&kid].clone();
+    let now = unix_now();
+    let prefix = format!("/{pid}/");
+    let mut tampered = token.to_string();
+    let at = tampered.len() - 20; // inside the MAC
+    let flipped = if tampered.as_bytes()[at] == b'A' { "B" } else { "A" };
+    tampered.replace_range(at..at + 1, flipped);
+    let cases = [
+        ("expired", cat::issue(&cat::Claims::delivery(pid, &prefix, now - 900, now - 1), &kid, &key), "token.expired"),
+        ("another playback id", cat::issue(&cat::Claims::delivery(&pids[1], &format!("/{}/", pids[1]), now, now + 60), &kid, &key), "token.wrong_subject"),
+        ("wrong key", cat::issue(&cat::Claims::delivery(pid, &prefix, now, now + 60), &kid, b"not the CDN's key"), "token.bad_signature"),
+        ("unknown kid", cat::issue(&cat::Claims::delivery(pid, &prefix, now, now + 60), "ck_none", &key), "token.unknown_key"),
+        ("tampered", tampered, "token.bad_signature"),
+    ];
+    assert_eq!(http_text(bare).await, (403, "token.unknown_key".into()), "a CAT is required");
+    let on_edge = bare.replacen(&url_a, &edge, 1);
+    assert_eq!(http_text(&on_edge).await.0, 200, "the edge itself needs only its derived token");
+    assert_eq!(http_text(&format!("{on_edge}&cat={token}")).await.0, 200);
+    for (what, bad, code) in &cases {
+        assert_eq!(http_text(&format!("{bare}&cat={bad}")).await, (403, code.to_string()), "{what} at the CDN");
+        let (st, body) = http_text(&format!("{on_edge}&cat={bad}")).await;
+        assert!(st == 403 && body.contains(code), "{what} at the edge: {st} {body}");
+    }
+    assert_eq!(sim_a.rejected.load(SeqCst), 6);
+    // The header works like the query parameter.
+    let http = reqwest::Client::new();
+    let with_header = async |base: &str, tok: &str| http.get(base).header(cat::HEADER, tok).send().await.unwrap().status().as_u16();
+    assert_eq!(with_header(bare, token).await, 200);
+    assert_eq!(with_header(&on_edge, token).await, 200);
+    assert_eq!(with_header(&on_edge, &cases[2].1).await, 403);
+    // The CAT never replaces the derived token, which pins the revision.
+    assert_eq!(http_text(&format!("{edge}/{pid}/cmaf/360p/seg_00001.m4s?cat={token}")).await.0, 403);
+
+    // Rotation: new sessions use the new key; a running session's token still works
+    // until the grace period ends.
+    let rotate = async |grace: u32| {
+        let (s, _, r) = env.call(Some(&t), Method::POST, &format!("/v1/cdns/{id_a}/rotate-key"), Some(json!({"grace_seconds": grace})), None).await;
+        assert_eq!(s, StatusCode::OK, "{r}");
+        sim_a.keys.lock().unwrap().insert(r["kid"].as_str().unwrap().into(), b64url(r["key"].as_str().unwrap()));
+        r
+    };
+    let r = rotate(3600).await;
+    assert_ne!(r["kid"], json!(kid));
+    assert_eq!(r["keys"].as_array().unwrap().len(), 2, "{r}");
+    let rotated = segment("cdn-a").await;
+    assert_eq!(cat::key_id(rotated.split_once("&cat=").unwrap().1).unwrap(), r["kid"].as_str().unwrap());
+    assert_eq!(http_text(&rotated).await.0, 200);
+    assert_eq!(http_text(&seg).await.0, 200);
+    assert_eq!(http_text(&format!("{on_edge}&cat={token}")).await.0, 200);
+    let r = rotate(0).await;
+    assert_eq!(r["keys"].as_array().unwrap().len(), 1, "no grace: older keys stop at once: {r}");
+    assert_eq!(http_text(&format!("{on_edge}&cat={token}")).await.0, 403);
+
+    // DASH: one template, a BaseURL per CDN; the same relative URL works on both.
+    let (st, mpd) = http_text(&format!("{edge}/{pid}.mpd")).await;
+    assert_eq!(st, 200, "{mpd}");
+    for (name, u) in [("cdn-a", &url_a), ("cdn-h", &url_h)] {
+        assert!(mpd.contains(&format!("<BaseURL serviceLocation=\"{name}\">{u}/{pid}/</BaseURL>")), "{mpd}");
+    }
+    let init = mpd.split("initialization=\"").nth(1).unwrap().split('"').next().unwrap().replace("&amp;", "&");
+    assert!(init.starts_with("cmaf/") && init.contains("&cat=") && init.contains("&ct="), "{init}");
+    for u in [&url_a, &url_h] {
+        assert_eq!(http_text(&format!("{u}/{pid}/{init}")).await.0, 200, "{u} {init}");
+    }
+    let steer = mpd.split("<ContentSteering defaultServiceLocation=\"cdn-a\" queryBeforeStart=\"false\">").nth(1).unwrap().split('<').next().unwrap().replace("&amp;", "&");
+    let (st, m) = http_text(&format!("{edge}{steer}&_DASH_pathway=%22cdn-a%22&_DASH_throughput=5000000")).await;
+    let m: Value = serde_json::from_str(&m).unwrap();
+    assert_eq!((st, &m["SERVICE-LOCATION-PRIORITY"], &m["TTL"]), (200, &json!(["cdn-a", "cdn-h"]), &json!(10)), "{m}");
+    let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/cdns/{id_a}"), None, None).await;
+    assert_eq!(v["health"]["throughput_kbps"], json!(5000.0), "{v}");
+    // Steering needs this session's derived token.
+    assert_eq!(http_text(&format!("{edge}/{pid}/steering")).await.0, 403);
+    assert_eq!(http_text(&format!("{edge}/{}{}", pids[1], steer.strip_prefix(&format!("/{pid}")).unwrap())).await.0, 403);
+
+    // The API: keys are shown once, input is validated, tenants are isolated.
+    let (_, _, l) = env.call(Some(&t), Method::GET, "/v1/cdns", None, None).await;
+    assert_eq!(l["data"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect::<Vec<_>>(), ["cdn-a", "cdn-h"]);
+    assert!(l["data"].as_array().unwrap().iter().all(|c| c["key"].is_null()), "{l}");
+    let (s, _, p) = env.call(Some(&t), Method::POST, "/v1/cdns", Some(json!({"name": "cdn-a", "base_url": "https://x.example"})), None).await;
+    assert_eq!((s, p["code"].as_str()), (StatusCode::CONFLICT, Some("cdn.name_taken")));
+    for bad in [
+        json!({"name": "Bad Name", "base_url": "https://x.example"}),
+        json!({"name": "x", "base_url": "ftp://x.example"}),
+        json!({"name": "x", "base_url": "https://x.example/?q=1"}),
+        json!({"name": "x", "base_url": "https://x.example", "token_type": "none"}),
+        json!({"name": "x", "base_url": "https://x.example", "weight": 1001}),
+        json!({"name": "x", "base_url": "https://x.example", "key": "c2hvcnQ"}),
+    ] {
+        let (s, _, p) = env.call(Some(&t), Method::POST, "/v1/cdns", Some(bad.clone()), None).await;
+        assert_eq!((s, p["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("cdn.invalid")), "{bad}: {p}");
+    }
+    // A quote in the URL cannot break out of a playlist attribute.
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/cdns", Some(json!({"name": "quoted", "base_url": "https://x.example/a\"b/"})), None).await;
+    assert_eq!(v["base_url"], "https://x.example/a%22b", "{v}");
+    let other = env.tenant("b").await;
+    for (m, path, body) in [
+        (Method::GET, format!("/v1/cdns/{id_a}"), None),
+        (Method::PATCH, format!("/v1/cdns/{id_a}"), Some(json!({"enabled": false}))),
+        (Method::POST, format!("/v1/cdns/{id_a}/rotate-key"), None),
+        (Method::DELETE, format!("/v1/cdns/{id_a}"), None),
+    ] {
+        assert_eq!(env.call(Some(&other), m.clone(), &path, body, None).await.0, StatusCode::NOT_FOUND, "{m} {path}");
+    }
+    assert_eq!(env.call(Some(&t), Method::DELETE, &format!("/v1/cdns/{id_a}"), None, None).await.0, StatusCode::OK);
+    let (_, master) = http_text(&format!("{edge}/{pid}.m3u8")).await;
+    assert!(master.contains("PATHWAY-ID=\"cdn-h\"") && !master.contains("cdn-a"), "{master}");
+    env.t.cleanup().await;
+}
+
+/// Player errors in ClickHouse take a CDN out of first place although it answers its
+/// health probes.
+#[tokio::test]
+async fn player_errors_on_clickhouse_steer_away_from_a_cdn() {
+    let Some(ch) = test_clickhouse() else {
+        eprintln!("SKIPPED: TESSERA_CLICKHOUSE_URL not set");
+        return;
+    };
+    let analytics = Arc::new(tessera_analytics::Analytics::start(ch.clone(), Default::default()).await.unwrap());
+    let base = ApiConfig { analytics: Some(analytics.clone()), ..Default::default() };
+    let Some((env, _, _)) = Env::build_config(true, Mode::None, test_media(), base).await else { return };
+    let t = env.tenant("a").await;
+    let edge = serve_edge(&env).await;
+    let mut ids = vec![];
+    for (name, priority) in [("cdn-a", 1), ("cdn-b", 2)] {
+        let (url, sim) = start_sim_cdn(&edge, false).await;
+        ids.push(add_cdn(&env, &t, &url, &sim, json!({"name": name, "priority": priority})).await);
+    }
+    for i in 0..20 {
+        for (cdn, event) in [("cdn-a", if i < 15 { "error" } else { "heartbeat" }), ("cdn-b", "heartbeat")] {
+            analytics.beacons.push(&tessera_analytics::BeaconRow {
+                tenant_id: t.id,
+                session_id: format!("session-{i:04}"),
+                event: event.into(),
+                received_at: tessera_analytics::ch_time(time::OffsetDateTime::now_utc()),
+                cdn: cdn.into(),
+                retention_days: 30,
+                ..Default::default()
+            });
+        }
+    }
+    analytics.flush().await.unwrap();
+    tokio::spawn(tessera_api::cdns::health_loop(env.state.clone(), Duration::from_millis(200)));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let a = loop {
+        let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/cdns/{}", ids[0]), None, None).await;
+        if v["health"]["state"] == "unhealthy" {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "{v:#}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!((&a["health"]["probe_ok"], &a["health"]["beacons"], &a["health"]["beacon_errors"]), (&json!(true), &json!(20), &json!(15)), "{a}");
+    let (_, _, b) = env.call(Some(&t), Method::GET, &format!("/v1/cdns/{}", ids[1]), None, None).await;
+    assert_eq!(b["health"]["state"], "healthy", "{b}");
+    let cdns = tessera_api::cdns::for_tenant(&env.state, t.id).await.unwrap_or_else(|p| panic!("{}", p.code));
+    assert_eq!(tessera_api::cdns::order(&env.state, &cdns, Some("cdn-a"), "session"), ["cdn-b", "cdn-a"]);
+    ch.drop_database().await.unwrap();
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 30 ----
+
+/// Two regions on one machine: a D3 directory and a shield cluster each (two nodes in
+/// `ap-south`, one in `us-east`). The shields start once the database exists.
+struct TwoRegions {
+    d3: HashMap<String, tempfile::TempDir>,
+    listeners: Vec<(&'static str, &'static str, String, std::net::TcpListener)>,
+}
+
+const SHIELD_KEY: &str = "week30-shield-key";
+
+impl TwoRegions {
+    fn new() -> (TwoRegions, ApiConfig) {
+        let mut w = TwoRegions { d3: HashMap::new(), listeners: vec![] };
+        for r in ["ap-south", "us-east"] {
+            w.d3.insert(r.into(), tempfile::tempdir().unwrap());
+        }
+        for (region, node) in [("ap-south", "as1"), ("ap-south", "as2"), ("us-east", "ue1")] {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            w.listeners.push((region, node, format!("http://{}", l.local_addr().unwrap()), l));
+        }
+        let cluster = |region: &str| tessera_api::ShieldCluster { urls: w.peers(region).into_iter().map(|p| p.1).collect(), key: Some(SHIELD_KEY.into()) };
+        let config = ApiConfig {
+            regions: tessera_core::region::Regions::parse("ap-south=ap-south-1;us-east=us-east-1", Some("ap-south")).unwrap(),
+            shields: ["ap-south", "us-east"].iter().map(|r| (r.to_string(), cluster(r))).collect(),
+            playback_trace_sample: 1.0,
+            ..Default::default()
+        };
+        (w, config)
+    }
+
+    fn peers(&self, region: &str) -> Vec<(String, String)> {
+        self.listeners.iter().filter(|l| l.0 == region).map(|l| (l.1.to_string(), l.2.clone())).collect()
+    }
+
+    /// `tenant`'s own streaming bucket in `region`.
+    fn bucket(&self, region: &str, tenant: uuid::Uuid) -> std::path::PathBuf {
+        let dir = self.d3[region].path().join(tenant.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Files streaming buckets in `region` hold for `tenant`.
+    fn d3_files(&self, region: &str, tenant: uuid::Uuid) -> usize {
+        let dir = self.d3[region].path().join(tenant.to_string()).join("tessera");
+        if dir.exists() { walk(&dir).len() } else { 0 }
+    }
+
+    /// A worker's dependencies in `region`, with its own scratch.
+    fn worker(&self, env: &Env, region: &str, id: &str) -> Arc<Deps> {
+        let mut media = test_media();
+        media.chunk_parallelism = 1;
+        media.scratch_dir = self.d3[region].path().join("scratch").join(id);
+        Arc::new(Deps {
+            db: env.t.db.clone(),
+            keys: env.state.keys.clone(),
+            probe: ProbeCommand::default(),
+            proxy: ProxyConfig::default(),
+            worker_id: id.into(),
+            media,
+            region: Some(region.into()),
+        })
+    }
+
+    /// Start every shield node; returns them by node id.
+    fn start_shields(&self, env: &Env) -> HashMap<String, (String, Arc<tessera_shield::Node>)> {
+        use tessera_shield::{ConnectorOrigin, Node, Peer, RegionGate, Ring, Shield, ShieldConfig};
+        let mut out = HashMap::new();
+        for (region, id, url, l) in &self.listeners {
+            let origin = ConnectorOrigin::new("", env.state.keys.clone(), Duration::from_secs(5))
+                .with_db(env.t.db.clone());
+            let shield = Shield::new(ShieldConfig { ram_bytes: 64 << 20, ..Default::default() }, Arc::new(origin)).unwrap();
+            let ring = Ring::new(*id, self.peers(region).into_iter().map(|(i, u)| Peer::new(i, u)).collect());
+            let node = Arc::new(
+                Node::new(shield, Arc::new(ring), Some(SHIELD_KEY.into())).with_region(Arc::new(RegionGate::with_db(region, env.t.db.clone()))),
+            );
+            let l = l.try_clone().unwrap();
+            l.set_nonblocking(true).unwrap();
+            let l = tokio::net::TcpListener::from_std(l).unwrap();
+            let app = tessera_shield::node::router(node.clone());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            out.insert(id.to_string(), (url.clone(), node));
+        }
+        out
+    }
+}
+
+/// The finished spans of `trace`, once one named `last` is among them.
+async fn spans_until(trace: &str, last: &str) -> Vec<tessera_telemetry::testing::SpanData> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let s = tessera_telemetry::testing::trace(trace);
+        if s.iter().any(|s| s.name == last) {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "no {last} span in {trace}: {:?}", s.iter().map(|s| &s.name).collect::<Vec<_>>());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Every span carries `tenant` and ran in `region`; prints the counts by name.
+fn assert_all_in(what: &str, spans: &[tessera_telemetry::testing::SpanData], tenant: uuid::Uuid, region: &str) {
+    use tessera_telemetry::testing::attr;
+    let mut n: std::collections::BTreeMap<(String, String, String), u32> = Default::default();
+    for s in spans {
+        *n.entry((attr(s, "region").unwrap_or_default(), s.name.to_string(), attr(s, "node").unwrap_or_default())).or_default() += 1;
+    }
+    println!("trace[{what}] {} spans by (region, span, node): {n:?}", spans.len());
+    assert!(!spans.is_empty(), "{what}: empty trace");
+    for s in spans {
+        assert_eq!(attr(s, "region").as_deref(), Some(region), "{what}: {s:?}");
+        assert_eq!(attr(s, "tenant"), Some(tenant.to_string()), "{what}: {s:?}");
+    }
+}
+
+/// A `home` connection for `t` (Tier B when `drive`), once verified.
+async fn region_connection(env: &Env, w: &TwoRegions, t: &Tenant, dir: &std::path::Path, home: &str, drive: bool) -> String {
+    let mut body = fs_body(&format!("{home}-{drive}"), dir);
+    body["home_region"] = json!(home);
+    body["emulate_drive"] = json!(drive);
+    let (s, _, c) = env.call(Some(t), Method::POST, "/v1/connections", Some(body), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    assert_eq!(c["home_region"], home, "{c}");
+    let id = c["id"].as_str().unwrap().to_string();
+    assert_eq!(env.settled(t, &id).await["state"], "active");
+    if drive {
+        let mut body = fs_body(&format!("{home}-bucket"), &w.bucket(home, t.id));
+        body["home_region"] = json!(home);
+        let (_, _, c) = env.call(Some(t), Method::POST, "/v1/connections", Some(body), None).await;
+        let bucket = c["id"].as_str().unwrap().to_string();
+        assert_eq!(env.settled(t, &bucket).await["state"], "active");
+        let (s, _, c) = env.call(Some(t), Method::PATCH, &format!("/v1/connections/{id}"), Some(json!({"streaming_connection_id": bucket})), None).await;
+        assert_eq!(s, StatusCode::OK, "{c}");
+    }
+    id
+}
+
+/// Ingest `path`; returns (asset, revision) once committed.
+async fn region_ingest(env: &Env, t: &Tenant, conn: &str, path: &str) -> (String, uuid::Uuid) {
+    let (s, _, v) = env.call(Some(t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": path})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(t, &id, &["committed", "failed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    (id, v["revisions"][0]["id"].as_str().unwrap().parse().unwrap())
+}
+
+/// Play the whole asset (ffprobe reads every frame); returns the session's spans.
+async fn region_play(env: &Env, t: &Tenant, asset: &str, frames: u64) -> Vec<tessera_telemetry::testing::SpanData> {
+    let (_, _, pb) = env.call(Some(t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let base = serve_edge(env).await;
+    let (s, master) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert_eq!(s, 200, "{master}");
+    let variant = master.lines().find(|l| l.starts_with('/') && l.contains(".m3u8")).unwrap_or_else(|| panic!("{master}")).to_string();
+    let token = variant.split_once("?t=").unwrap().1.to_string();
+    let url = format!("{base}{variant}");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), frames);
+    spans_until(&tessera_telemetry::session_trace_id(&token), "shield.request").await
+}
+
+/// Region B holds nothing of `tenant`: no D3 object, no shield request or cached
+/// byte; and asked directly for its media, the shield refuses before its cache.
+async fn assert_nothing_in_us_east(w: &TwoRegions, shields: &HashMap<String, (String, Arc<tessera_shield::Node>)>, tenant: uuid::Uuid, asset: &str, rev: uuid::Uuid) {
+    assert!(w.d3_files("ap-south", tenant) > 0);
+    assert_eq!(w.d3_files("us-east", tenant), 0);
+    let (url, node) = &shields["ue1"];
+    let path = format!("/t/{tenant}/{}/tessera/{asset}/{rev}/hls/master.m3u8", uuid::Uuid::nil());
+    let r = reqwest::Client::new().get(format!("{url}{path}")).header("x-tessera-shield-key", SHIELD_KEY).send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let s = node.shield.stats();
+    assert_eq!((s.requests, s.origin_requests, s.cached_ram_bytes, s.cached_disk_bytes), (0, 0, 0, 0));
+    let a: u64 = ["as1", "as2"].iter().map(|n| shields[*n].1.shield.stats().cached_ram_bytes).sum();
+    assert!(a > 0, "ap-south's shields cached the session");
+}
+
+/// Week 30, without Temporal: pinning through the API, the in-process engine, D3, the
+/// shields and the read replica (the same database as its own replica).
+#[tokio::test]
+async fn pinned_tenant_stays_in_its_region_inline() {
+    tessera_telemetry::testing::collector();
+    let (w, config) = TwoRegions::new();
+    let Some((env, _, _)) = Env::build_config(true, Mode::None, test_media(), config).await else { return };
+    let (a, b) = (w.worker(&env, "ap-south", "inline-as"), w.worker(&env, "us-east", "inline-ue"));
+    let db = env.t.db.clone().with_replica(env.t.db.pool().clone());
+    let state = AppState::new(db.clone(), env.state.keys.clone(), env.state.config.clone(), Some(Orchestrator::Inline(a)));
+    let env = Env { app: router(state.clone()), edge: tessera_api::edge::router(state.clone()), state, ..env };
+    let shields = w.start_shields(&env);
+
+    let (s, _, r) = env.call(None, Method::GET, "/v1/regions", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{r}");
+    let t = env.tenant("pinned").await;
+    let (_, _, r) = env.call(Some(&t), Method::GET, "/v1/regions", None, None).await;
+    assert_eq!(r["region"], "ap-south");
+    assert_eq!(r["regions"][1], json!({"id": "us-east", "serves": ["us-east-1"], "shield": true}));
+
+    // Home region: from the bucket's region, else `home_region`, else this API's.
+    let u = env.tenant("free").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_test_clip(&dir.path().join("in/a.mp4"), 6, 440).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let s3 = |name: &str, region: &str| json!({
+        "name": name, "provider": "s3_compatible", "bucket": "media-bucket", "region": region, "endpoint": "http://127.0.0.1:1",
+        "credentials": {"access_key_id": "x", "secret_access_key": "y"},
+    });
+    let (st, _, c) = env.call(Some(&u), Method::POST, "/v1/connections", Some(s3("s3", "us-east-1")), None).await;
+    assert_eq!((st, &c["home_region"]), (StatusCode::CREATED, &json!("us-east")), "{c}");
+    let elsewhere = region_connection(&env, &w, &u, dir.path(), "us-east", false).await;
+
+    // The pin.
+    let (st, _, p) = env.call(Some(&t), Method::PATCH, "/v1/settings", Some(json!({"regions_allowed": ["mars"]})), None).await;
+    assert_eq!((st, &p["code"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("settings.invalid")), "{p}");
+    let pin = json!({"regions_allowed": ["ap-south"]});
+    let (st, _, p) = env.call(Some(&t), Method::PATCH, "/v1/settings", Some(pin.clone()), None).await;
+    assert_eq!((st, &p["regions_allowed"]), (StatusCode::OK, &json!(["ap-south"])), "{p}");
+    let (st, _, p) = env.call(Some(&t), Method::POST, "/v1/connections", Some(s3("s3", "us-east-1")), None).await;
+    assert_eq!((st, &p["code"]), (StatusCode::CONFLICT, &json!("region.not_allowed")), "{p}");
+
+    // This node runs ap-south jobs only: an unpinned tenant's us-east job is not run
+    // here, and once that tenant is pinned elsewhere its asset is refused outright.
+    let new = json!({"connection_id": elsewhere, "path": "in/a.mp4"});
+    let (st, _, p) = env.call(Some(&u), Method::POST, "/v1/assets", Some(new.clone()), None).await;
+    assert_eq!((st, &p["code"]), (StatusCode::SERVICE_UNAVAILABLE, &json!("region.no_worker")), "{p}");
+    env.call(Some(&u), Method::PATCH, "/v1/settings", Some(pin), None).await;
+    let count = || tessera_db::sqlx::query_scalar::<_, i64>("SELECT count(*) FROM assets").fetch_one(&env.t.owner);
+    let before = count().await.unwrap();
+    let (st, _, p) = env.call(Some(&u), Method::POST, "/v1/assets", Some(new), None).await;
+    assert_eq!((st, &p["code"]), (StatusCode::CONFLICT, &json!("region.not_allowed")), "{p}");
+    assert_eq!(count().await.unwrap(), before, "refused before anything is created");
+
+    // Ingest and play in ap-south.
+    let conn = region_connection(&env, &w, &t, dir.path(), "ap-south", true).await;
+    let (asset, rev) = region_ingest(&env, &t, &conn, "in/a.mp4").await;
+    let job = spans_until(&tessera_telemetry::job_trace_id(rev), "step.encode_ladder").await;
+    assert_all_in("inline job", &job, t.id, "ap-south");
+    for name in ["job.start", "step.probe", "step.fast_start", "step.encode_ladder"] {
+        assert!(job.iter().any(|s| s.name == name), "{name}");
+    }
+    let reads = db.replica_reads();
+    let session = region_play(&env, &t, &asset, 150).await;
+    assert_all_in("inline playback", &session, t.id, "ap-south");
+    assert!(session.iter().any(|s| s.name == "edge.request") && session.iter().any(|s| s.name == "shield.request"));
+    assert!(db.replica_reads() > reads, "the edge resolved the playback id on the replica");
+    assert_nothing_in_us_east(&w, &shields, t.id, &asset, rev).await;
+
+    // A us-east runner refuses the job, whatever hands it over: at start, and in the step.
+    let aj = AssetJob { tenant_id: t.id, asset_id: asset.parse().unwrap(), revision_id: rev };
+    let p = tessera_workflow::placement::place(&env.t.db, &env.state.config.regions, t.id, aj.asset_id).await.unwrap();
+    assert_eq!(p.region.as_deref(), Some("ap-south"));
+    let e = Orchestrator::Inline(b.clone()).start_in(aj.clone(), &p).await.unwrap_err();
+    assert!(matches!(e.downcast_ref(), Some(tessera_workflow::PlaceError::NotAllowed { .. })), "{e}");
+    let e = tessera_workflow::steps::probe(&b, &aj, None).await.unwrap_err();
+    assert!(matches!(&e, tessera_workflow::StepError::Fatal { code, .. } if code == "region.not_allowed"), "{e}");
+    env.t.cleanup().await;
+}
+
+/// Week 30 acceptance ("Pinned tenant's jobs and cache never leave its region
+/// (verified by trace)") on Temporal: two workers in `ap-south`, one in `us-east`,
+/// two shield clusters, two D3 stores.
+#[cfg(feature = "temporal")]
+#[tokio::test(flavor = "multi_thread")]
+async fn temporal_pinned_tenant_never_leaves_its_region() {
+    use tessera_telemetry::testing::attr;
+    use tessera_workflow::temporal;
+    let url: url::Url = std::env::var("TESSERA_TEST_TEMPORAL_URL")
+        .unwrap_or_else(|_| "http://127.0.0.1:7233".into())
+        .parse()
+        .unwrap();
+    let run = tessera_core::ids::random_hex(6);
+    let queue = format!("tessera-test-{run}");
+    let starter = match temporal::Starter::connect(url.clone(), "default", &queue).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIPPED: no Temporal server at {url} ({e})");
+            return;
+        }
+    };
+    tessera_telemetry::testing::collector();
+    let (w, config) = TwoRegions::new();
+    let Some((env, _, _)) = Env::build_config(true, Mode::Temporal(starter), test_media(), config).await else { return };
+    let shields = w.start_shields(&env);
+    let us_east = format!("ue1-{run}");
+    for (region, id) in [("ap-south", format!("as1-{run}")), ("ap-south", format!("as2-{run}")), ("us-east", us_east.clone())] {
+        let (d, url, queue) = (w.worker(&env, region, &id), url.clone(), queue.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let _ = rt.block_on(temporal::run_worker(d, url, "default", &queue));
+        });
+    }
+    let dir = tempfile::tempdir().unwrap();
+    if !make_test_clip(&dir.path().join("in/a.mp4"), 6, 440).await || !make_av_clip(&dir.path().join("in/hd.mp4"), "1920x1080", 20).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let t = env.tenant("pinned").await;
+    let (st, _, p) = env.call(Some(&t), Method::PATCH, "/v1/settings", Some(json!({"regions_allowed": ["ap-south"]})), None).await;
+    assert_eq!(st, StatusCode::OK, "{p}");
+
+    // Tier B: per-worker affinity queues, and renditions pinned in the region's D3.
+    let conn = region_connection(&env, &w, &t, dir.path(), "ap-south", true).await;
+    let (asset, rev) = region_ingest(&env, &t, &conn, "in/a.mp4").await;
+    let job = spans_until(&tessera_telemetry::job_trace_id(rev), "activity.encode_ladder").await;
+    assert_all_in("pinned job", &job, t.id, "ap-south");
+    for name in ["job.start", "workflow.asset", "activity.probe", "activity.fast_start", "activity.encode_ladder"] {
+        assert!(job.iter().any(|s| s.name == name), "{name}");
+    }
+
+    // Chunk fan-out: a rung built later, in chunks on the region's chunk queue.
+    let conn = region_connection(&env, &w, &t, dir.path(), "ap-south", false).await;
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/hd.mp4", "storage_policy": "lazy"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let hd = v["id"].as_str().unwrap().to_string();
+    env.until_state(&t, &hd, &["committed"], 300).await;
+    let (s, _, j) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{hd}/rungs"), Some(json!({"rungs": ["1080p"]})), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+    env.until_rungs(&t, &hd, &["360p", "720p", "1080p"], 300).await;
+    let rungs = spans_until(&tessera_telemetry::job_trace_id(j["job_id"].as_str().unwrap().parse().unwrap()), "activity.rung_job").await;
+    assert_all_in("pinned rung job", &rungs, t.id, "ap-south");
+    assert_eq!(rungs.iter().filter(|s| s.name == "activity.rung_chunk").count(), 3, "20 s in 8 s chunks");
+    assert!(rungs.iter().any(|s| s.name == "workflow.rungs"));
+
+    let session = region_play(&env, &t, &asset, 150).await;
+    assert_all_in("pinned playback", &session, t.id, "ap-south");
+    assert!(session.iter().filter(|s| s.name == "shield.request").all(|s| attr(s, "node").unwrap().starts_with("as")));
+    assert_nothing_in_us_east(&w, &shields, t.id, &asset, rev).await;
+    let tasks = tessera_workflow::steps::tasks_started();
+    println!("tasks by worker: {:?}", tasks.iter().filter(|(w, _)| w.ends_with(&run)).collect::<Vec<_>>());
+    assert_eq!(tasks.get(&us_east), None, "no us-east worker received a task");
+
+    // An unpinned tenant uses either region: here, storage homed in us-east.
+    let u = env.tenant("free").await;
+    let conn = region_connection(&env, &w, &u, dir.path(), "us-east", true).await;
+    let (asset, rev) = region_ingest(&env, &u, &conn, "in/a.mp4").await;
+    let job = spans_until(&tessera_telemetry::job_trace_id(rev), "activity.encode_ladder").await;
+    // (The API that starts it is in ap-south; everything that touches media is not.)
+    let job: Vec<_> = job.into_iter().filter(|s| s.name != "job.start").collect();
+    assert_all_in("unpinned job", &job, u.id, "us-east");
+    let session: Vec<_> = region_play(&env, &u, &asset, 150).await.into_iter().filter(|s| s.name == "shield.request").collect();
+    assert_all_in("unpinned cache reads", &session, u.id, "us-east");
+    assert!(w.d3_files("us-east", u.id) > 0 && w.d3_files("ap-south", u.id) == 0);
+    assert!(tessera_workflow::steps::tasks_started()[&us_east] >= 3);
+    // The pinned tenant's media is still nowhere in us-east.
+    assert_eq!(w.d3_files("us-east", t.id), 0);
     env.t.cleanup().await;
 }

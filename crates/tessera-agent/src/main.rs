@@ -13,27 +13,31 @@
 //!    (`POST /v1/connections/{id}/agent-token` issues a new one and revokes the old).
 //! 2. Run the agent with the token, the relay and the folders to export, read-only by
 //!    default. Register files as `<root name>/<path inside it>`.
+//! 3. Export one writable folder named after the connection's `root` (`tessera` unless
+//!    set): finished renditions are written back there, one folder per asset, so the
+//!    canonical copy is yours. Without it the only copy of the renditions is in your streaming bucket.
 //!
 //! # Binary (Linux, macOS, Windows, NAS shells)
 //!
 //! ```text
 //! tessera-agent --relay relay.eu-west.tessera.example:4433 \
-//!     --root media=/volume1/video --token-file /etc/tessera-agent/token
+//!     --root media=/volume1/video --root-rw tessera=/volume1/tessera \
+//!     --token-file /etc/tessera-agent/token
 //! ```
 //!
 //! Or put the same settings in `agent.toml` (see [`tessera_agent::config`]) and run
 //! `tessera-agent --config agent.toml`. Run it as a service (systemd, launchd, a
 //! Windows service wrapper, Synology Task Scheduler "at boot") as a user that can
-//! read the exported folders and nothing else.
+//! read the exported folders (and write the writable one) and nothing else.
 //!
 //! # Docker (Synology, QNAP, Unraid, TrueNAS)
 //!
 //! ```text
 //! docker run -d --restart unless-stopped --name tessera-agent \
-//!     -v /volume1/video:/media:ro \
+//!     -v /volume1/video:/media:ro -v /volume1/tessera:/out \
 //!     -e TESSERA_AGENT_RELAY=relay.eu-west.tessera.example:4433 \
 //!     -e TESSERA_AGENT_TOKEN=tsa_... \
-//!     -e TESSERA_AGENT_ROOT=media=/media \
+//!     -e TESSERA_AGENT_ROOT=media=/media -e TESSERA_AGENT_ROOT_RW=tessera=/out \
 //!     tessera/agent
 //! ```
 //!
@@ -78,7 +82,7 @@ struct Args {
     #[arg(long = "root", env = "TESSERA_AGENT_ROOT", value_name = "NAME=PATH")]
     roots: Vec<String>,
     /// Export a folder that write-back may also write to: `NAME=PATH` (repeatable).
-    #[arg(long = "root-rw", value_name = "NAME=PATH")]
+    #[arg(long = "root-rw", env = "TESSERA_AGENT_ROOT_RW", value_name = "NAME=PATH")]
     roots_rw: Vec<String>,
 }
 

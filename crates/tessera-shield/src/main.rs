@@ -10,9 +10,12 @@
 //!   --peers s1=http://127.0.0.1:18081,s2=http://127.0.0.1:18082,s3=http://127.0.0.1:18083 \
 //!   --origin http://127.0.0.1:19100
 //! # tenants' own storage (paths /t/<tenant>/<connection>/<object>)
-//! tessera-shield --origin connector   # uses TESSERA_DATABASE_URL, TESSERA_MASTER_KEY, TESSERA_D3
+//! tessera-shield --origin connector   # uses TESSERA_DATABASE_URL, TESSERA_MASTER_KEY
 //! ```
-//! `TESSERA_SHIELD_KEY` is the cluster key every request must carry.
+//! `TESSERA_SHIELD_KEY` is the cluster key every request must carry, unless it
+//! carries a Common Access Token under one of `TESSERA_SHIELD_CAT_KEYS`
+//! (`kid=<base64url key>,...`; CDNs that sign origin requests).
+//! `TESSERA_REGION` (`--region`) places the node in a region: it refuses tenants not allowed there (week 30).
 
 // Pingora's C dependencies link against the release CRT; harmless in debug builds.
 #![allow(linker_messages)]
@@ -49,6 +52,9 @@ struct Args {
     /// Cluster key; without it the node accepts unauthenticated requests (dev only).
     #[arg(long, env = "TESSERA_SHIELD_KEY")]
     key: Option<String>,
+    /// CTA-5007 CAT keys accepted instead of the cluster key: `kid=<base64url>,...`.
+    #[arg(long, env = "TESSERA_SHIELD_CAT_KEYS", value_delimiter = ',', hide_env_values = true)]
+    cat_keys: Vec<String>,
     #[arg(long, default_value_t = 1024)]
     slice_kib: u64,
     #[arg(long, default_value_t = 2048)]
@@ -73,6 +79,9 @@ struct Args {
     manifest_ttl_ms: u64,
     #[arg(long, default_value_t = 8)]
     threads: usize,
+    /// This node's region: region pinning is enforced for it (`--origin connector`).
+    #[arg(long, env = "TESSERA_REGION")]
+    region: Option<String>,
 }
 
 struct ShieldService {
@@ -103,7 +112,7 @@ impl ProxyHttp for ShieldService {
 
     async fn request_filter(&self, session: &mut Session, _ctx: &mut ()) -> Result<bool> {
         let started = std::time::Instant::now();
-        let (method, path, range, auth, fwd, prefetch, cmcd) = {
+        let (method, path, range, auth, fwd, prefetch, cmcd, cat, traceparent) = {
             let h = session.req_header();
             let get = |n: &str| h.headers.get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
             let header = |n: &str| h.headers.get(n).and_then(|v| v.to_str().ok());
@@ -129,6 +138,11 @@ impl ProxyHttp for ShieldService {
                 get(FORWARDED_HEADER),
                 get(PREFETCH_HEADER).is_some_and(|v| v == "1"),
                 cmcd,
+                tessera_tokens::cat::from_request(h.uri.query(), header(tessera_tokens::cat::HEADER))
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+                get(tessera_telemetry::TRACEPARENT),
             )
         };
         let r = self
@@ -140,6 +154,8 @@ impl ProxyHttp for ShieldService {
                 auth: auth.as_deref(),
                 forwarded_by: fwd.as_deref(),
                 prefetch,
+                cat: cat.iter().map(String::as_str).collect(),
+                traceparent: traceparent.as_deref(),
             })
             .await;
         if let (Some((a, _)), Some(c)) = (&self.qoe, cmcd) {
@@ -186,15 +202,12 @@ fn main() -> anyhow::Result<()> {
         "TESSERA_MASTER_KEY",
         "TESSERA_DATABASE_URL",
         "TESSERA_SHIELD_KEY",
-        "TESSERA_D3",
-        "TESSERA_D3_REGION",
-        "TESSERA_D3_ENDPOINT",
-        "TESSERA_D3_ACCESS_KEY_ID",
-        "TESSERA_D3_SECRET_ACCESS_KEY",
         "TESSERA_CLICKHOUSE_URL",
         "TESSERA_CLICKHOUSE_DATABASE",
         "TESSERA_CLICKHOUSE_USER",
         "TESSERA_CLICKHOUSE_PASSWORD",
+        "TESSERA_REGION",
+        "TESSERA_REGIONS",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -203,17 +216,15 @@ fn main() -> anyhow::Result<()> {
             unsafe { std::env::set_var(key, v) };
         }
     }
+    let _telemetry = tessera_telemetry::init("tessera-shield", tracing_subscriber::EnvFilter::new("warn"));
     let args = Args::parse();
+    let regions = tessera_core::region::Regions::parse(&std::env::var("TESSERA_REGIONS").unwrap_or_default(), args.region.as_deref())
+        .map_err(anyhow::Error::msg)?;
     let budget_wait = Duration::from_millis(args.budget_wait_ms);
     let origin: Arc<dyn Origin> = if args.origin == "connector" {
         let mk = std::env::var("TESSERA_MASTER_KEY")
             .map_err(|_| anyhow::anyhow!("--origin connector needs TESSERA_MASTER_KEY"))?;
-        let origin = ConnectorOrigin::new(&args.database_url, KeyWrapper::Local(MasterKey::from_base64(&mk)?), budget_wait);
-        // Tier B renditions are served from D3 (`/d3/...` paths).
-        Arc::new(match tessera_connector::d3::D3::from_env()? {
-            Some(d3) => origin.with_d3(d3),
-            None => origin,
-        })
+        Arc::new(ConnectorOrigin::new(&args.database_url, KeyWrapper::Local(MasterKey::from_base64(&mk)?), budget_wait))
     } else {
         Arc::new(HttpOrigin::new(&args.origin))
     };
@@ -250,7 +261,22 @@ fn main() -> anyhow::Result<()> {
     if args.key.is_none() {
         eprintln!("warning: no TESSERA_SHIELD_KEY: accepting unauthenticated requests");
     }
-    let node = Arc::new(Node::new(shield, ring.clone(), args.key.clone()));
+    let cat_keys = args
+        .cat_keys
+        .iter()
+        .filter(|kv| !kv.is_empty())
+        .map(|kv| {
+            use base64::Engine;
+            let (kid, k) = kv.split_once('=').ok_or_else(|| anyhow::anyhow!("CAT keys are kid=<base64url>"))?;
+            let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(k.trim_end_matches('=')).map_err(|_| anyhow::anyhow!("CAT key {kid} is not base64url"))?;
+            Ok((kid.to_string(), key))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut node = Node::new(shield, ring.clone(), args.key.clone()).with_cat_keys(cat_keys);
+    if let Some(r) = regions.local.as_deref().filter(|_| args.origin == "connector") {
+        node = node.with_region(Arc::new(tessera_shield::RegionGate::new(r, &args.database_url)));
+    }
+    let node = Arc::new(node);
 
     // Peer health checks on their own runtime.
     if ring.peers.len() > 1 {

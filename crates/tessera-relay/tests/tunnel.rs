@@ -61,7 +61,17 @@ impl Harness {
 
     /// An agent, not started.
     fn new_agent(&self, token: &str, trust: Trust) -> Arc<Agent> {
-        let roots = Roots::new(&[RootConfig { name: "media".into(), path: self.nas.path().join("media"), read_only: true }]).unwrap();
+        self.new_agent_with(token, trust, false)
+    }
+
+    /// With `writable`, also a writable root `tessera` (write-back).
+    fn new_agent_with(&self, token: &str, trust: Trust, writable: bool) -> Arc<Agent> {
+        let mut cfg = vec![RootConfig { name: "media".into(), path: self.nas.path().join("media"), read_only: true }];
+        if writable {
+            std::fs::create_dir_all(self.nas.path().join("tessera")).unwrap();
+            cfg.push(RootConfig { name: "tessera".into(), path: self.nas.path().join("tessera"), read_only: false });
+        }
+        let roots = Roots::new(&cfg).unwrap();
         let mut o = AgentOptions::new(
             self.relay.quic_addr().to_string(),
             "localhost".into(),
@@ -227,4 +237,68 @@ async fn an_agent_that_stays_away_is_agent_offline_not_a_failure() {
         late.run().await
     });
     assert_eq!(&conn.read_range("agent:media/clips/a.mp4", 2, 3).await.unwrap()[..], b"234");
+}
+
+/// Week 28 write-back through the whole chain: an output is written in chunks into a
+/// part file on the agent; the tunnel is cut after 5 MiB of a 20 MiB file and the
+/// write resumes from the part's size (not from zero); the file appears only whole
+/// and verified; a second write of the same content is skipped; read-only roots
+/// refuse writes; delete works; a switched-off agent stays off.
+#[tokio::test]
+async fn write_back_resumes_a_dropped_tunnel_and_lands_atomically() {
+    use tessera_connector::opendal::ErrorKind;
+    let h = start(Duration::from_secs(1)).await;
+    h.enroll("tsa_write");
+    let agent = h.new_agent_with("tsa_write", Trust::Pin(h.pin.clone()), true);
+    let run = tokio::spawn(agent.clone().run());
+    until("the agent to connect", 10, || agent.connected()).await;
+    let client = h.client();
+    let status = client.status().await.unwrap();
+    assert_eq!(status["features"], serde_json::json!(["write", "delete"]), "{status}");
+    assert_eq!(client.writable_roots().await.unwrap(), Some(vec!["tessera".to_string()]));
+
+    let data: Vec<u8> = (0..20u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+    let target = h.nas.path().join("tessera/a/r/cmaf/720p/chunk_00001.mp4");
+    agent.drop_tunnel_after_received(agent.bytes_received() + (5 << 20));
+    let t0 = Instant::now();
+    let out = client.write_file("tessera/a/r/cmaf/720p/chunk_00001.mp4", bytes::Bytes::from(data.clone())).await.unwrap();
+    let size = data.len() as u64;
+    eprintln!(
+        "write-back: {size} bytes, sent {} ({:.2}x), agent received {}, resumed {}x, sessions {}, {:?}",
+        out.bytes_sent,
+        out.bytes_sent as f64 / size as f64,
+        agent.bytes_received(),
+        out.resumed,
+        agent.sessions(),
+        t0.elapsed()
+    );
+    assert!(std::fs::read(&target).unwrap() == data, "the written file is exact");
+    assert_eq!(agent.sessions(), 2, "the tunnel dropped once and the agent redialed");
+    assert!(out.resumed >= 1 && !out.skipped, "{out:?}");
+    assert!(agent.bytes_received() < size + size / 2, "resumed, not restarted: {} received", agent.bytes_received());
+    let names: Vec<_> = std::fs::read_dir(target.parent().unwrap()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    assert_eq!(names, ["chunk_00001.mp4"], "no part file left");
+    let e = client.entry("tessera/a/r/cmaf/720p/chunk_00001.mp4").await.unwrap();
+    assert_eq!(e.md5.as_deref(), Some(md5_hex(&data).as_str()));
+
+    // Same content again: nothing is sent.
+    let again = client.write_file("tessera/a/r/cmaf/720p/chunk_00001.mp4", bytes::Bytes::from(data.clone())).await.unwrap();
+    assert!(again.skipped && again.bytes_sent == 0, "{again:?}");
+    // Read-only roots and escapes are refused; nothing lands.
+    let ro = client.write_file("media/clips/x.bin", bytes::Bytes::from_static(b"x")).await.unwrap_err();
+    assert_eq!(ro.kind(), ErrorKind::PermissionDenied, "{ro}");
+    assert!(!h.nas.path().join("media/clips/x.bin").exists());
+    assert_eq!(client.write_file("tessera/../x.bin", bytes::Bytes::from_static(b"x")).await.unwrap_err().kind(), ErrorKind::ConfigInvalid);
+
+    // Delete a folder.
+    assert!(client.delete("tessera/a").await.unwrap());
+    assert!(!h.nas.path().join("tessera/a").exists());
+    assert!(!client.delete("tessera/a").await.unwrap());
+
+    // Switched off: the relay sees it go, and it does not redial.
+    agent.stop();
+    tokio::time::timeout(Duration::from_secs(5), run).await.expect("run returns after stop").unwrap();
+    until("the relay to see the agent go", 10, || h.relay.online() == 0).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!((h.relay.online(), agent.sessions()), (0, 2));
 }

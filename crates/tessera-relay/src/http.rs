@@ -7,10 +7,15 @@
 //! - `GET /internal/v1/agents/{connection}/read?path=&offset=&len=&version=`: the
 //!   bytes, streamed as they arrive, with `Content-Length` and `X-Tessera-Version`.
 //!   A body shorter than `Content-Length` means the tunnel dropped mid-read.
+//! - `PUT /internal/v1/agents/{connection}/write?path=&offset=&last=&md5=`: write-back
+//!   of one chunk (the body, at most [`MAX_WRITE`] bytes) into the file's part;
+//!   answers `{size, done, md5}`. The writer continues from `size`, whatever it sent.
+//! - `DELETE /internal/v1/agents/{connection}/file?path=`: `{existed}`.
 //!
 //! Errors are problem documents with a stable `code`: `agent.offline` (503),
 //! `path.not_found` (404), `path.forbidden` (403), `path.invalid` (400),
-//! `source.changed` (412), `unsupported` (501), `agent.tunnel` (502).
+//! `source.changed` (412), `path.read_only` (403), `write.checksum` (409),
+//! `unsupported` (501), `agent.tunnel` (502).
 //!
 //! [`Entry`]: tessera_agent::proto::Entry
 
@@ -20,7 +25,8 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::extract::DefaultBodyLimit;
+use axum::routing::{get, put};
 use serde::Deserialize;
 use serde_json::json;
 use tessera_agent::proto::code;
@@ -30,6 +36,8 @@ use crate::{Relay, RelayError};
 
 /// Header carrying the version token of the file a read came from.
 pub const VERSION_HEADER: &str = "x-tessera-version";
+/// Largest write-back chunk per request.
+pub const MAX_WRITE: usize = 32 << 20;
 
 fn problem(status: StatusCode, code: &str, detail: impl Into<String>) -> Response {
     let body = json!({"type": format!("https://docs.tessera.dev/errors/{code}"), "code": code, "status": status.as_u16(), "detail": detail.into()});
@@ -44,7 +52,8 @@ impl IntoResponse for RelayError {
             RelayError::Agent { code: c, message } => {
                 let status = match c.as_str() {
                     code::NOT_FOUND => StatusCode::NOT_FOUND,
-                    code::PATH_FORBIDDEN => StatusCode::FORBIDDEN,
+                    code::PATH_FORBIDDEN | code::READ_ONLY => StatusCode::FORBIDDEN,
+                    code::CHECKSUM => StatusCode::CONFLICT,
                     code::PATH_INVALID | code::BAD_REQUEST => StatusCode::BAD_REQUEST,
                     code::CHANGED => StatusCode::PRECONDITION_FAILED,
                     code::UNSUPPORTED => StatusCode::NOT_IMPLEMENTED,
@@ -62,6 +71,8 @@ pub fn router(relay: Relay) -> Router {
         .route("/internal/v1/agents/{connection}/stat", get(stat))
         .route("/internal/v1/agents/{connection}/list", get(list))
         .route("/internal/v1/agents/{connection}/read", get(read))
+        .route("/internal/v1/agents/{connection}/write", put(write).layer(DefaultBodyLimit::max(MAX_WRITE)))
+        .route("/internal/v1/agents/{connection}/file", axum::routing::delete(delete))
         .route_layer(middleware::from_fn_with_state(relay.clone(), authorize));
     Router::new()
         .route("/healthz", get(|State(r): State<Relay>| async move { axum::Json(json!({"ok": true, "agents": r.online()})) }))
@@ -136,4 +147,28 @@ async fn read(State(relay): State<Relay>, Path(connection): Path<Uuid>, Query(q)
         .header(VERSION_HEADER, version)
         .body(Body::from_stream(body))
         .unwrap_or_else(|e| problem(StatusCode::BAD_GATEWAY, "agent.tunnel", e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct WriteQuery {
+    path: String,
+    offset: u64,
+    #[serde(default)]
+    last: bool,
+    #[serde(default)]
+    md5: Option<String>,
+}
+
+async fn write(State(relay): State<Relay>, Path(connection): Path<Uuid>, Query(q): Query<WriteQuery>, body: axum::body::Bytes) -> Response {
+    match relay.write(connection, &q.path, q.offset, q.last, q.md5, body).await {
+        Ok((size, done, md5)) => axum::Json(json!({"size": size, "done": done, "md5": md5})).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn delete(State(relay): State<Relay>, Path(connection): Path<Uuid>, Query(q): Query<PathQuery>) -> Response {
+    match relay.delete(connection, &q.path).await {
+        Ok(existed) => axum::Json(json!({"existed": existed})).into_response(),
+        Err(e) => e.into_response(),
+    }
 }

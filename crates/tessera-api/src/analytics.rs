@@ -137,7 +137,7 @@ pub async fn get_views(
         if group_by.is_some() || d.device.is_some() || d.country.is_some() || d.cdn.is_some() || source.is_some() {
             return Err(unavailable("breakdowns and filters need ClickHouse (TESSERA_CLICKHOUSE_URL); totals work without it"));
         }
-        let mut tx = state.db.tenant_read_tx(auth.tenant_id).await?;
+        let mut tx = state.db.replica_read_tx(auth.tenant_id).await?;
         let v = tessera_db::qoe::views(&mut tx, auth.tenant_id, q.asset_id, from, to).await?;
         tx.commit().await?;
         out["source"] = json!("postgres");
@@ -148,7 +148,7 @@ pub async fn get_views(
         Some(s) => s,
         None => {
             // Raw rows older than the plan's retention are gone; the rollup is not.
-            let mut tx = state.db.tenant_read_tx(auth.tenant_id).await?;
+            let mut tx = state.db.replica_read_tx(auth.tenant_id).await?;
             let plan = tessera_db::tenants::get(&mut tx, auth.tenant_id).await?.map(|t| t.plan).unwrap_or_default();
             tx.commit().await?;
             let kept = time::Duration::days(tessera_analytics::schema::raw_retention_days(&plan).into());

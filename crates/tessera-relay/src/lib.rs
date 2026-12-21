@@ -11,6 +11,9 @@
 //!   key: agent status, `stat`, `list` and streamed `read` of a byte range. A read
 //!   is forwarded as it arrives; if the tunnel drops, the response ends short and
 //!   the caller resumes from the bytes it has (see `tessera_connector::agent`).
+//! - Write-back (protocol 1.1): `write` forwards a chunk of an output file into the
+//!   agent's part file and returns the part's size; `delete` removes a file or folder
+//!   under a writable root. Agents that do not announce the feature get `unsupported`.
 
 pub mod directory;
 pub mod http;
@@ -57,6 +60,7 @@ pub struct AgentInfo {
     pub os: String,
     pub protocol: proto::Version,
     pub roots: Vec<RootInfo>,
+    pub features: Vec<String>,
 }
 
 /// An agent's state as the internal API reports it.
@@ -95,6 +99,7 @@ pub enum RelayError {
 struct Stats {
     reads: Mutex<VecDeque<ReadRecord>>,
     bytes_forwarded: AtomicU64,
+    bytes_written: AtomicU64,
     auth_failures: AtomicU64,
 }
 
@@ -188,6 +193,11 @@ impl Relay {
         self.inner.stats.bytes_forwarded.load(Ordering::Relaxed)
     }
 
+    /// Write-back bytes sent into agents' tunnels.
+    pub fn bytes_written(&self) -> u64 {
+        self.inner.stats.bytes_written.load(Ordering::Relaxed)
+    }
+
     pub fn auth_failures(&self) -> u64 {
         self.inner.stats.auth_failures.load(Ordering::Relaxed)
     }
@@ -231,12 +241,13 @@ impl Relay {
             return conn.close(1u32.into(), b"no hello");
         };
         let (token_sha256, info) = match tokio::time::timeout(wait, read_msg(&mut recv)).await {
-            Ok(Ok(Msg::Hello { protocol, token, agent_version, os, roots, .. })) => {
+            Ok(Ok(Msg::Hello { protocol, token, agent_version, os, roots, features })) => {
                 if protocol.major != PROTOCOL.major {
                     let msg = format!("this relay speaks protocol {}.x", PROTOCOL.major);
                     return Self::refuse(&mut send, &conn, code::PROTOCOL, &msg).await;
                 }
-                let info = AgentInfo { agent_version: clip(&agent_version), os: clip(&os), protocol, roots: roots.into_iter().take(64).collect() };
+                let features = features.iter().take(32).map(|f| clip(f)).collect();
+                let info = AgentInfo { agent_version: clip(&agent_version), os: clip(&os), protocol, roots: roots.into_iter().take(64).collect(), features };
                 (tessera_core::ids::agent_token_sha256(token.expose()), info)
             }
             _ => return conn.close(1u32.into(), b"expected hello"),
@@ -309,7 +320,7 @@ impl Relay {
         let (mut send, mut recv) = s.conn.open_bi().await.map_err(|_| RelayError::Offline)?;
         write_msg(&mut send, m).await.map_err(|e| RelayError::Tunnel(e.to_string()))?;
         let _ = send.finish();
-        match tokio::time::timeout(wait, read_msg(&mut recv)).await {
+        match tokio::time::timeout(wait, proto::read_answer(&mut recv)).await {
             Err(_) => Err(RelayError::Tunnel("the agent did not answer in time".into())),
             Ok(Err(e)) => Err(if s.conn.close_reason().is_some() { RelayError::Offline } else { RelayError::Tunnel(e.to_string()) }),
             Ok(Ok(Msg::Error { code, message })) => Err(RelayError::Agent { code, message }),
@@ -349,6 +360,49 @@ impl Relay {
             reads.push_back(ReadRecord { connection, offset, len: n });
         }
         Ok((n, version, ReadStream { recv, relay: self.clone() }))
+    }
+}
+
+impl Relay {
+    fn needs(&self, connection: Uuid, feature: &str) -> Result<Arc<Session>, RelayError> {
+        let s = self.session(connection).ok_or(RelayError::Offline)?;
+        if !s.info.features.iter().any(|f| f == feature) {
+            let message = format!("agent {} (protocol {}.{}) does not support {feature}; upgrade it", s.info.agent_version, s.info.protocol.major, s.info.protocol.minor);
+            return Err(RelayError::Agent { code: code::UNSUPPORTED.into(), message });
+        }
+        Ok(s)
+    }
+
+    /// Write-back: append `data` at `offset` to the part file of `path` (see
+    /// [`tessera_agent::proto`]). Returns the part's size, whether the file is now
+    /// complete (renamed into place) and, then, its MD5.
+    pub async fn write(&self, connection: Uuid, path: &str, offset: u64, last: bool, md5: Option<String>, data: bytes::Bytes) -> Result<(u64, bool, Option<String>), RelayError> {
+        let s = self.needs(connection, proto::feature::WRITE)?;
+        let (mut send, mut recv) = s.conn.open_bi().await.map_err(|_| RelayError::Offline)?;
+        let tunnel = |e: &dyn std::fmt::Display| if s.conn.close_reason().is_some() { RelayError::Offline } else { RelayError::Tunnel(e.to_string()) };
+        let m = Msg::Write { path: path.into(), offset, len: data.len() as u64, last, md5 };
+        write_msg(&mut send, &m).await.map_err(|e| tunnel(&e))?;
+        let n = data.len() as u64;
+        send.write_chunk(data).await.map_err(|e| tunnel(&e))?;
+        let _ = send.finish();
+        self.inner.stats.bytes_written.fetch_add(n, Ordering::Relaxed);
+        // The last write hashes the whole file on the agent.
+        match tokio::time::timeout(Duration::from_secs(if last { 3600 } else { 300 }), read_msg(&mut recv)).await {
+            Err(_) => Err(RelayError::Tunnel("the agent did not answer in time".into())),
+            Ok(Err(e)) => Err(tunnel(&e)),
+            Ok(Ok(Msg::WriteOk { size, done, md5 })) => Ok((size, done, md5)),
+            Ok(Ok(Msg::Error { code, message })) => Err(RelayError::Agent { code, message }),
+            Ok(Ok(other)) => Err(RelayError::Tunnel(format!("unexpected answer {other:?}"))),
+        }
+    }
+
+    /// Delete a file or folder under a writable root; whether it existed.
+    pub async fn delete(&self, connection: Uuid, path: &str) -> Result<bool, RelayError> {
+        self.needs(connection, proto::feature::DELETE)?;
+        match self.request(connection, &Msg::Delete { path: path.into() }, Duration::from_secs(600)).await? {
+            (Msg::DeleteOk { existed }, _) => Ok(existed),
+            (other, _) => Err(RelayError::Tunnel(format!("unexpected answer {other:?}"))),
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-# Unit and integration tests against a real Postgres, plus the crash-injection suite
+# Unit and integration tests against a real Postgres and ClickHouse, plus the crash-injection suite
 # (Phase 1 week 10: "Crash-injection suite green in CI").
 name: ci
 on:
@@ -16,11 +16,25 @@ jobs:
         ports: ["5432:5432"]
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+      # QoE analytics (Phase 3): beacons and CMCD request logs.
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8
+        env:
+          CLICKHOUSE_USER: tessera
+          CLICKHOUSE_PASSWORD: ci-only
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports: ["8123:8123"]
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "wget -qO- http://127.0.0.1:8123/ping" --health-interval 5s --health-timeout 5s --health-retries 20
     env:
       CARGO_TERM_COLOR: always
       # Integration tests create throwaway databases here and must not skip.
       TESSERA_TEST_ADMIN_URL: postgres://postgres@127.0.0.1:5432/postgres
       TESSERA_REQUIRE_DB: "1"
+      TESSERA_CLICKHOUSE_URL: http://127.0.0.1:8123
+      TESSERA_CLICKHOUSE_USER: tessera
+      TESSERA_CLICKHOUSE_PASSWORD: ci-only
     steps:
       - uses: actions/checkout@v4
       - name: Media tools and protoc

@@ -25,10 +25,24 @@
 // says it decodes, else H.264. If AV1 then decodes poorly (EC-M09: over 10% of
 // frames dropped), the session falls back to H.264 and reloads in place; QoE
 // beacons name the rung with its family (`av1_720p`), so the fallback shows there.
+//
+// Content steering (week 31): with several CDNs the manifests list one pathway per
+// CDN. hls.js and Shaka poll the edge's steering server and fail over on errors by
+// themselves; the player keeps segment retries short so a dead CDN is left before
+// the buffer runs out, and names the CDN that served the last segment in beacons.
 
 const HLS_JS = "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js";
 const SHAKA_JS = "https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.js";
 const BEACON_EVERY_MS = 10_000;
+/** hls.js segment retries when another CDN can take over (its default is 6, backing off to 8 s). */
+const STEERED_FRAG_POLICY = {
+  default: {
+    maxTimeToFirstByteMs: 5_000,
+    maxLoadTimeMs: 20_000,
+    timeoutRetry: { maxNumRetry: 1, retryDelayMs: 0, maxRetryDelayMs: 0 },
+    errorRetry: { maxNumRetry: 1, retryDelayMs: 500, maxRetryDelayMs: 1_000 },
+  },
+};
 
 /** Running QoE totals for one session; pure, so it can be tested without a browser. */
 export class QoeTracker {
@@ -47,6 +61,7 @@ export class QoeTracker {
     this.bitrateSwitches = 0;
     this.droppedFrames = 0;
     this.error = null;
+    this.cdn = null;
   }
   /** The viewer pressed play (or autoplay began). */
   requested() {
@@ -94,6 +109,14 @@ export class QoeTracker {
     }
     return null;
   }
+  /** The CDN that served the last segment. Returns "heartbeat" when it changed, so
+   * watch time and errors are attributed to the right CDN. */
+  served(cdn) {
+    if (!cdn || cdn === this.cdn) return null;
+    const switched = this.cdn !== null;
+    this.cdn = cdn;
+    return switched && this.startupMs !== null ? "heartbeat" : null;
+  }
   failed(message) {
     this.error = String(message).slice(0, 200);
     return "error";
@@ -107,6 +130,7 @@ export class QoeTracker {
     if (this.startupMs !== null) b.startup_ms = this.startupMs;
     if (this.bitrate !== null) b.bitrate = this.bitrate;
     if (this.rung !== null) b.rung = this.rung;
+    if (this.cdn !== null) b.cdn = String(this.cdn).slice(0, 64);
     if (event === "error" && this.error) b.error = this.error;
     return b;
   }
@@ -132,6 +156,37 @@ export function parseMasterVariants(text) {
     out.push({ uri: (lines[i + 1] || "").trim(), bandwidth: Number(attrs.BANDWIDTH || 0), codecs: attrs.CODECS || "", width: w, height: h });
   }
   return out;
+}
+
+/** The service locations of a steered MPD: `{id, base}` per MPD-level BaseURL. */
+export function parseDashLocations(mpd) {
+  return Array.from(String(mpd).matchAll(/<BaseURL serviceLocation="([^"]*)">([^<]*)<\/BaseURL>/g), (m) => ({ id: m[1], base: m[2].trim() }));
+}
+
+/**
+ * The CDN a media URL was served by, as beacons report it: the steering pathway
+ * (`cdn=` in HLS URLs, the matching service location in DASH), `edge` for the
+ * playback edge itself, else the host name.
+ */
+export function cdnOf(url, edge, locations = []) {
+  let u;
+  try {
+    u = new URL(url, edge);
+  } catch {
+    return null;
+  }
+  const named = u.searchParams.get("cdn");
+  if (named) return named;
+  const at = locations.find((l) => l.base && u.href.startsWith(l.base));
+  if (at) return at.id;
+  return u.origin === new URL(edge).origin ? "edge" : u.hostname;
+}
+
+/** Which levels (indices, highest first) to drop so one codec `family` remains;
+ * none if that would drop them all. */
+export function levelsToDrop(codecs, family) {
+  const drop = codecs.map((c, i) => (codecFamily(c) === family ? -1 : i)).filter((i) => i >= 0);
+  return family && drop.length < codecs.length ? drop.reverse() : [];
 }
 
 /** The video `codecs` of a variant (`av01.0.04M.08,mp4a.40.2` -> `av01.0.04M.08`). */
@@ -271,6 +326,18 @@ export class TesseraPlayer extends Base {
         }
       });
       player.addEventListener("error", (e) => this.onFatal(e.detail));
+      // Shaka follows <ContentSteering> itself; the response URIs tell which CDN
+      // answered.
+      const { RequestType } = window.shaka.net.NetworkingEngine;
+      let locations = [];
+      player.getNetworkingEngine().registerResponseFilter((type, response) => {
+        if (type === RequestType.MANIFEST) {
+          const found = parseDashLocations(new TextDecoder().decode(response.data));
+          if (found.length) locations = found;
+        } else if (type === RequestType.SEGMENT) {
+          this.track(this.qoe.served(cdnOf(response.uri, this.edge, locations)));
+        }
+      });
       this.engine = player;
       await player.load(this.url(), position);
     } else if (v.canPlayType("application/vnd.apple.mpegurl") && !window.MediaSource) {
@@ -280,14 +347,25 @@ export class TesseraPlayer extends Base {
       await loadScript(HLS_JS);
       const Hls = window.Hls;
       const hls = new Hls({ cmcd, startPosition: position || -1 });
-      // One codec family per session (hls.js already drops what MSE cannot play).
+      hls.on(Hls.Events.MANIFEST_LOADED, (_, d) => {
+        if (d.contentSteering) hls.config.fragLoadPolicy = STEERED_FRAG_POLICY;
+      });
+      // One codec family per session (hls.js already drops what MSE cannot play). A
+      // pathway switch brings the new CDN's full level list, so filter that too.
+      let filtering = false; // removeLevel emits LEVELS_UPDATED itself
+      const keepFamily = () => {
+        if (filtering) return;
+        filtering = true;
+        for (const i of levelsToDrop(hls.levels.map((l) => l.videoCodec), this.family)) hls.removeLevel(i);
+        filtering = false;
+      };
+      hls.on(Hls.Events.LEVELS_UPDATED, () => keepFamily());
+      hls.on(Hls.Events.FRAG_LOADED, (_, d) => this.track(this.qoe.served(cdnOf(d.frag.url, this.edge))));
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         const levels = hls.levels.map((l) => ({ codecs: [l.videoCodec, l.audioCodec].filter(Boolean).join(","), bandwidth: l.bitrate }));
         const { family } = selectVariants(levels, (t) => window.MediaSource.isTypeSupported(t), this.avoid);
         this.family = family;
-        for (let i = hls.levels.length - 1; i >= 0; i--) {
-          if (family && codecFamily(hls.levels[i].videoCodec) !== family && hls.levels.length > 1) hls.removeLevel(i);
-        }
+        keepFamily();
       });
       hls.on(Hls.Events.LEVEL_SWITCHED, (_, d) => {
         const l = hls.levels[d.level];

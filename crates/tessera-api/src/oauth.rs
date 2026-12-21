@@ -233,6 +233,9 @@ pub async fn callback(State(state): State<AppState>, Query(q): Query<Callback>) 
         path: None,
         emulate_drive: None,
         oauth_scope: Some(granted.unwrap_or_else(|| p.scope.clone())),
+        home_region: None,
+        // Chosen after the connect flow: PATCH /v1/connections/{id}.
+        streaming_connection_id: None,
         credentials: Credentials {
             refresh_token: Some(refresh),
             client_id: Some(SecretString::new(client_id)),

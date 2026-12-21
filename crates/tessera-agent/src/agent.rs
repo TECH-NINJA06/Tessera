@@ -86,9 +86,16 @@ pub struct Agent {
     connected: AtomicBool,
     sessions: AtomicU64,
     bytes_served: AtomicU64,
+    /// Write-back bytes received into part files so far.
+    bytes_received: AtomicU64,
     /// Fault injection: close the tunnel once this many bytes have been served.
     fault_after: AtomicU64,
+    /// Fault injection: close the tunnel once this many bytes have been received.
+    fault_received_after: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// The live tunnel, and whether the agent was switched off.
+    current: Mutex<Option<quinn::Connection>>,
+    stopped: AtomicBool,
 }
 
 impl Agent {
@@ -109,8 +116,12 @@ impl Agent {
             connected: AtomicBool::new(false),
             sessions: AtomicU64::new(0),
             bytes_served: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
             fault_after: AtomicU64::new(u64::MAX),
+            fault_received_after: AtomicU64::new(u64::MAX),
             last_error: Mutex::default(),
+            current: Mutex::default(),
+            stopped: AtomicBool::new(false),
         }))
     }
 
@@ -133,6 +144,26 @@ impl Agent {
         self.bytes_served.load(Ordering::SeqCst)
     }
 
+    /// Write-back bytes received so far.
+    pub fn bytes_received(&self) -> u64 {
+        self.bytes_received.load(Ordering::SeqCst)
+    }
+
+    /// Fault injection: drop the tunnel once `total` write-back bytes have been
+    /// received in all.
+    pub fn drop_tunnel_after_received(&self, total: u64) {
+        self.fault_received_after.store(total, Ordering::SeqCst);
+    }
+
+    /// Switch the agent off: close the tunnel and stop redialing ([`Agent::run`]
+    /// returns). The relay sees the session end at once.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(c) = self.current.lock().unwrap().take() {
+            c.close(0u32.into(), b"agent stopped");
+        }
+    }
+
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().unwrap().clone()
     }
@@ -143,15 +174,19 @@ impl Agent {
         self.fault_after.store(total, Ordering::SeqCst);
     }
 
-    /// Run until the task is dropped: dial, serve, and redial with jittered backoff.
+    /// Run until [`Agent::stop`] (or the task is dropped): dial, serve, and redial
+    /// with jittered backoff.
     pub async fn run(self: Arc<Self>) {
         let (min, max) = self.backoff;
         let mut delay = min;
-        loop {
+        while !self.stopped.load(Ordering::SeqCst) {
             let started = Instant::now();
             let outcome = self.session().await;
             self.connected.store(false, Ordering::SeqCst);
             let refused = matches!(outcome, Err(SessionError::Refused { .. }));
+            if self.stopped.load(Ordering::SeqCst) {
+                break;
+            }
             if let Err(e) = &outcome {
                 tracing::warn!(error = %e, "tunnel down");
                 *self.last_error.lock().unwrap() = Some(e.to_string());
@@ -203,7 +238,7 @@ impl Agent {
             agent_version: env!("CARGO_PKG_VERSION").into(),
             os: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             roots: self.roots.info(),
-            features: vec![],
+            features: proto::FEATURES.iter().map(|f| f.to_string()).collect(),
         };
         write_msg(&mut send, &hello).await.map_err(other)?;
         let heartbeat = match tokio::time::timeout(Duration::from_secs(15), read_msg(&mut recv)).await {
@@ -216,6 +251,10 @@ impl Agent {
             Ok(Err(e)) => return Err(other(e)),
             Err(_) => return Err(other("relay did not answer the hello")),
         };
+        *self.current.lock().unwrap() = Some(conn.clone());
+        if self.stopped.load(Ordering::SeqCst) {
+            conn.close(0u32.into(), b"agent stopped");
+        }
         self.connected.store(true, Ordering::SeqCst);
         self.sessions.fetch_add(1, Ordering::SeqCst);
         let beats = tokio::spawn(heartbeats(send, recv, heartbeat, conn.clone()));
@@ -268,12 +307,62 @@ impl Agent {
                 }
                 Err(e) => Msg::error(e.code(), e.to_string()),
             },
-            Msg::Write { .. } | Msg::Delete { .. } | Msg::Watch { .. } | Msg::Event { .. } => {
-                Msg::error(code::UNSUPPORTED, "this agent (protocol 1.0) does not write back or watch yet")
+            Msg::Write { path, offset, len, last, md5 } => self.receive(&path, offset, len, last, md5, &mut recv, &conn).await,
+            Msg::Delete { path } => {
+                blocking(Box::new(move || match roots.delete(&path) {
+                    Ok(existed) => Msg::DeleteOk { existed },
+                    Err(e) => Msg::error(e.code(), e.to_string()),
+                }))
+                .await
             }
+            Msg::Watch { .. } | Msg::Event { .. } => Msg::error(code::UNSUPPORTED, "this agent does not watch folders yet"),
             other_msg => Msg::error(code::BAD_REQUEST, format!("not a request: {other_msg:?}")),
         };
         let _ = reply(&mut send, &answer).await;
+    }
+
+    /// A write-back request: append the `len` bytes that follow to the part file,
+    /// then answer with its size (see [`crate::proto`]). A stream that ends short
+    /// (the tunnel dropped) keeps what arrived; the writer resumes from there.
+    #[allow(clippy::too_many_arguments)]
+    async fn receive(&self, path: &str, offset: u64, len: u64, last: bool, md5: Option<String>, recv: &mut quinn::RecvStream, conn: &quinn::Connection) -> Msg {
+        use std::io::Write;
+        let roots = self.roots.clone();
+        let (p, md) = (path.to_string(), md5.clone());
+        let opened = tokio::task::spawn_blocking(move || roots.open_write(&p, offset, md.as_deref())).await;
+        let mut part = match opened {
+            Err(e) => return Msg::error(code::IO, e.to_string()),
+            Ok(Err(e)) => return Msg::error(e.code(), e.to_string()),
+            Ok(Ok(crate::roots::PartOpen::Behind(size))) => return Msg::WriteOk { size, done: false, md5: None },
+            Ok(Ok(crate::roots::PartOpen::Ready(part))) => part,
+        };
+        let mut left = len;
+        while left > 0 {
+            let chunk = match recv.read_chunk(CHUNK.min(left as usize), true).await {
+                Ok(Some(c)) => c.bytes,
+                // Short: keep what arrived (flushed below); nobody reads the answer.
+                Ok(None) | Err(_) => break,
+            };
+            if let Err(e) = part.file.write_all(&chunk) {
+                return Msg::error(code::IO, e.to_string());
+            }
+            left -= chunk.len() as u64;
+            let got = self.bytes_received.fetch_add(chunk.len() as u64, Ordering::SeqCst) + chunk.len() as u64;
+            if got >= self.fault_received_after.load(Ordering::SeqCst) {
+                self.fault_received_after.store(u64::MAX, Ordering::SeqCst);
+                tracing::warn!(got, "fault injection: dropping the tunnel mid-write");
+                let _ = self.roots.finish_write(part, false);
+                conn.close(0u32.into(), b"fault injected");
+                return Msg::error(code::IO, "tunnel dropped");
+            }
+        }
+        let roots = self.roots.clone();
+        let finished = tokio::task::spawn_blocking(move || roots.finish_write(part, last && left == 0)).await;
+        match finished {
+            Err(e) => Msg::error(code::IO, e.to_string()),
+            Ok(Err(e)) => Msg::error(e.code(), e.to_string()),
+            Ok(Ok((size, md5))) => Msg::WriteOk { size, done: md5.is_some(), md5 },
+        }
     }
 
     /// Copy `n` bytes of `file` into the stream, then end it.
@@ -303,7 +392,9 @@ impl Agent {
 }
 
 async fn reply(send: &mut quinn::SendStream, m: &Msg) -> Result<(), proto::ProtoError> {
-    write_msg(send, m).await?;
+    if let Err(e) = proto::write_answer(send, m).await {
+        write_msg(send, &Msg::error(code::IO, e.to_string())).await?;
+    }
     let _ = send.finish();
     Ok(())
 }

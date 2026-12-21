@@ -13,6 +13,9 @@ temporal = [
   "dep:temporalio-common", "dep:temporalio-workflow",
 ]
 
+# Export traces over OTLP (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+otlp = ["tessera-telemetry/otlp"]
+
 [[bin]]
 name = "tessera-worker"
 path = "src/bin/tessera-worker.rs"
@@ -26,6 +29,7 @@ tessera-connector.workspace = true
 tessera-encode = { path = "../tessera-encode" }
 tessera-rangeproxy = { path = "../tessera-rangeproxy" }
 tessera-packager = { path = "../tessera-packager" }
+tessera-telemetry = { path = "../tessera-telemetry" }
 bytes.workspace = true
 futures.workspace = true
 sha2.workspace = true

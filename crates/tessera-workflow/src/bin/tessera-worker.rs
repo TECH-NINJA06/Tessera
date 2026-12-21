@@ -2,6 +2,8 @@
 //!
 //! Reads the same configuration as the API (`TESSERA_DATABASE_URL`,
 //! `TESSERA_MASTER_KEY`, also from `secrets.local.env`), plus `TESSERA_TEMPORAL_URL`.
+//! `TESSERA_REGION` places the worker in a region: it polls that region's queues
+//!
 
 use std::sync::Arc;
 
@@ -42,13 +44,10 @@ fn main() -> anyhow::Result<()> {
         "TESSERA_MASTER_KEY",
         "TESSERA_DATABASE_URL",
         "TESSERA_TEMPORAL_URL",
-        "TESSERA_D3",
-        "TESSERA_D3_REGION",
-        "TESSERA_D3_ENDPOINT",
-        "TESSERA_D3_ACCESS_KEY_ID",
-        "TESSERA_D3_SECRET_ACCESS_KEY",
         "TESSERA_RELAY_URL",
         "TESSERA_RELAY_KEY",
+        "TESSERA_REGION",
+        "TESSERA_REGIONS",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -57,12 +56,13 @@ fn main() -> anyhow::Result<()> {
             unsafe { std::env::set_var(key, v) };
         }
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(
-            tessera_connector::log_filter("info,sqlx=warn"),
-        ))
-        .init();
+    let _telemetry = tessera_telemetry::init(
+        "tessera-worker",
+        tracing_subscriber::EnvFilter::new(tessera_connector::log_filter("info,sqlx=warn")),
+    );
     let args = Args::parse();
+    let regions = tessera_core::region::Regions::from_env().map_err(anyhow::Error::msg)?;
+    let region = regions.local.clone();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -89,9 +89,9 @@ fn main() -> anyhow::Result<()> {
                     std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).unwrap_or_else(|_| "worker".into()),
                     std::process::id()
                 ),
-                d3: tessera_connector::d3::D3::from_env()?,
+                region,
             });
-            tracing::info!(temporal = %args.temporal_url, queue = %args.task_queue, "worker starting");
+            tracing::info!(temporal = %args.temporal_url, queue = %args.task_queue, region = ?deps.region, "worker starting");
             temporal::run_worker(deps, args.temporal_url, &args.namespace, &args.task_queue).await
         })
 }

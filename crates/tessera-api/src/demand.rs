@@ -129,8 +129,19 @@ pub async fn trigger(
         Claim::Claimed(j) => j,
     };
     let rj = RungJob { tenant_id: tenant, asset_id: asset, revision_id: revision, job_id: job.id, chunk_queue: None };
-    if let Err(e) = orchestrator.start_rungs(rj).await {
+    let started = match tessera_workflow::placement::place(&state.db, &state.config.regions, tenant, asset).await {
+        Ok(p) => orchestrator.start_rungs_in(rj, &p).await,
+        Err(e) => Err(e.into()),
+    };
+    if let Err(e) = started {
         tracing::error!(error = %e, job = %job.id, "could not start rung job");
+        if let Some(p) = crate::regions::place_problem(&e) {
+            let mut tx = state.db.tenant_tx(tenant).await?;
+            let err = json!({"code": p.code, "detail": p.detail.clone()});
+            demand::finish_job(&mut tx, tenant, job.id, tessera_core::JobState::Failed, None, Some(&err)).await?;
+            tx.commit().await?;
+            return Err(p);
+        }
         let mut tx = state.db.tenant_tx(tenant).await?;
         let err = json!({"code": "workflow.unavailable", "detail": "the job engine did not accept the job"});
         demand::finish_job(&mut tx, tenant, job.id, tessera_core::JobState::Failed, None, Some(&err)).await?;

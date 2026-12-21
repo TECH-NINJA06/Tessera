@@ -18,11 +18,19 @@
 //!   [`AGENT_OFFLINE`], which the connection classifies as
 //!   [`crate::ConnectorError::AgentOffline`]: the job pauses instead of failing.
 //!
+//! - Write-back ([`AgentClient::write_file`]): an output is sent in chunks into a
+//!   part file on the agent; every answer carries the part's size and the client
+//!   continues from it, so a dropped tunnel or a restarted agent resumes the file.
+//!   The agent checks the whole file's MD5 before renaming it into place.
+//!
 //! The relay is found through `TESSERA_RELAY_URL` and `TESSERA_RELAY_KEY`, or
-//! [`set_relay`] (an embedded relay; tests).
+//! [`set_relay`] (an embedded relay; tests). The offline wait is
+//! `TESSERA_AGENT_OFFLINE_WAIT_S` (default 60 s) or [`set_offline_wait`].
 
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use md5::{Digest, Md5};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -39,6 +47,27 @@ pub const ID_PREFIX: &str = "agent:";
 pub const AGENT_OFFLINE: &str = "agent offline";
 /// How long a call waits for an offline agent to come back before giving up.
 pub const OFFLINE_WAIT: Duration = Duration::from_secs(60);
+/// Write-back chunk per request (under the relay's 32 MiB limit).
+pub const WRITE_CHUNK: usize = 8 << 20;
+
+static OFFLINE_WAIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The offline wait of clients made from now on in this process.
+pub fn set_offline_wait(d: Duration) {
+    OFFLINE_WAIT_MS.store(d.as_millis().max(1) as u64, Ordering::Relaxed);
+}
+
+/// The offline wait: [`set_offline_wait`], `TESSERA_AGENT_OFFLINE_WAIT_S`, or 60 s.
+pub fn offline_wait() -> Duration {
+    match OFFLINE_WAIT_MS.load(Ordering::Relaxed) {
+        0 => std::env::var("TESSERA_AGENT_OFFLINE_WAIT_S")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(OFFLINE_WAIT),
+        ms => Duration::from_millis(ms),
+    }
+}
 /// Header carrying the file version of a read (same as the relay's).
 const VERSION_HEADER: &str = "x-tessera-version";
 
@@ -135,12 +164,39 @@ fn problem(status: u16, body: &str) -> Error {
     let detail = v["detail"].as_str().unwrap_or(body);
     match code {
         "path.not_found" => err(ErrorKind::NotFound, format!("agent: {detail}")),
-        "path.forbidden" => err(ErrorKind::PermissionDenied, format!("agent: {detail}")),
+        "path.forbidden" | "path.read_only" => err(ErrorKind::PermissionDenied, format!("agent: {detail}")),
+        "write.checksum" => err(ErrorKind::Unexpected, format!("agent: {detail}")).set_temporary(),
         "path.invalid" => err(ErrorKind::ConfigInvalid, format!("agent: {detail}")),
         "source.changed" => err(ErrorKind::ConditionNotMatch, format!("agent: the source changed during the read ({detail})")),
         "unsupported" => err(ErrorKind::Unsupported, format!("agent: {detail}")),
         _ => err(ErrorKind::Unexpected, format!("relay: HTTP {status} {code} {detail}")).set_temporary(),
     }
+}
+
+/// What [`AgentClient::write_file`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WriteOutcome {
+    /// Bytes sent to the agent (more than the file's size when chunks were re-sent).
+    pub bytes_sent: u64,
+    /// Chunks continued from a part the agent already held (a resumed write).
+    pub resumed: u32,
+    /// The agent already held the file with this content: nothing was sent.
+    pub skipped: bool,
+}
+
+/// The agent's answer to a write-back chunk.
+#[derive(Debug, Clone, Deserialize)]
+struct PutAnswer {
+    size: u64,
+    done: bool,
+    #[serde(default)]
+    md5: Option<String>,
+}
+
+enum Put {
+    Answer(PutAnswer),
+    /// The tunnel dropped or the agent is offline.
+    Interrupted,
 }
 
 enum Part {
@@ -157,7 +213,7 @@ impl AgentClient {
             base: relay_url.trim_end_matches('/').to_string(),
             key,
             connection,
-            offline_wait: OFFLINE_WAIT,
+            offline_wait: offline_wait(),
             resumes: AtomicU64::new(0),
         }
     }
@@ -276,6 +332,154 @@ impl AgentClient {
             }
         }
         Ok(buf.freeze())
+    }
+
+    /// Is the agent online, and which roots does it export writable?
+    pub async fn writable_roots(&self) -> Result<Option<Vec<String>>, Error> {
+        let s = self.status().await?;
+        if s["online"] != true {
+            return Ok(None);
+        }
+        let roots = s["roots"].as_array().cloned().unwrap_or_default();
+        Ok(Some(roots.iter().filter(|r| r["read_only"] == false).filter_map(|r| r["name"].as_str().map(str::to_string)).collect()))
+    }
+
+    async fn put(&self, path: &str, offset: u64, last: bool, md5: &str, data: Bytes) -> Result<Put, Error> {
+        let url = format!("{}/internal/v1/agents/{}/write", self.base, self.connection);
+        let (offset_s, last_s) = (offset.to_string(), last.to_string());
+        let q = [("path", path), ("offset", offset_s.as_str()), ("last", last_s.as_str()), ("md5", md5)];
+        let resp = match self.http.put(url).bearer_auth(self.key.expose()).query(&q).body(data).send().await {
+            Ok(r) => r,
+            Err(_) => return Ok(Put::Interrupted),
+        };
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap_or_default();
+        match status {
+            200 => serde_json::from_str(&body).map(Put::Answer).map_err(|e| err(ErrorKind::Unexpected, format!("relay: {e}"))),
+            503 => Ok(Put::Interrupted),
+            // The tunnel dropped mid-chunk: the part keeps what arrived.
+            502 if body.contains("agent.tunnel") => Ok(Put::Interrupted),
+            _ => Err(problem(status, &body)),
+        }
+    }
+
+    /// Write `data` to `path` on the agent (write-back of an output), resumably.
+    /// Skips the transfer when the agent already holds the same content.
+    pub async fn write_file(&self, path: &str, data: Bytes) -> Result<WriteOutcome, Error> {
+        if !valid_path(path) {
+            return Err(err(ErrorKind::ConfigInvalid, format!("agent: invalid path {path:?}")));
+        }
+        let md5 = hex::encode(Md5::digest(&data));
+        let mut out = WriteOutcome::default();
+        match self.entry(path).await {
+            Ok(e) if !e.dir && e.md5.as_deref() == Some(md5.as_str()) => {
+                out.skipped = true;
+                return Ok(out);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let len = data.len() as u64;
+        let mut stalled_since: Option<Instant> = None;
+        // Probe: how much of this content's part the agent already holds.
+        let mut pos = None;
+        loop {
+            let at = match pos {
+                Some(p) => p,
+                None => match self.put(path, u64::MAX, false, &md5, Bytes::new()).await? {
+                    Put::Answer(a) => {
+                        if a.size > 0 {
+                            out.resumed += 1;
+                        }
+                        a.size.min(len)
+                    }
+                    Put::Interrupted => {
+                        self.interrupted(&mut stalled_since, false).await?;
+                        continue;
+                    }
+                },
+            };
+            let end = (at + WRITE_CHUNK as u64).min(len);
+            let last = end == len;
+            let chunk = data.slice(at as usize..end as usize);
+            out.bytes_sent += end - at;
+            match self.put(path, at, last, &md5, chunk).await? {
+                Put::Answer(a) if a.done => {
+                    if a.md5.as_deref() != Some(md5.as_str()) {
+                        return Err(err(ErrorKind::Unexpected, format!("agent: wrote MD5 {:?}, expected {md5}", a.md5)));
+                    }
+                    return Ok(out);
+                }
+                Put::Answer(a) => {
+                    if a.size > at {
+                        stalled_since = None;
+                        pos = Some(a.size.min(len));
+                    } else {
+                        // Nothing landed: wait (bounded), then ask where the part stands.
+                        self.interrupted(&mut stalled_since, true).await?;
+                        pos = None;
+                    }
+                }
+                Put::Interrupted => {
+                    self.interrupted(&mut stalled_since, true).await?;
+                    pos = None;
+                }
+            }
+        }
+    }
+
+    /// A dropped tunnel or an offline agent: wait (bounded) for it, then go on.
+    async fn interrupted(&self, stalled_since: &mut Option<Instant>, resume: bool) -> Result<(), Error> {
+        if stalled_since.get_or_insert_with(Instant::now).elapsed() > self.offline_wait {
+            return Err(offline(self.offline_wait));
+        }
+        if resume {
+            self.resumes.fetch_add(1, Ordering::Relaxed);
+            tracing::info!(connection = %self.connection, "agent write interrupted; resuming from the part's size");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.wait_online().await
+    }
+
+    /// Delete a file or folder under a writable root; whether it existed.
+    pub async fn delete(&self, path: &str) -> Result<bool, Error> {
+        if !valid_path(path) {
+            return Err(err(ErrorKind::ConfigInvalid, format!("agent: invalid path {path:?}")));
+        }
+        let url = format!("{}/internal/v1/agents/{}/file", self.base, self.connection);
+        let r = self
+            .http
+            .delete(url)
+            .bearer_auth(self.key.expose())
+            .query(&[("path", path)])
+            .send()
+            .await
+            .map_err(|e| err(ErrorKind::Unexpected, format!("relay: {e}")).set_temporary())?;
+        let status = r.status().as_u16();
+        let body = r.text().await.unwrap_or_default();
+        match status {
+            200 => Ok(serde_json::from_str::<Value>(&body).ok().and_then(|v| v["existed"].as_bool()).unwrap_or(false)),
+            503 => Err(offline(Duration::ZERO)),
+            _ => Err(problem(status, &body)),
+        }
+    }
+
+    /// Every file under a folder, recursively (sizes and relative paths).
+    pub async fn walk(&self, path: &str) -> Result<Vec<RemoteEntry>, Error> {
+        let mut out = vec![];
+        let mut todo = vec![path.trim_end_matches('/').to_string()];
+        while let Some(dir) = todo.pop() {
+            for e in self.list(&dir).await? {
+                if e.dir {
+                    todo.push(e.path);
+                } else {
+                    out.push(e);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
     }
 
     async fn read_part(&self, path: &str, at: u64, want: u64, version: &mut Option<String>, buf: &mut BytesMut) -> Result<Part, Error> {

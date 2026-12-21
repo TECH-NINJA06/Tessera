@@ -106,7 +106,11 @@ pub async fn ensure(
 
     let meta = match conn.stat(path).await {
         Ok(m) => m,
-        Err(e) => return Err(classify(e)),
+        Err(e) => {
+            let e = classify(e);
+            crate::steps::note_pause(deps, tenant, revision, Some(&e)).await;
+            return Err(e);
+        }
     };
     let size = meta.content_length();
     let md5 = meta.content_md5().map(str::to_string);
@@ -144,6 +148,7 @@ pub async fn ensure(
         }
         Err(e) => Err((e, json!({}))),
     };
+    crate::steps::note_pause(deps, tenant, revision, outcome.as_ref().err().map(|(e, _)| e)).await;
     let mut tx = deps.db.tenant_tx(tenant).await.map_err(retry)?;
     let result = match outcome {
         Ok((resumed_parts, got)) => {
@@ -163,7 +168,12 @@ pub async fn ensure(
             if let (Some(d), Some(x)) = (detail.as_object_mut(), extra.as_object()) {
                 d.extend(x.clone());
             }
-            let err = json!({"code": "ingest.failed", "detail": e.to_string()});
+            // A pause (agent offline, quota) is recorded as such: the part log keeps
+            // what was copied and the job resumes from it.
+            let err = match &e {
+                StepError::Paused { code, detail, .. } => json!({"code": code, "detail": detail, "paused": true}),
+                _ => json!({"code": "ingest.failed", "detail": e.to_string()}),
+            };
             jobs::finish(&mut tx, tenant, job.id, JobState::Failed, Some(&detail), Some(&err))
                 .await
                 .map_err(retry)?;
@@ -179,10 +189,11 @@ pub async fn ensure(
 pub(crate) fn classify(e: ConnectorError) -> StepError {
     match &e {
         // EC-S10: paused, not failed; the part log resumes the copy when it returns.
+        // The client already waited `offline_wait` for the agent; look again as often.
         ConnectorError::AgentOffline(_) => StepError::Paused {
             code: "agent.offline".into(),
             detail: "the local agent is offline; the job resumes when it reconnects".into(),
-            retry_after: Duration::from_secs(30),
+            retry_after: tessera_connector::agent::offline_wait().min(Duration::from_secs(30)),
         },
         ConnectorError::DownloadLocked(_) => StepError::Paused {
             code: "storage.download_locked".into(),

@@ -291,8 +291,7 @@ impl Connection {
         self.tier() == Tier::B || self.agent.is_some()
     }
 
-    /// Tier C before write-back (Phase 3 week 28): sources still come through the
-    /// agent, but outputs are written to (and read back from) `store`, D3. Commits
+    /// Tier C: sources come through the agent, but outputs are written to (and read back from) `store`, the customer's streaming bucket. Commits
     /// use `store`'s capabilities; the source's version token strength is kept.
     pub fn with_output_store(&self, store: &Connection) -> Connection {
         let config = ConnectionConfig {
@@ -557,13 +556,14 @@ impl Connection {
             .await
     }
 
-    /// An `agent` connection writes nothing until write-back (Phase 3 week 28); its
-    /// outputs go to D3 ([`Connection::with_output_store`]).
+    /// An `agent` connection's outputs go to D3 ([`Connection::with_output_store`]);
+    /// they reach the customer's folder by write-back after the commit
+    /// ([`crate::agent::AgentClient::write_file`]), never through this path.
     fn writable(&self) -> Result<(), ConnectorError> {
         if self.scheme() == "agent" {
             return Err(ConnectorError::Unsupported(opendal::Error::new(
                 ErrorKind::Unsupported,
-                "agent connections are read-only until write-back; outputs are pinned in D3",
+                "agent connections are written by write-back only; outputs go to the streaming bucket first",
             )));
         }
         Ok(())

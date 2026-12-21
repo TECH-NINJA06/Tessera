@@ -5,7 +5,8 @@
 //! - [`proto`]: the versioned agent-relay protocol (shared with `tessera-relay`).
 //! - [`roots`]: exported folders and path confinement.
 //! - [`tls`]: how the agent trusts the relay (pinned certificate, CA, web PKI).
-//! - [`agent`]: the tunnel: dial, authenticate, serve stat/list/read, reconnect.
+//! - [`agent`]: the tunnel: dial, authenticate, serve stat/list/read and write-back
+//!   (write/delete), reconnect.
 //! - [`config`]: the agent's TOML file.
 
 pub mod agent;
