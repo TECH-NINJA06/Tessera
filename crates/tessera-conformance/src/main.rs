@@ -1,9 +1,4 @@
 //! `tessera-conformance`: run the conformance kit (E8) against configured connections.
-//!
-//! ```text
-//! tessera-conformance --conn local-fs
-//! tessera-conformance --all --out experiments/E8-opendal-fitness/results
-//! ```
 
 use std::path::PathBuf;
 

@@ -65,9 +65,8 @@ pub async fn authenticate(conn: &mut PgConnection, token_sha256: &[u8; 32]) -> R
         .await
 }
 
-/// Agent connections whose health must change, across tenants: offline for longer
-/// than `after_s` seconds and not yet flagged, or back online while flagged.
-/// Returns (tenant, connection, online now).
+/// Agent connections whose health must change, across tenants: offline for longer than `after_s` seconds and not yet
+/// flagged, or back online while flagged. Returns (tenant, connection, online now).
 pub async fn health_due(conn: &mut PgConnection, after_s: f64) -> Result<Vec<(Uuid, Uuid, bool)>, sqlx::Error> {
     sqlx::query_as("SELECT tenant_id, connection_id, online FROM tessera_agent_health_due(make_interval(secs => $1))")
         .bind(after_s)

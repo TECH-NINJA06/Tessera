@@ -1,17 +1,4 @@
 //! Envelope encryption for connection credentials.
-//!
-//! Spec ("Credentials"): secrets are envelope-encrypted with a per-tenant data key
-//! held in a KMS and decrypted only inside the connector process for the duration
-//! of a call.
-//!
-//! - Each tenant has a random 256-bit **data key** (DEK). D0 stores it only
-//!   *wrapped* by a key wrapper, together with the wrapper's id.
-//! - Credentials are sealed with the DEK (AES-256-GCM). The associated data binds
-//!   each ciphertext to its tenant and connection, so a ciphertext copied to
-//!   another row does not decrypt.
-//! - [`KeyWrapper::Local`] wraps DEKs with a master key from the environment
-//!   (development and single-node installs). A KMS wrapper (AWS KMS) slots in as
-//!   another variant: wrapped DEKs record which wrapper made them.
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
@@ -47,6 +34,16 @@ impl DataKey {
     pub fn generate() -> Self {
         let mut k = Zeroizing::new([0u8; 32]);
         rand::rng().fill_bytes(k.as_mut());
+        DataKey(k)
+    }
+
+    /// A key derived from a high-entropy secret: SHA-256(`label` || `secret`). For keys both sides compute from a
+    /// token (a worker's grant key), never from a password.
+    pub fn derive(label: &str, secret: &[u8]) -> Self {
+        use sha2::Digest;
+        let d = sha2::Sha256::new().chain_update(label.as_bytes()).chain_update(secret).finalize();
+        let mut k = Zeroizing::new([0u8; 32]);
+        k.copy_from_slice(&d);
         DataKey(k)
     }
 
@@ -92,24 +89,87 @@ impl std::fmt::Debug for MasterKey {
     }
 }
 
+/// Versioned local master keys: every key unwraps, the active one wraps.
+#[derive(Debug, Clone)]
+pub struct Keyring {
+    active: String,
+    keys: Vec<(String, MasterKey)>,
+}
+
+impl Keyring {
+    /// `keys`: (wrapper id, key). `active` must be one of them.
+    pub fn new(active: &str, keys: Vec<(String, MasterKey)>) -> Result<Self, VaultError> {
+        if !keys.iter().any(|(id, _)| id == active) {
+            return Err(VaultError::UnknownWrapper(active.to_string()));
+        }
+        Ok(Keyring { active: active.to_string(), keys })
+    }
+
+    /// From the environment's shape: the original key (`TESSERA_MASTER_KEY`, id `local-v1`, optional once retired),
+    /// `TESSERA_MASTER_KEYS` (`<kid>=<base64>,...`, ids `local:<kid>`) and `TESSERA_MASTER_KEY_ID` (the active key…
+    pub fn parse(original: Option<&str>, more: Option<&str>, active: Option<&str>) -> Result<Self, VaultError> {
+        let mut keys = vec![];
+        if let Some(k) = original.filter(|k| !k.trim().is_empty()) {
+            keys.push((LOCAL_WRAPPER_ID.to_string(), MasterKey::from_base64(k)?));
+        }
+        for part in more.unwrap_or_default().split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (kid, k) = part.split_once('=').ok_or(VaultError::BadMasterKey)?;
+            let kid = kid.trim();
+            if kid.is_empty() || kid.len() > 32 || !kid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return Err(VaultError::BadMasterKey);
+            }
+            keys.push((format!("local:{kid}"), MasterKey::from_base64(k)?));
+        }
+        let active = match active.map(str::trim).filter(|a| !a.is_empty()) {
+            Some(a) if a == LOCAL_WRAPPER_ID || a.starts_with("local:") => a.to_string(),
+            Some(a) => format!("local:{a}"),
+            None => keys.last().map(|(id, _)| id.clone()).ok_or(VaultError::BadMasterKey)?,
+        };
+        Keyring::new(&active, keys)
+    }
+
+    fn get(&self, id: &str) -> Option<&MasterKey> {
+        self.keys.iter().find(|(k, _)| k == id).map(|(_, m)| m)
+    }
+
+    /// Wrapper ids this ring can unwrap.
+    pub fn ids(&self) -> Vec<&str> {
+        self.keys.iter().map(|(k, _)| k.as_str()).collect()
+    }
+}
+
 /// Wraps and unwraps tenant data keys.
 #[derive(Debug, Clone)]
 pub enum KeyWrapper {
     Local(MasterKey),
+    /// Several master keys during a rotation.
+    Keyring(Keyring),
 }
 
 impl KeyWrapper {
-    /// Stored next to every wrapped DEK.
-    pub fn id(&self) -> &'static str {
+    /// Stored next to every wrapped DEK: the key that wraps new DEKs.
+    pub fn id(&self) -> &str {
         match self {
             KeyWrapper::Local(_) => LOCAL_WRAPPER_ID,
+            KeyWrapper::Keyring(r) => &r.active,
         }
     }
 
-    pub async fn wrap(&self, tenant: Uuid, dek: &DataKey) -> Result<Vec<u8>, VaultError> {
+    fn key(&self, id: &str) -> Option<&MasterKey> {
         match self {
-            KeyWrapper::Local(mk) => Ok(seal(&mk.0, &dek_aad(tenant), dek.0.as_ref())),
+            KeyWrapper::Local(mk) => (id == LOCAL_WRAPPER_ID).then_some(mk),
+            KeyWrapper::Keyring(r) => r.get(id),
         }
+    }
+
+    /// Whether a DEK wrapped by `wrapper_id` is already under the active key.
+    pub fn is_current(&self, wrapper_id: &str) -> bool {
+        wrapper_id == self.id()
+    }
+
+    pub async fn wrap(&self, tenant: Uuid, dek: &DataKey) -> Result<Vec<u8>, VaultError> {
+        let mk = self.key(self.id()).ok_or_else(|| VaultError::UnknownWrapper(self.id().to_string()))?;
+        Ok(seal(&mk.0, &dek_aad(tenant), dek.0.as_ref()))
     }
 
     pub async fn unwrap(
@@ -118,19 +178,32 @@ impl KeyWrapper {
         tenant: Uuid,
         wrapped: &[u8],
     ) -> Result<DataKey, VaultError> {
-        if wrapper_id != self.id() {
-            return Err(VaultError::UnknownWrapper(wrapper_id.to_string()));
+        let mk = self.key(wrapper_id).ok_or_else(|| VaultError::UnknownWrapper(wrapper_id.to_string()))?;
+        let plain = open(&mk.0, &dek_aad(tenant), wrapped)?;
+        let arr: [u8; 32] = plain
+            .as_slice()
+            .try_into()
+            .map_err(|_| VaultError::Malformed)?;
+        Ok(DataKey(Zeroizing::new(arr)))
+    }
+
+    /// The process's master keys: `TESSERA_MASTER_KEY` alone (the usual case), or a [`Keyring`] when
+    /// `TESSERA_MASTER_KEYS` is set. `None`: no master key at all (a grant-only worker).
+    pub fn from_env() -> Result<Option<KeyWrapper>, VaultError> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        let (original, more, active) = (var("TESSERA_MASTER_KEY"), var("TESSERA_MASTER_KEYS"), var("TESSERA_MASTER_KEY_ID"));
+        match (original, more) {
+            (None, None) => Ok(None),
+            (Some(k), None) if active.as_deref().is_none_or(|a| a == LOCAL_WRAPPER_ID) => Ok(Some(KeyWrapper::Local(MasterKey::from_base64(&k)?))),
+            (o, m) => Ok(Some(KeyWrapper::Keyring(Keyring::parse(o.as_deref(), m.as_deref(), active.as_deref())?))),
         }
-        match self {
-            KeyWrapper::Local(mk) => {
-                let plain = open(&mk.0, &dek_aad(tenant), wrapped)?;
-                let arr: [u8; 32] = plain
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| VaultError::Malformed)?;
-                Ok(DataKey(Zeroizing::new(arr)))
-            }
-        }
+    }
+
+    /// Rewrap a DEK under the active key: (new wrapper id, wrapped DEK). The DEK
+    /// itself is unchanged, so nothing sealed with it needs touching.
+    pub async fn rewrap(&self, wrapper_id: &str, tenant: Uuid, wrapped: &[u8]) -> Result<(String, Vec<u8>), VaultError> {
+        let dek = self.unwrap(wrapper_id, tenant, wrapped).await?;
+        Ok((self.id().to_string(), self.wrap(tenant, &dek).await?))
     }
 }
 
@@ -227,6 +300,30 @@ mod tests {
         ));
         // Another master key cannot unwrap it.
         assert!(block_on(wrapper().unwrap(LOCAL_WRAPPER_ID, t1, &wrapped)).is_err());
+    }
+
+    #[test]
+    fn keyring_rotation_keeps_old_dek_readable_until_rewrapped() {
+        let (k1, k2) = (MasterKey::generate_base64(), MasterKey::generate_base64());
+        let t = Uuid::now_v7();
+        let dek = DataKey::generate();
+        let old = KeyWrapper::Local(MasterKey::from_base64(&k1).unwrap());
+        let wrapped = block_on(old.wrap(t, &dek)).unwrap();
+        // Rotation: k2 is active, k1 still unwraps.
+        let ring = KeyWrapper::Keyring(Keyring::parse(Some(&k1), Some(&format!("k2={k2}")), Some("k2")).unwrap());
+        assert_eq!(ring.id(), "local:k2");
+        assert!(!ring.is_current(LOCAL_WRAPPER_ID));
+        assert_eq!(block_on(ring.unwrap(LOCAL_WRAPPER_ID, t, &wrapped)).unwrap().0.as_ref(), dek.0.as_ref());
+        let (id, rewrapped) = block_on(ring.rewrap(LOCAL_WRAPPER_ID, t, &wrapped)).unwrap();
+        assert_eq!(id, "local:k2");
+        // After the rewrap the old key can be retired.
+        let retired = KeyWrapper::Keyring(Keyring::parse(None, Some(&format!("k2={k2}")), None).unwrap());
+        assert_eq!(block_on(retired.unwrap(&id, t, &rewrapped)).unwrap().0.as_ref(), dek.0.as_ref());
+        assert!(matches!(block_on(retired.unwrap(LOCAL_WRAPPER_ID, t, &wrapped)), Err(VaultError::UnknownWrapper(_))));
+        // The old process (k1 only) cannot read what k2 wrapped.
+        assert!(block_on(old.unwrap(&id, t, &rewrapped)).is_err());
+        assert!(Keyring::parse(Some(&k1), None, Some("nope")).is_err());
+        assert!(Keyring::parse(None, Some("bad kid!=x"), None).is_err());
     }
 
     #[test]

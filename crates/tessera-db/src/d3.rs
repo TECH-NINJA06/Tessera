@@ -1,7 +1,5 @@
-//! The streaming copies of Tier B/C revisions in the customer's bucket (Phase 3 week
-//! 28; spec: "D3 complete: retention rules, ... Tier C offline serving, eviction
-//! metrics"). One row per revision: its bytes and objects as of the last commit, last
-//! playback, and eviction.
+//! The streaming copies of Tier B/C revisions in the customer's bucket (Phase 3 week 28; spec: "D3 complete:
+//! retention rules, ... Tier C offline serving, eviction metrics").
 
 use sqlx::{FromRow, PgConnection};
 use time::OffsetDateTime;

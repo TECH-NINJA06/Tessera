@@ -1,21 +1,4 @@
 //! Google Drive sources addressed by file id (spec: "Google Drive policy").
-//!
-//! With the `drive.file` scope and the Google Picker, Tessera knows a source by the
-//! id the user picked, not by a path, so source reads go straight to the Drive API
-//! (`files.get`, and `alt=media` with a `Range` header, which Drive bills in its
-//! cheaper bucket). Outputs still go through OpenDAL's `gdrive` service, by path,
-//! under the connection's folder.
-//!
-//! A source path `drive:<file id>` on a `gdrive` connection is served here; every call
-//! still spends from the connection's quota budgets and goes through its retry
-//! policy ([`crate::Connection`]). Errors come back as `opendal::Error`s of the kind
-//! the connection already classifies:
-//! - 404: not found; 401: the access token is renewed once, then permission denied;
-//! - a refresh refused with `invalid_grant`: permission denied, message
-//!   `invalid_grant` (the token health job looks for it);
-//! - 403 `downloadQuotaExceeded`: the file is locked for 24 h (`download locked`);
-//! - 403 `rateLimitExceeded` / `userRateLimitExceeded` and 429: rate limited;
-//! - 5xx and timeouts (including a read that stalls for 30 s, AM-6): temporary.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

@@ -1,8 +1,38 @@
-# Scrape every shield node's /_metrics; the cluster key is sent as a bearer token.
-# Put the key (TESSERA_SHIELD_KEY) in the file named below, readable only by Prometheus.
+# Prometheus for Tessera (Phase 3 week 35: "SLO dashboards, on-call, runbooks, status page").
+global:
+  scrape_interval: 15s
+  evaluation_interval: 30s
+  external_labels:
+    # Alert annotations link to <tessera_url>/docs/runbooks/<id>: the API's public URL.
+    tessera_url: https://api.tessera.example
+
+rule_files:
+  - rules/tessera-slo.yml
+  - rules/tessera-alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
 scrape_configs:
+  - job_name: tessera-api
+    metrics_path: /_metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/tessera-metrics.key
+    static_configs:
+      - targets: ["api-0:8080", "api-1:8080"]
+
+  - job_name: tessera-worker
+    metrics_path: /_metrics
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/tessera-metrics.key
+    static_configs:
+      - targets: ["worker-0:9464", "worker-1:9464"]
+
   - job_name: tessera-shield
-    scrape_interval: 15s
     metrics_path: /_metrics
     authorization:
       type: Bearer

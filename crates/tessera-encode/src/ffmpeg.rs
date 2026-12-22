@@ -1,9 +1,4 @@
 //! ffmpeg/x264 command for one chunk (spec: "Single decode, many outputs").
-//!
-//! One ffmpeg process decodes the chunk's frames once and encodes every rung.
-//! Keyframes are forced where `(global frame) % gop == 0`, so all rungs and all
-//! chunks share one GOP grid (closed GOPs, aligned for ABR switching) no matter
-//! where an encode starts, including warm-up starts.
 
 use serde::Serialize;
 
@@ -75,9 +70,7 @@ pub fn chunk_encode_args(
     a.extend(seek_args(start_frame, fps));
     a.extend([s("-i"), s(input)]);
 
-    // Output timestamps start at 0. An input seek otherwise leaves the first frame at
-    // a fraction of a frame past 0 (rounded up to a whole frame by the muxer), which
-    // shifts every later frame-accurate seek into the chunk by one frame (E1 finding).
+    // Output timestamps start at 0.
     let n = outputs.len();
     let mut graph = if n == 1 {
         String::from("[0:v]setpts=PTS-STARTPTS[s0];")

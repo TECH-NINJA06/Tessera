@@ -1,24 +1,5 @@
-//! The agent's configuration file (TOML). Every setting can also come from the
-//! command line or the environment (see `tessera-agent --help`); those win.
-//!
-//! ```toml
-//! relay = "relay.eu-west.tessera.example:4433"
-//! # Trust: pin the relay's certificate, or name a CA file; default: public CAs.
-//! pin_sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
-//! # The enrollment token from POST /v1/connections (or token = "tsa_...").
-//! token_file = "/etc/tessera-agent/token"
-//!
-//! [[root]]
-//! name = "media"
-//! path = "/volume1/video"
-//! read_only = true
-//!
-//! # Finished renditions are written back here (the connection's `root`).
-//! [[root]]
-//! name = "tessera"
-//! path = "/volume1/tessera"
-//! read_only = false
-//! ```
+//! The agent's configuration file (TOML). Every setting can also come from the command line or the environment (see
+//! `tessera-agent --help`); those win.
 
 use std::path::{Path, PathBuf};
 

@@ -1,31 +1,5 @@
-//! Tier C sources through the local agent (spec: "Local agent (Tier C)": "resumable
-//! streaming ingest"; EC-S10: "Local agent offline mid-ingest: job paused, not
-//! failed; resumes from the last verified chunk when the agent returns").
-//!
-//! A source on an `agent` connection is addressed `agent:<root>/<path>` and read
-//! through the relay's internal HTTP API (`tessera-relay`), which forwards each
-//! request into the agent's outbound tunnel. Every call still spends from the
-//! connection's budgets and goes through its retry policy ([`crate::Connection`]).
-//!
-//! - `stat` asks the agent for the file's MD5 too (hashed on the customer's machine,
-//!   cached per version), so the D1 copy is verified end to end like a Drive copy.
-//! - `read_range` is resumable: bytes are kept as they arrive; if the tunnel drops,
-//!   the client waits (bounded by [`AgentClient::offline_wait`]) for the agent to
-//!   reconnect and asks for the rest from the last byte it holds, pinned to the
-//!   file version of the first response (a file rewritten meanwhile is refused, not
-//!   spliced).
-//! - An agent that stays away longer fails the call with a message containing
-//!   [`AGENT_OFFLINE`], which the connection classifies as
-//!   [`crate::ConnectorError::AgentOffline`]: the job pauses instead of failing.
-//!
-//! - Write-back ([`AgentClient::write_file`]): an output is sent in chunks into a
-//!   part file on the agent; every answer carries the part's size and the client
-//!   continues from it, so a dropped tunnel or a restarted agent resumes the file.
-//!   The agent checks the whole file's MD5 before renaming it into place.
-//!
-//! The relay is found through `TESSERA_RELAY_URL` and `TESSERA_RELAY_KEY`, or
-//! [`set_relay`] (an embedded relay; tests). The offline wait is
-//! `TESSERA_AGENT_OFFLINE_WAIT_S` (default 60 s) or [`set_offline_wait`].
+//! Tier C sources through the local agent (spec: "Local agent (Tier C)": "resumable streaming ingest"; EC-S10: "Local
+//! agent offline mid-ingest: job paused, not failed; resumes from the last verified chunk when the agent returns").
 
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};

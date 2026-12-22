@@ -1,10 +1,4 @@
-//! Default ladder (spec: "Default ladder (H.264, AAC)"). Bitrates are caps for
-//! capped-CRF encoding.
-//!
-//! The opt-in AV1 ladder (spec: "An AV1 (SVT-AV1) ladder is opt-in for tenants with
-//! mostly modern devices; the player falls back to H.264") mirrors the H.264 rungs
-//! as `av1_<rung>` (`av1_720p`) at [`AV1_CAP_PERCENT`] of the H.264 cap. H.264 stays
-//! the fallback: an AV1 rung never replaces its H.264 twin.
+//! Default ladder (spec: "Default ladder (H.264, AAC)"). Bitrates are caps for capped-CRF encoding.
 
 use serde::{Deserialize, Serialize};
 
@@ -117,9 +111,8 @@ fn even(x: f64) -> u32 {
     (v + 1) & !1 // round odd values up to even
 }
 
-/// Output size for `rung` from a `src_w`×`src_h` source: fit inside the rung's box,
-/// keep aspect ratio, even dimensions. `None` if that would upscale (spec: "Rungs
-/// never exceed the source resolution").
+/// Output size for `rung` from a `src_w`×`src_h` source: fit inside the rung's box, keep aspect ratio, even
+/// dimensions. `None` if that would upscale (spec: "Rungs never exceed the source resolution").
 pub fn output_size(rung: &Rung, src_w: u32, src_h: u32) -> Option<(u32, u32)> {
     let s = f64::min(
         rung.width as f64 / src_w as f64,

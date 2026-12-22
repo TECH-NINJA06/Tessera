@@ -1,6 +1,5 @@
-//! A small ClickHouse client over its HTTP interface (port 8123): DDL, batched
-//! `JSONEachRow` inserts and parameterized `JSONEachRow` queries. Values never go
-//! into SQL text: queries use `{name:Type}` placeholders bound as `param_name`.
+//! A small ClickHouse client over its HTTP interface (port 8123): DDL, batched `JSONEachRow` inserts and
+//! parameterized `JSONEachRow` queries.
 
 use std::time::Duration;
 
@@ -170,10 +169,8 @@ impl ClickHouse {
             .collect()
     }
 
-    /// A `SELECT` (without a FORMAT clause) streamed in `format` (`JSONEachRow`,
-    /// `CSVWithNames`, `Parquet`, ...) as it is produced, never buffered whole. An
-    /// error before the first byte is returned; one after it ends the stream with an
-    /// error (ClickHouse cannot change the status once it has started sending).
+    /// A `SELECT` (without a FORMAT clause) streamed in `format` (`JSONEachRow`, `CSVWithNames`, `Parquet`, ...) as
+    /// it is produced, never buffered whole. An error before the first byte is returned;
     pub async fn query_stream(
         &self,
         sql: &str,

@@ -1,22 +1,4 @@
 //! `tessera-e6`: Phase 0 experiment E6, "Is the commit protocol crash-safe?"
-//!
-//! Spec method: kill workers at random points across 1,000 jobs. Pass: no reader ever
-//! sees a partial revision.
-//!
-//! - **Worker** (`worker` subcommand, its own process): writes one revision's objects
-//!   (playlists, init segment, media segments, index), then commits with
-//!   `tessera_connector::commit::commit_revision`: verify every object, write the
-//!   sealed `tessera.json` last. It prints its phase before each step.
-//! - **Supervisor** (`run`): launches jobs with bounded concurrency and kills a share
-//!   of them at a uniformly random moment of their run, abruptly (TerminateProcess /
-//!   SIGKILL). A share of jobs is launched twice at once on the same revision, like a
-//!   retried job, to exercise two committers.
-//! - **Readers:** while jobs run, readers keep re-reading every revision. After the
-//!   last job there is one final scan. A revision is committed iff its `tessera.json`
-//!   opens (it parses and matches its seal). For every committed revision, every
-//!   listed object must exist with the listed size and SHA-256. Any failure is a
-//!   **partial read**. Torn commit records (present but not openable) are counted:
-//!   they are what a reader that only checked existence would have wrongly accepted.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;

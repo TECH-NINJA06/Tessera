@@ -23,6 +23,8 @@ tessera-rangeproxy = { path = "../tessera-rangeproxy" }
 tessera-tokens = { path = "../tessera-tokens" }
 tessera-analytics = { path = "../tessera-analytics" }
 tessera-telemetry = { path = "../tessera-telemetry" }
+tessera-metrics = { path = "../tessera-metrics" }
+tessera-backup = { path = "../tessera-backup" }
 rand.workspace = true
 futures.workspace = true
 axum.workspace = true
@@ -48,6 +50,8 @@ argon2 = "0.5"
 
 [dev-dependencies]
 standardwebhooks = "1"
+# Week 35: the deploy/ configs (Prometheus rules, Alertmanager, on-call) are parsed in tests.
+serde_yaml = "0.9"
 tessera-analytics = { path = "../tessera-analytics" }
 tessera-connector.workspace = true
 tracing-subscriber.workspace = true

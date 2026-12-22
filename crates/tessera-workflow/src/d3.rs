@@ -1,47 +1,38 @@
-//! The streaming copy for jobs (Phase 3 week 28): renditions of a drive's or agent's
-//! source are written to the customer's own bucket, its connection's
-//! `streaming_connection_id` ([`store`]). At each commit ([`after_commit`]) the copy is
-//! listed and its size recorded, and a Tier C revision is queued for write-back to the
-//! customer's folder ([`crate::writeback`]).
+//! The streaming copy for jobs (Phase 3 week 28): renditions of a drive's or agent's source are written to the
+//! customer's own bucket, its connection's `streaming_connection_id` ([`store`]).
 
 use std::sync::Arc;
 
 use tessera_connector::d3::D3;
 use tessera_connector::opendal::{EntryMode, ErrorKind};
-use tessera_connector::provider::{self, SealedConnection};
 use tessera_connector::{Connection, ConnectorError};
 use tessera_core::ConnectionState;
-use tessera_core::vault::DataKey;
 use tessera_db::connections::{self, ConnectionRow};
-use tessera_db::{Tx, sqlx, tenants};
+use tessera_db::{Tx, tenants};
+
+use crate::grants::{CredentialSource, OpenFailure};
 
 use crate::steps::{Deps, Loaded, StepError, retry};
 
-/// The streaming bucket of `source` (a drive or an agent), opened. `Ok(Err(why))`: the
-/// customer has to connect one, or fix it.
-pub async fn store(tx: &mut Tx, dek: &DataKey, source: &ConnectionRow) -> Result<Result<D3, String>, sqlx::Error> {
+/// The streaming bucket of `source` (a drive or an agent), opened for work on `revision`. `Ok(Err(why))`: the
+/// customer has to connect one, or fix it; `Err`: retry (database, credential broker).
+pub async fn store(tx: &mut Tx, creds: &CredentialSource, revision: uuid::Uuid, source: &ConnectionRow) -> Result<Result<D3, String>, String> {
+    let sql = |e: tessera_db::sqlx::Error| e.to_string();
     let Some(id) = source.streaming_connection_id else {
         return Ok(Err("this connection has no streaming bucket: set streaming_connection_id to a connection of your own bucket".into()));
     };
-    let row = connections::get(tx, source.tenant_id, id).await?.filter(|c| c.state == ConnectionState::Active.as_str());
+    let row = connections::get(tx, source.tenant_id, id).await.map_err(sql)?.filter(|c| c.state == ConnectionState::Active.as_str());
     let Some(row) = row else {
         return Ok(Err(format!("the streaming bucket (connection {id}) is not active")));
     };
     // Pinned after the bucket was chosen: nothing is written outside the tenant's regions.
-    let allowed = tenants::get(tx, source.tenant_id).await?.map(|t| t.regions_allowed).unwrap_or_default();
+    let allowed = tenants::get(tx, source.tenant_id).await.map_err(sql)?.map(|t| t.regions_allowed).unwrap_or_default();
     if let Some(r) = row.region.as_deref().filter(|r| !tessera_core::region::allows(&allowed, r)) {
         return Ok(Err(format!("the streaming bucket (connection {id}) is homed in {r}, outside the tenant's allowed regions")));
     }
-    let sealed = SealedConnection {
-        id: row.id,
-        tenant_id: row.tenant_id,
-        provider: &row.provider,
-        options: &row.options.0,
-        credentials: row.credentials.as_deref(),
-        capabilities: row.capabilities.as_ref().map(|c| &c.0),
-    };
-    Ok(match provider::open_sealed(&sealed, dek, false) {
-        Ok((c, _)) => Ok(D3::new(Arc::new(c), row.root)),
+    Ok(match creds.open(tx, revision, &row).await {
+        Ok(c) => Ok(D3::new(Arc::new(c), row.root)),
+        Err(OpenFailure::Retry(e)) => return Err(e),
         Err(e) => Err(format!("the streaming bucket (connection {id}) does not open: {e}")),
     })
 }
@@ -94,9 +85,9 @@ pub async fn after_commit(deps: &Deps, l: &Loaded, generation: u64) -> Result<()
     }
     tx.commit().await.map_err(retry)?;
     if agent {
-        let (db, keys) = (deps.db.clone(), deps.keys.clone());
+        let (db, creds) = (deps.db.clone(), deps.creds.clone());
         tokio::spawn(async move {
-            if let Err(e) = crate::writeback::run(&db, &keys, Some(r)).await {
+            if let Err(e) = crate::writeback::run(&db, &creds, Some(r)).await {
                 tracing::warn!(revision = %r, error = %e, "write-back not run; the janitor retries");
             }
         });

@@ -1,13 +1,4 @@
 //! Conformance kit (spec: "What Tessera builds on top of OpenDAL"; Phase 0 E8).
-//!
-//! Runs against one connection and checks what the provider *actually* does, not what
-//! it declares: range semantics, create-only writes under a real two-writer race,
-//! checksum and ETag behavior, version tokens, multipart/append/compose, presign, and
-//! that credentials cannot write outside the Tessera prefix. Providers that fail a
-//! check lose the matching capability (EC-S07).
-//!
-//! Every object the kit writes lives under `<prefix>/<run_id>/` and is deleted at the
-//! end unless `keep` is set.
 
 use std::time::{Duration, Instant};
 
@@ -77,10 +68,8 @@ pub enum KitProfile {
     /// Every check (E8, nightly CI).
     #[default]
     Full,
-    /// The checks a new connection must pass before Tessera uses it (`POST
-    /// /v1/connections`). Skips the slow, quota-heavy ones: 12 MiB multipart,
-    /// append, compose and the 16 MiB throughput run. Their capabilities stay
-    /// declared-but-unverified until a full run.
+    /// The checks a new connection must pass before Tessera uses it (`POST /v1/connections`). Skips the slow,
+    /// quota-heavy ones: 12 MiB multipart, append, compose and the 16 MiB throughput run.
     Connect,
 }
 
@@ -186,9 +175,8 @@ impl<'a> Ctx<'a> {
     }
 }
 
-// Check bodies are written as free functions taking the context so that they can
-// borrow it mutably inside the async block (closures returning futures that borrow
-// their argument are awkward in stable Rust).
+// Check bodies are written as free functions taking the context so that they can borrow it mutably inside the async
+// block (closures returning futures that borrow their argument are awkward in stable Rust).
 macro_rules! check {
     // A check that only runs in the full profile.
     ($ctx:expr, full: $id:literal, $title:literal, $body:ident) => {{
@@ -865,9 +853,7 @@ async fn multipart(ctx: &mut Ctx<'_>) -> anyhow::Result<CheckOut> {
         .max(5 * 1024 * 1024);
     let data = ctx.random(12 * 1024 * 1024);
     let p = ctx.path("multipart.bin");
-    // Slow links see dropped connections mid-part (S3 from the dev box: os error
-    // 10054). This checks the capability, so retry a temporary failure up to 3 times,
-    // and record it: Tessera's streaming writer must retry individual parts.
+    // Slow links see dropped connections mid-part (S3 from the dev box: os error 10054).
     let mut attempts = 0;
     let mut last_err = None;
     let mut meta = None;
@@ -919,9 +905,8 @@ async fn multipart(ctx: &mut Ctx<'_>) -> anyhow::Result<CheckOut> {
     let etag = stat.etag().map(str::to_string);
     let composite = etag.as_deref().map(|e| e.trim_matches('"').contains('-'));
     ctx.caps.checksums.full_object_for_multipart = composite.map(|c| !c);
-    // Large sources arrive as multipart objects. If such an object carries no
-    // version, ETag or MD5, change detection for big sources falls back to mtime
-    // (or nothing).
+    // Large sources arrive as multipart objects. If such an object carries no version, ETag or MD5, change detection
+    // for big sources falls back to mtime (or nothing).
     let has_token = stat.version().is_some() || etag.is_some() || stat.content_md5().is_some();
     if !has_token {
         ctx.gaps.push(

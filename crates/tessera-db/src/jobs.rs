@@ -1,6 +1,4 @@
-//! Jobs: one row per step of a revision's job graph (the dashboard's "job timeline
-//! per asset"). Ids are deterministic per (revision, kind, index), so a retried
-//! step updates its own row and counts the attempt instead of adding a row.
+//! Jobs: one row per step of a revision's job graph (the dashboard's "job timeline per asset").
 
 use serde_json::Value;
 use sqlx::types::Json;

@@ -1,16 +1,5 @@
-//! Regions (spec: "Workers and shields: per region, placed next to the major
-//! object-store regions (us-east, eu-west, ap-south first) to keep origin reads
-//! in-region"; Compliance: "Region pinning: a tenant can restrict workers, shields
-//! and D3 to chosen regions; jobs never leave them"; Phase 3 week 30).
-//!
-//! A Tessera region (`ap-south`) serves one or more cloud/bucket regions
-//! (`ap-south-1`). Every node (API, worker, shield, D3 store) knows the region it
-//! runs in. A connection's home region follows its bucket's region; its jobs run
-//! there, and a pinned tenant's jobs and cache only ever run in its allowed regions.
-//!
-//! Configuration: `TESSERA_REGIONS=ap-south=ap-south-1,ap-southeast-1;us-east=us-east-1`
-//! and `TESSERA_REGION=<this node's region>`. Both unset: a single unnamed region and
-//! no pinning to enforce (development, Phases 0-2).
+//! Regions (spec: "Workers and shields: per region, placed next to the major object-store regions (us-east, eu-west,
+//! ap-south first) to keep origin reads in-region";
 
 use serde::Serialize;
 
@@ -85,9 +74,8 @@ impl Regions {
         self.list.iter().any(|r| r.id == id)
     }
 
-    /// The region a bucket in `bucket_region` belongs to: the region serving it (or
-    /// named like it), else this node's region, else the first configured one.
-    /// `None` when no regions are configured.
+    /// The region a bucket in `bucket_region` belongs to: the region serving it (or named like it), else this node's
+    /// region, else the first configured one. `None` when no regions are configured.
     pub fn home_for(&self, bucket_region: Option<&str>) -> Option<String> {
         let b = bucket_region.map(str::trim).filter(|b| !b.is_empty());
         b.and_then(|b| self.list.iter().find(|r| r.id == b || r.serves.iter().any(|s| s == b)))
@@ -98,9 +86,8 @@ impl Regions {
 }
 
 impl Regions {
-    /// A connection's home region: the one stored when it was created, else (created
-    /// before regions were configured) from its bucket region. `None` when no
-    /// regions are configured.
+    /// A connection's home region: the one stored when it was created, else (created before regions were configured)
+    /// from its bucket region. `None` when no regions are configured.
     pub fn resolve(&self, stored: Option<&str>, bucket_region: Option<&str>) -> Option<String> {
         if self.is_empty() {
             return None;

@@ -1,23 +1,4 @@
 //! Exported roots and path confinement.
-//!
-//! The relay names files as `<root name>/<relative path>`. Every request is resolved
-//! here before any file is opened:
-//! - the relative path is split on `/` and each segment checked: no empty, `.` or
-//!   `..` segments, no `\`, `:` (Windows drive letters and alternate data streams) or
-//!   NUL, so the path cannot leave the root lexically;
-//! - the joined path is then canonicalized (symlinks resolved) and must still lie
-//!   inside the root's canonical directory, so a symlink cannot lead out of it;
-//! - a file is opened by that canonical path and the *opened handle's* own path is
-//!   checked again ([`handle_path`]), which closes the race where a folder is swapped
-//!   for a symlink between the check and the open.
-//!
-//! Writes (write-back, protocol 1.1) go only to roots exported with
-//! `read_only = false`. Missing folders are created one at a time, refusing any
-//! existing component that is a symlink; a file is assembled in a hidden part file
-//! next to its target and renamed over it once complete and checksummed, so the
-//! target is either the old file or the whole new one.
-//!
-//! Nothing outside the exported roots is ever stat'ed, listed, read or written.
 
 use std::collections::HashMap;
 use std::io::{Read, SeekFrom};
@@ -306,9 +287,8 @@ impl Roots {
         Ok((canonical, name.to_string()))
     }
 
-    /// Open the part file of a write at `offset`. A part shorter than `offset` is
-    /// left alone and its size returned ([`PartOpen::Behind`]): the writer resumes
-    /// from there. Otherwise the part is cut at `offset` and positioned there.
+    /// Open the part file of a write at `offset`. A part shorter than `offset` is left alone and its size returned
+    /// ([`PartOpen::Behind`]): the writer resumes from there.
     pub fn open_write(&self, path: &str, offset: u64, md5: Option<&str>) -> Result<PartOpen, PathError> {
         use std::io::Seek;
         if md5.is_some_and(|m| m.len() != 32 || !m.bytes().all(|b| b.is_ascii_hexdigit())) {
@@ -590,9 +570,8 @@ mod tests {
         }
     }
 
-    /// Write-back is atomic (the target appears only whole), resumable from the
-    /// part's size (also across an agent restart: the part is on disk), checksummed,
-    /// and confined to writable roots.
+    /// Write-back is atomic (the target appears only whole), resumable from the part's size (also across an agent
+    /// restart: the part is on disk), checksummed, and confined to writable roots.
     #[test]
     fn writes_are_atomic_resumable_and_checksummed() {
         let (d, r) = writable();

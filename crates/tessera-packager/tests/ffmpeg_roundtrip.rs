@@ -1,6 +1,5 @@
-//! Cut real ffmpeg output: two chunks with warm-up and warm-down, stitched back,
-//! must decode to exactly the source frame count with continuous timestamps.
-//! Skipped when ffmpeg is not installed.
+//! Cut real ffmpeg output: two chunks with warm-up and warm-down, stitched back, must decode to exactly the source
+//! frame count with continuous timestamps. Skipped when ffmpeg is not installed.
 
 use std::path::Path;
 use std::process::Command;
@@ -113,9 +112,8 @@ fn chunks_with_warm_frames_stitch_exactly() {
         .lines()
         .filter_map(|l| l.trim().trim_end_matches(',').parse().ok())
         .collect();
-    // ffmpeg's demuxer shifts every timestamp by the largest negative composition
-    // offset (B-frame delay, here 2 frames); players apply PTS = DTS + CTO directly.
-    // What matters: one constant offset, then the exact global frame grid.
+    // ffmpeg's demuxer shifts every timestamp by the largest negative composition offset (B-frame delay, here 2
+    // frames); players apply PTS = DTS + CTO directly.
     assert_eq!(pts.len(), 300);
     let shift = pts[0];
     assert!(shift % fd == 0 && shift <= 3 * fd, "shift {shift}");

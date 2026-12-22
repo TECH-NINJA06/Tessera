@@ -1,11 +1,4 @@
 // Tessera server SDK for TypeScript / JavaScript (Node 18+, Deno, Bun).
-//
-// - `new Tessera({ apiKey })`: the REST API (connections, assets, playback IDs,
-//   signing keys, watch folders, webhook endpoints, usage and views).
-// - `signViewerToken(...)`: viewer tokens for signed playback IDs (Ed25519 JWS).
-// - `verifyWebhook(...)`: Standard Webhooks signature check for incoming events.
-//
-// No dependencies: global `fetch` and `node:crypto`.
 
 import { createHmac, createPrivateKey, randomUUID, sign as edSign, timingSafeEqual } from "node:crypto";
 

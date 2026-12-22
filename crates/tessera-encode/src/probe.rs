@@ -1,17 +1,5 @@
-//! Source probing (spec: "Pipeline", step 1: "ffprobe through the range proxy;
-//! reject unsupported or corrupt inputs early (EC-M01 to EC-M06)").
-//!
-//! [`run_ffprobe`] runs ffprobe against a URL (the worker's loopback range proxy)
-//! and [`analyze`] turns its JSON into [`MediaInfo`] or a [`Rejection`] with a stable
-//! reason code. `analyze` is pure, so every edge case is unit-tested from JSON.
-//!
-//! What the probe records for later steps:
-//! - EC-M02 variable frame rate: `vfr_suspected` (avg vs nominal rate);
-//! - EC-M03 rotation: `rotation` (clockwise degrees) and display dimensions;
-//! - EC-M04 HDR: `hdr` (PQ or HLG transfer);
-//! - EC-M05 audio-only / video-only: `kind`;
-//! - EC-M07 multiple audio tracks and EC-M08 captions: every audio and subtitle
-//!   stream, plus `closed_captions` on the video stream.
+//! Source probing (spec: "Pipeline", step 1: "ffprobe through the range proxy; reject unsupported or corrupt inputs
+//! early (EC-M01 to EC-M06)").
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -22,9 +10,8 @@ use serde_json::Value;
 /// Largest frame dimension accepted (8K).
 pub const MAX_DIMENSION: u32 = 8192;
 
-/// Demuxers ffprobe/ffmpeg may use on customer media. Playlist and indirection
-/// formats (hls, dash, concat, sdp...) are left out: a "video" that is really a
-/// playlist would otherwise make the worker fetch arbitrary URLs.
+/// Demuxers ffprobe/ffmpeg may use on customer media. Playlist and indirection formats (hls, dash, concat, sdp...)
+/// are left out: a "video" that is really a playlist would otherwise make the worker fetch arbitrary URLs.
 pub const DEMUXER_WHITELIST: &str = "mov,matroska,mxf,mpegts,mpeg,mpegvideo,avi,flv,asf,ogg,wav,w64,aiff,caf,mp3,aac,ac3,eac3,flac,amr,dv,gxf,lxf,wtv,nut,ivf,h264,hevc,m4v,gif,image2,png_pipe,jpeg_pipe,webp_pipe,bmp_pipe,tiff_pipe";
 
 /// Input protocols: the loopback range proxy (http over tcp) and local files.
@@ -129,10 +116,6 @@ pub async fn run_ffprobe(
 }
 
 /// EC-M08: whether the video stream carries CEA-608/708 captions (A53 side data).
-/// ffprobe reports `closed_captions` only when it decoded frames while probing,
-/// which it skips for MP4, so this decodes the first `seconds` of video and looks
-/// for caption side data. Broadcast captions ride on every frame (null pairs
-/// between captions), so a few seconds suffice.
 pub async fn has_closed_captions(cmd: &ProbeCommand, input: &str, demuxer: &str, seconds: u32) -> bool {
     let mut a: Vec<String> = ["-v", "error", "-hide_banner", "-protocol_whitelist", PROTOCOL_WHITELIST, "-format_whitelist", DEMUXER_WHITELIST]
         .map(String::from)
@@ -400,9 +383,8 @@ pub fn analyze(json: &str) -> Result<MediaInfo, Rejection> {
                     "video stream has no frame rate",
                 ));
             }
-            // r_frame_rate is the lowest rate that represents all timestamps; for
-            // VFR phone footage it is often a timebase-like 90000/1 or differs from
-            // the average by far more than rounding.
+            // r_frame_rate is the lowest rate that represents all timestamps; for VFR phone footage it is often a
+            // timebase-like 90000/1 or differs from the average by far more than rounding.
             let vfr_suspected = fps > 240.0
                 || (fps > 0.0 && avg_fps > 0.0 && ((fps - avg_fps).abs() / fps) > 0.01);
             if vfr_suspected {

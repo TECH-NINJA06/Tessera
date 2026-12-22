@@ -1,20 +1,4 @@
 //! `tessera-e1`: Phase 0 experiment E1, "Do chunk boundaries show quality pops?"
-//!
-//! For every clip and rung: a single-pass encode of the whole clip (the control),
-//! plus chunked encodes (60 s chunks) with each warm-up length. At every chunk
-//! boundary, per-frame VMAF (against the mezzanine, at source resolution) and
-//! per-frame bits are measured over ±`window` seconds.
-//!
-//! Spec pass criterion: no boundary frame more than 3 VMAF points below its
-//! neighbors' mean. Boundary frames are within ±`boundary` s of the boundary;
-//! neighbors are the frames between `near` and `window` s away on both sides. The
-//! single-pass control has the same keyframe at the boundary, so a dip it shares
-//! comes from the content (a cut, a fade), not from chunking. A "chunking-induced"
-//! failure is one the control does not show.
-//!
-//! ```text
-//! cargo run --release -p tessera-encode --bin tessera-e1 -- run
-//! ```
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -162,9 +146,8 @@ async fn probe(path: &Path) -> anyhow::Result<Clip> {
             .and_then(|x| x.parse().ok())
             .unwrap_or(0),
     };
-    // Frame-index chunking and time-based seeking only agree on constant-frame-rate
-    // input. A VFR clip (frame count != duration x fps) silently misaligns the
-    // single-pass control from the chunked encodes (E1: Elephants Dream).
+    // Frame-index chunking and time-based seeking only agree on constant-frame-rate input. A VFR clip (frame count !=
+    // duration x fps) silently misaligns the single-pass control from the chunked encodes (E1: Elephants Dream).
     let dur: f64 = st["duration"]
         .as_str()
         .and_then(|d| d.parse().ok())
@@ -293,9 +276,8 @@ async fn encode_variant(
     try_join_all(jobs).await
 }
 
-/// Keyframes must fall exactly on the global GOP grid (plus the encode's first
-/// frame, which is always an IDR). Otherwise the experiment is not measuring what
-/// production would produce.
+/// Keyframes must fall exactly on the global GOP grid (plus the encode's first frame, which is always an IDR).
+/// Otherwise the experiment is not measuring what production would produce.
 async fn verify_keyframes(
     file: &Path,
     fps: Rational,
@@ -349,14 +331,8 @@ async fn verify_keyframes(
     Ok(())
 }
 
-/// Per-frame VMAF of a window that may span several encodes. `runs` are
-/// (file, local start frame, frames) in playback order; they are stitched into one
-/// continuous stream, exactly as a player would show them, and scored in a single
-/// libvmaf pass against `refr` from frame `ref_start`, at source size.
-///
-/// Scoring each piece separately is wrong: VMAF's motion feature is 0 on the first
-/// frame of a run, which made every chunk's first frame look several to 20+ points
-/// worse than in the single-pass control (E1 finding).
+/// Per-frame VMAF of a window that may span several encodes. `runs` are (file, local start frame, frames) in playback
+/// order;
 async fn window_vmaf(
     runs: &[(PathBuf, u64, u64)],
     refr: &Path,
@@ -380,10 +356,8 @@ async fn window_vmaf(
         }
         a.extend(seek_args_from(ref_start, clip.fps, start_time(refr).await?));
         a.extend([s("-i"), refr.display().to_string()]);
-        // Both sides on a 1/fps timebase with pts = frame number, so libvmaf pairs
-        // frame i with frame i exactly. (concat outputs a 1/1000000 timebase, where
-        // N/24 s truncates; the off-by-a-microsecond pts made libvmaf pair 1 frame in
-        // 3 with the wrong reference.)
+        // Both sides on a 1/fps timebase with pts = frame number, so libvmaf pairs frame i with frame i exactly.
+        // (concat outputs a 1/1000000 timebase, where N/24 s truncates;
         let ts = format!("settb={}/{},setpts=N", clip.fps.den, clip.fps.num);
         let (w, h) = (clip.width, clip.height);
         let mut graph = String::new();
@@ -398,9 +372,8 @@ async fn window_vmaf(
         } else {
             graph.push_str(&format!("{parts}{ts}[d];"));
         }
-        // trim + shortest=1:repeatlast=0: if either side yields fewer than n frames,
-        // the frame count check below fails instead of libvmaf silently comparing
-        // against a repeated frame (which looks like a large quality drop).
+        // trim + shortest=1:repeatlast=0: if either side yields fewer than n frames, the frame count check below fails instead of libvmaf
+        // silently comparing against a repeated frame (which looks like a large quality drop).
         graph.push_str(&format!(
             "[{r}:v]trim=end_frame={n},setsar=1,{ts}[r];\
              [d][r]libvmaf=log_fmt=json:log_path={tmp_name}:n_threads={threads}:shortest=1:repeatlast=0",
@@ -511,12 +484,7 @@ struct WindowStats {
     excess: Option<Excess>,
 }
 
-/// Boundary-localized loss vs the single-pass control. With Δ(f) = single(f) −
-/// variant(f) and `offset` = mean Δ over the neighbor frames (a chunked encode is a
-/// little better or worse everywhere, just from different rate-control history),
-/// these are (Δ − offset) over the boundary frames. This isolates what chunking does
-/// at the boundary, independent of content (the control has the same keyframe there)
-/// and of global offsets.
+/// Boundary-localized loss vs the single-pass control.
 #[derive(Debug, Clone, Serialize)]
 struct Excess {
     mean: f64,

@@ -106,9 +106,8 @@ fn md5_hex(b: &[u8]) -> String {
     hex::encode(Md5::digest(b))
 }
 
-/// The week 27 tunnel: an agent behind "NAT" (it only dials out) serves stat, list
-/// and a resumable read; a tunnel dropped mid-read is resumed from the last byte,
-/// not restarted; nothing outside the root is reachable; the agent never listens.
+/// The week 27 tunnel: an agent behind "NAT" (it only dials out) serves stat, list and a resumable read; a tunnel
+/// dropped mid-read is resumed from the last byte, not restarted; nothing outside the root is reachable;
 #[tokio::test]
 async fn tunnel_serves_confined_files_and_resumes_a_dropped_read() {
     let h = start(Duration::from_secs(1)).await;
@@ -239,11 +238,8 @@ async fn an_agent_that_stays_away_is_agent_offline_not_a_failure() {
     assert_eq!(&conn.read_range("agent:media/clips/a.mp4", 2, 3).await.unwrap()[..], b"234");
 }
 
-/// Week 28 write-back through the whole chain: an output is written in chunks into a
-/// part file on the agent; the tunnel is cut after 5 MiB of a 20 MiB file and the
-/// write resumes from the part's size (not from zero); the file appears only whole
-/// and verified; a second write of the same content is skipped; read-only roots
-/// refuse writes; delete works; a switched-off agent stays off.
+/// Week 28 write-back through the whole chain: an output is written in chunks into a part file on the agent; the
+/// tunnel is cut after 5 MiB of a 20 MiB file and the write resumes from the part's size (not from zero);
 #[tokio::test]
 async fn write_back_resumes_a_dropped_tunnel_and_lands_atomically() {
     use tessera_connector::opendal::ErrorKind;
@@ -301,4 +297,43 @@ async fn write_back_resumes_a_dropped_tunnel_and_lands_atomically() {
     until("the relay to see the agent go", 10, || h.relay.online() == 0).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!((h.relay.online(), agent.sessions()), (0, 2));
+}
+
+/// Week 33: relay key rotation with no failed call. The new key goes live while the
+/// old one is still accepted; once the overlap ends the old key is refused.
+#[tokio::test]
+async fn relay_key_rotation_accepts_the_previous_key_until_removed() {
+    let h = start(Duration::from_secs(5)).await;
+    let http = reqwest::Client::new();
+    let status = |key: &'static str| {
+        let (http, url) = (http.clone(), format!("{}/internal/v1/agents/{}", h.http, h.conn));
+        async move { http.get(url).bearer_auth(key).send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(status(KEY).await, 200);
+    assert_eq!(status("relay-key-NEW-0123456789abcdef012345").await, 401);
+    // Rotation: a relay started with the new key and the old one as previous.
+    let (tls, _) = self_signed();
+    let rotated = Relay::bind(
+        RelayConfig { listen: "127.0.0.1:0".parse().unwrap(), tls, name: "test".into(), heartbeat: Duration::from_secs(5), key: SecretString::new("relay-key-NEW-0123456789abcdef012345") },
+        h.dir.clone(),
+    )
+    .unwrap();
+    rotated.accept_previous_keys(vec![SecretString::new(KEY)]);
+    assert!(rotated.key_accepted(KEY) && rotated.key_accepted("relay-key-NEW-0123456789abcdef012345"));
+    assert!(!rotated.key_accepted("relay-key-0123456789abcdef012345678X") && !rotated.key_accepted(""));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/internal/v1/agents/{}", l.local_addr().unwrap(), h.conn);
+    let router = tessera_relay::http::router(rotated.clone());
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    let call = |key: &'static str| {
+        let (http, url) = (http.clone(), url.clone());
+        async move { http.get(url).bearer_auth(key).send().await.unwrap().status().as_u16() }
+    };
+    // Workers not yet switched keep working; switched ones too.
+    assert_eq!(call(KEY).await, 200);
+    assert_eq!(call("relay-key-NEW-0123456789abcdef012345").await, 200);
+    // The overlap ends.
+    rotated.accept_previous_keys(vec![]);
+    assert_eq!(call(KEY).await, 401);
+    assert_eq!(call("relay-key-NEW-0123456789abcdef012345").await, 200);
 }

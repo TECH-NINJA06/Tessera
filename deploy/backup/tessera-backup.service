@@ -1,0 +1,13 @@
+# Daily D0 base backup, then a verification restore and retention.
+[Unit]
+Description=Tessera D0 base backup, verification and retention
+After=postgresql.service network-online.target
+
+[Service]
+Type=oneshot
+User=postgres
+EnvironmentFile=/etc/tessera/backup.env
+ExecStart=/usr/local/bin/tessera-backup base --scratch /var/lib/tessera-backup
+ExecStart=/usr/local/bin/tessera-backup verify --scratch /var/lib/tessera-backup --check "SELECT count(*) FROM tenants" --check "SELECT max(version) FROM _sqlx_migrations"
+ExecStart=/usr/local/bin/tessera-backup retention --keep-last 7 --keep-days 30 --apply
+StateDirectory=tessera-backup

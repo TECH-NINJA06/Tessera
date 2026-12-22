@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 tessera-core.workspace = true
+tessera-metrics = { path = "../tessera-metrics" }
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
@@ -30,6 +31,9 @@ toml.workspace = true
 futures.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+# OpenDAL's HTTP client (reqwest 0.13): storage requests resolve through egress::PublicResolver.
+reqwest013 = { package = "reqwest", version = "0.13", default-features = false }
+opendal-http-transport-reqwest = { version = "0.59", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1,28 +1,5 @@
-//! Google Drive connect flow (spec: "Google Drive policy": "Default mode,
-//! Tessera-owned client: drive.file scope plus the Google Picker. The user picks
-//! files; no folder watching; no CASA needed").
-//!
-//! 1. `POST /v1/connections/google/authorize {name, root?}` returns Google's consent
-//!    URL for Tessera's client, scope `drive.file`, with PKCE (S256).
-//! 2. Google sends the browser to `GET /oauth/google/callback?code&state`; Tessera
-//!    exchanges the code for a refresh token and creates the `gdrive` connection
-//!    (its conformance check starts at once).
-//! 3. `GET /v1/connections/{id}/picker` gives the browser what the Google Picker needs
-//!    (a short-lived access token, the API key and the project number); each file the
-//!    user picks becomes accessible to Tessera and is registered with
-//!    `POST /v1/assets {connection_id, drive_file_id}`. `/drive/picker` is a page
-//!    that does exactly this.
-//!
-//! **Customer-owned client** (spec: "Watch-folder mode, customer-owned client"): the
-//! authorize call may carry the customer's own `client_id` and `client_secret` (a
-//! Google Cloud project of theirs, Internal user type on Workspace: no 100-user cap,
-//! no 7-day token limit) and a broader `scope` (`drive.readonly` or `drive`, for
-//! watch folders). Quotas and any Drive charges then sit on their project; their
-//! connections spend from their own project budget. They must add Tessera's
-//! callback URL to the client's authorized redirect URIs.
-//!
-//! Pending authorizations live in this API process for 10 minutes (one API node; a
-//! multi-node deployment needs them in D0, like tus sessions).
+//! Google Drive connect flow (spec: "Google Drive policy": "Default mode, Tessera-owned client: drive.file scope plus
+//! the Google Picker. The user picks files; no folder watching; no CASA needed").
 
 use std::time::{Duration, Instant};
 

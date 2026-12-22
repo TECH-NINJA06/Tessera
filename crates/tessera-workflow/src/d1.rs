@@ -1,22 +1,5 @@
-//! Read-once ingest into D1 (spec: "Google Drive policy": "the source is streamed
-//! once into D1; probe, encode, thumbnails and AI index all run from that copy"; AM-6:
-//! one re-read is allowed on job retry; readers need a stall timeout).
-//!
-//! Tier B sources (Google Drive) are copied whole into this worker's scratch disk:
-//! `<scratch>/d1/<revision>/source`. Every step of the revision then reads that copy
-//! through the same range proxy it would use for an object store, so ffmpeg can seek
-//! freely without touching the drive again.
-//!
-//! - The copy is fetched as 32 MiB ranged parts, four at a time. A part log
-//!   (`source.parts`) makes a crashed copy resume where it stopped instead of reading
-//!   the file again.
-//! - The finished copy's MD5 must equal the provider's (Drive's `md5Checksum`): the
-//!   one read was complete and correct.
-//! - The `ingest` job row records the provider requests and bytes, to compare with
-//!   the provider's own metrics (week 19: "exactly one full read, verified in
-//!   provider logs").
-//! - Quota exhaustion waits for the budget; a per-file download lockout pauses the
-//!   job for 24 h ([`StepError::Paused`]); a revoked token fails the revision.
+//! Read-once ingest into D1 (spec: "Google Drive policy": "the source is streamed once into D1; probe, encode,
+//! thumbnails and AI index all run from that copy"; AM-6: one re-read is allowed on job retry;
 
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom, Write};

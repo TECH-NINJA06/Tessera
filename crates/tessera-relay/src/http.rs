@@ -1,23 +1,5 @@
-//! The relay's internal HTTP API, for Tessera's workers and API (never public).
-//! Every route but `/healthz` needs `Authorization: Bearer <relay key>`.
-//!
-//! - `GET /internal/v1/agents/{connection}`: status (online, session, version, roots).
-//! - `GET /internal/v1/agents/{connection}/stat?path=&checksum=`: an [`Entry`].
-//! - `GET /internal/v1/agents/{connection}/list?path=`: `{entries: [Entry]}`.
-//! - `GET /internal/v1/agents/{connection}/read?path=&offset=&len=&version=`: the
-//!   bytes, streamed as they arrive, with `Content-Length` and `X-Tessera-Version`.
-//!   A body shorter than `Content-Length` means the tunnel dropped mid-read.
-//! - `PUT /internal/v1/agents/{connection}/write?path=&offset=&last=&md5=`: write-back
-//!   of one chunk (the body, at most [`MAX_WRITE`] bytes) into the file's part;
-//!   answers `{size, done, md5}`. The writer continues from `size`, whatever it sent.
-//! - `DELETE /internal/v1/agents/{connection}/file?path=`: `{existed}`.
-//!
-//! Errors are problem documents with a stable `code`: `agent.offline` (503),
-//! `path.not_found` (404), `path.forbidden` (403), `path.invalid` (400),
-//! `source.changed` (412), `path.read_only` (403), `write.checksum` (409),
-//! `unsupported` (501), `agent.tunnel` (502).
-//!
-//! [`Entry`]: tessera_agent::proto::Entry
+//! The relay's internal HTTP API, for Tessera's workers and API (never public). Every route but `/healthz` needs
+//! `Authorization: Bearer <relay key>`.
 
 use axum::Router;
 use axum::body::Body;
@@ -80,14 +62,10 @@ pub fn router(relay: Relay) -> Router {
         .with_state(relay)
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 async fn authorize(State(relay): State<Relay>, req: Request, next: Next) -> Response {
     let given = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     match given {
-        Some(k) if !relay.key().is_empty() && ct_eq(k.as_bytes(), relay.key().expose().as_bytes()) => next.run(req).await,
+        Some(k) if relay.key_accepted(k) => next.run(req).await,
         _ => problem(StatusCode::UNAUTHORIZED, "auth.invalid", "relay key required"),
     }
 }

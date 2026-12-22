@@ -1,9 +1,5 @@
-//! Batched, non-blocking ingest. Request handlers push rows into a bounded queue
-//! and return at once; a background task writes them in batches (every
-//! `flush_every`, or sooner when a batch fills). A failed batch is retried with
-//! backoff for up to `retry_for` under one dedup token, so a retry never doubles
-//! rows; after that it is dropped and counted. A full queue drops new rows (counted)
-//! instead of slowing playback.
+//! Batched, non-blocking ingest. Request handlers push rows into a bounded queue and return at once; a background
+//! task writes them in batches (every `flush_every`, or sooner when a batch fills).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

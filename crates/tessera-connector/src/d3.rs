@@ -1,12 +1,5 @@
-//! D3, the delivery store: where the renditions of Tier B (Google Drive) and Tier C
-//! (local agent) sources are streamed from.
-//!
-//! A drive or a NAS is an ingest source and an archive, never a delivery origin. The
-//! spec makes D3 a Tessera-managed bucket; Tessera hosts nobody's media, so D3 is **the
-//! customer's own bucket**: a Tier A connection of the same tenant, named by the
-//! source connection's `streaming_connection_id`. Objects have the layout of any Tier A
-//! asset there, `<root>/<asset>/<revision>/<path>`, so the edge, the shield and a CDN
-//! read them like one; playback survives the drive being revoked or the agent being off.
+//! D3, the delivery store: where the renditions of Tier B (Google Drive) and Tier C (local agent) sources are
+//! streamed from.
 
 use std::sync::Arc;
 

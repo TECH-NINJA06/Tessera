@@ -1,10 +1,5 @@
-//! `/v1/assets` (spec: "POST /v1/assets: register an existing file by path, or
-//! attach an upload; set storage policy and ladder"; "GET /v1/assets/{id}: state,
-//! revisions, rungs materialized, durations, errors").
-//!
-//! Registering creates the asset and its first revision (`pending`) and starts the
-//! revision's job graph. The storage policy decides which rungs are written at
-//! ingest (spec: "Storage policies"); `POST /v1/assets/{id}/rungs` forces others.
+//! `/v1/assets` (spec: "POST /v1/assets: register an existing file by path, or attach an upload; set storage policy
+//! and ladder"; "GET /v1/assets/{id}: state, revisions, rungs materialized, durations, errors").
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -140,7 +135,7 @@ fn revision_view(r: &RevisionRow, jobs: Option<&[jobs::JobRow]>) -> Value {
         "auto_captions": r.ladder_spec.0["auto_captions"].as_bool().unwrap_or(false),
         "rungs_materialized": r.rungs_materialized,
         "commit_generation": r.commit_generation,
-        "error": r.error.as_ref().map(|e| &e.0),
+        "error": r.error.as_ref().map(|e| crate::origin::error_view(&e.0)),
         "created_at": ts(r.created_at),
         "updated_at": ts(r.updated_at),
         "committed_at": r.committed_at.map(ts),
@@ -154,7 +149,7 @@ fn revision_view(r: &RevisionRow, jobs: Option<&[jobs::JobRow]>) -> Value {
                     "state": j.state,
                     "attempts": j.attempts,
                     "detail": j.detail.as_ref().map(|d| &d.0),
-                    "error": j.error.as_ref().map(|e| &e.0),
+                    "error": j.error.as_ref().map(|e| crate::origin::error_view(&e.0)),
                     "started_at": j.started_at.map(ts),
                     "finished_at": j.finished_at.map(ts),
                 })
@@ -181,7 +176,7 @@ fn asset_view(a: &AssetRow, current: Option<&RevisionRow>) -> Value {
         "duration_s": metadata.and_then(|m| m.get("duration_s")),
         "metadata": metadata.filter(|m| m.get("rejection").is_none()),
         "source_version": a.source_version.as_ref().map(|v| &v.0),
-        "error": current.and_then(|r| r.error.as_ref()).map(|e| &e.0),
+        "error": current.and_then(|r| r.error.as_ref()).map(|e| crate::origin::error_view(&e.0)),
         "created_at": ts(a.created_at),
         "updated_at": ts(a.updated_at),
     })
@@ -302,9 +297,8 @@ pub fn default_ladder_spec() -> Value {
     ladder_spec(None).expect("default ladder is valid")
 }
 
-/// Create an asset and its first revision on an active connection and start the
-/// revision's job graph. `policy: None` takes the spec default for the connection's
-/// tier (lazy on object stores, eager on drives and local disks).
+/// Create an asset and its first revision on an active connection and start the revision's job graph. `policy: None`
+/// takes the spec default for the connection's tier (lazy on object stores, eager on drives and local disks).
 pub async fn register(
     state: &AppState,
     tenant: Uuid,
@@ -618,10 +612,8 @@ fn writeback_view(w: &tessera_db::writebacks::Writeback) -> Value {
     })
 }
 
-/// `POST /v1/assets/{id}/writeback`: copy the current revision of a Tier C asset to
-/// the customer's folder again (for example after it was deleted there). Queued:
-/// runs now if the agent is online, else when it reconnects. Files already there
-/// with the same content are not resent.
+/// `POST /v1/assets/{id}/writeback`: copy the current revision of a Tier C asset to the customer's folder again (for
+/// example after it was deleted there). Queued: runs now if the agent is online, else when it reconnects.
 pub async fn writeback(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -645,9 +637,9 @@ pub async fn writeback(
     tessera_db::writebacks::enqueue(&mut tx, tenant, id, rev.id, asset.connection_id, rev.commit_generation as i64).await?;
     let w = tessera_db::writebacks::get(&mut tx, tenant, rev.id).await?.ok_or_else(|| Problem::internal("write-back row missing"))?;
     tx.commit().await?;
-    let (db, keys) = (state.db.clone(), state.keys.clone());
+    let (db, creds) = (state.db.clone(), tessera_workflow::CredentialSource::Vault(state.keys.clone()));
     tokio::spawn(async move {
-        if let Err(e) = tessera_workflow::writeback::run(&db, &keys, Some(rev.id)).await {
+        if let Err(e) = tessera_workflow::writeback::run(&db, &creds, Some(rev.id)).await {
             tracing::warn!(revision = %rev.id, error = %e, "write-back not run; the janitor retries");
         }
     });

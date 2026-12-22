@@ -1,11 +1,4 @@
 //! Throwaway databases for integration tests.
-//!
-//! Each [`TestDb`] is a fresh database in the cluster at `TESSERA_TEST_ADMIN_URL`
-//! (default: the local dev cluster, `postgres://postgres@127.0.0.1:55432/postgres`),
-//! migrated by the owner role and opened as `tessera_app`, exactly like production.
-//!
-//! When no cluster is reachable, [`TestDb::create`] returns `None` and the test is
-//! skipped with a message, unless `TESSERA_REQUIRE_DB=1` (CI), which makes it fail.
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};

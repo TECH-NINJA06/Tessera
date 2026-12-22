@@ -1,16 +1,5 @@
-//! `tessera-oauth`: get a long-lived refresh token for Google Drive or OneDrive and
-//! save it straight into `secrets.local.env`, never printing it.
-//!
-//! ```text
-//! cargo run -p tessera-devtools --bin tessera-oauth -- google
-//! cargo run -p tessera-devtools --bin tessera-oauth -- microsoft
-//! ```
-//!
-//! Reads the OAuth client from `secrets.local.env` (or the environment):
-//! `GDRIVE_CLIENT_ID` / `GDRIVE_CLIENT_SECRET`, or `ONEDRIVE_CLIENT_ID` /
-//! `ONEDRIVE_CLIENT_SECRET`. Opens the browser, catches the redirect on
-//! `localhost:53682`, exchanges the code (with PKCE), checks the token by reading the
-//! account's drive info, and writes `GDRIVE_REFRESH_TOKEN` or `ONEDRIVE_REFRESH_TOKEN`.
+//! `tessera-oauth`: get a long-lived refresh token for Google Drive or OneDrive and save it straight into
+//! `secrets.local.env`, never printing it.
 
 use std::path::PathBuf;
 use std::time::Duration;

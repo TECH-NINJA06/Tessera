@@ -1,38 +1,5 @@
-//! The playback edge (spec: "Playback: Ed25519 JWS tokens, manifest rewriting with
-//! derived segment tokens, CDN configuration as code"; Phase 1 week 11: "Signed
-//! playback works; expired token rejected at the edge").
-//!
-//! In production this sits behind (or runs inside) the CDN; Phase 1 delivers
-//! directly from the customer's bucket. Routes:
-//!
-//! | Path | Auth |
-//! |---|---|
-//! | `/{playback_id}.m3u8`, `/{playback_id}.mpd` | viewer token `?token=` (signed IDs, `aud` `v`) |
-//! | `/{playback_id}/thumbnail.jpg`, `/{playback_id}/storyboard.vtt` | viewer token (`aud` `t`) |
-//! | `/{playback_id}/{hls,cmaf,thumbs,dash}/...` | derived token `?t=` from a rewritten playlist |
-//!
-//! The viewer token is checked once, on the entry manifest. Every URI in the
-//! playlists the edge serves carries a derived token pinned to the revision the
-//! session started on, valid until the viewer token's expiry plus the asset's
-//! duration (a session started just before expiry can finish). Segment objects
-//! are immutable and cacheable; rewritten playlists are not.
-//!
-//! Lazy and archive assets: sessions and rung plays feed the demand counters
-//! ([`crate::demand`]) that materialize rungs.
-//!
-//! Multi-CDN (week 31): when the tenant has CDNs ([`crate::cdns`]), entry
-//! manifests list one pathway per CDN with content steering ([`crate::steering`]);
-//! `/{playback_id}/steering` is the steering server, and media playlists fetched
-//! through a CDN (`cdn=<name>`) point their segments at the same CDN with its token.
-//! A CDN token presented to the edge (`cat` / `CTA-Common-Access-Token`, or `ct`) is
-//! validated like the CDN would. `/_health` answers CDN health probes.
-//!
-//! Regions (Phase 3 week 30): media of a connection homed in a region with a shield
-//! cluster is read through that cluster (spec: "shields are placed in the
-//! customer's region by default"; "shield in the bucket's region"); Tier B/C media
-//! from the customer's streaming bucket there. Each request is a span of its playback session's sampled
-//! trace; the shield joins it through `traceparent`. Playback ids resolve on the
-//! read replica when one is configured.
+//! The playback edge (spec: "Playback: Ed25519 JWS tokens, manifest rewriting with derived segment tokens, CDN
+//! configuration as code"; Phase 1 week 11: "Signed playback works; expired token rejected at the edge").
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,7 +13,7 @@ use axum::routing::get;
 use tessera_connector::{Connection, ConnectorError};
 use tessera_core::RevisionState;
 use tessera_db::{assets, connections, playback, revisions};
-use tessera_tokens::{TokenError, check_derived_full, derive, resolve, rewrite_playlist};
+use tessera_tokens::{TokenError, derive, resolve, rewrite_playlist};
 use uuid::Uuid;
 
 use crate::problem::Problem;
@@ -60,6 +27,7 @@ pub fn router(state: AppState) -> Router {
         .route("/{pid}/beacon", axum::routing::post(beacon).options(beacon_preflight))
         .route("/{pid}/{*path}", get(object_logged))
         .fallback(|| async { Problem::not_found("route") })
+        .layer(axum::middleware::from_fn(crate::metrics::edge_layer))
         .with_state(state)
 }
 
@@ -125,6 +93,9 @@ pub struct Target {
     current: Option<revisions::RevisionRow>,
     root: String,
     conn: Arc<Connection>,
+    /// The connection media is read from, and its provider (origin outages).
+    conn_id: Uuid,
+    provider: String,
     duration_s: f64,
     bucket: Option<String>,
     /// Rungs the current revision can still build (lazy and archive).
@@ -136,9 +107,8 @@ pub struct Target {
     shield: Option<(crate::state::ShieldCluster, String)>,
 }
 
-/// How long a resolved playback id (and a checked revision) is reused. The API
-/// invalidates entries at once when it disables an id or deletes an asset; other
-/// edge nodes see the change within this window.
+/// How long a resolved playback id (and a checked revision) is reused. The API invalidates entries at once when it
+/// disables an id or deletes an asset; other edge nodes see the change within this window.
 pub const TARGET_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 async fn target(state: &AppState, pid: &str) -> Result<Arc<Target>, Problem> {
@@ -180,9 +150,8 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
     let conn_row = connections::get(&mut tx, p.tenant_id, asset.connection_id)
         .await?
         .ok_or_else(|| Problem::not_found("playback ID"))?;
-    // Drives and agents: media is delivered from the customer's streaming bucket; the
-    // drive is not even opened and the agent not asked, so either may be revoked,
-    // offline or emptied without viewers noticing.
+    // Drives and agents: media is delivered from the customer's streaming bucket; the drive is not even opened and
+    // the agent not asked, so either may be revoked, offline or emptied without viewers noticing.
     let read_once = tessera_core::model::read_once(&conn_row.provider, &conn_row.tier);
     let store = match conn_row.streaming_connection_id.filter(|_| read_once) {
         Some(id) => Some(connections::get(&mut tx, p.tenant_id, id).await?.ok_or_else(|| Problem::not_found("playback ID"))?),
@@ -224,6 +193,8 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
         bucket: from.options.0.get("bucket").and_then(|b| b.as_str()).map(str::to_string),
         root,
         conn,
+        conn_id: from.id,
+        provider: from.provider.clone(),
         duration_s,
         shield,
     })
@@ -344,16 +315,17 @@ fn shield_http() -> &'static reqwest::Client {
     })
 }
 
-/// GET an object through the home region's shield cluster: the node the path
-/// hashes to, the next on a connection failure (the cluster routes to the owner).
+/// GET an object through the home region's shield cluster: the node the path hashes to, the next on a connection
+/// failure (the cluster routes to the owner).
 async fn via_shield(
+    state: &AppState,
     (cluster, base): &(crate::state::ShieldCluster, String),
     t: &Target,
     revision: Uuid,
     path: &str,
     range: Option<&str>,
     span: &tracing::Span,
-) -> Result<reqwest::Response, Problem> {
+) -> Result<(StatusCode, Option<HeaderValue>, bytes::Bytes), Problem> {
     let object = format!("{base}/{}/{revision}/{path}", t.asset);
     let n = cluster.urls.len();
     let hash = object.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
@@ -375,13 +347,39 @@ async fn via_shield(
                 if let Some(c) = resp.headers().get("x-shield").and_then(|v| v.to_str().ok()) {
                     span.record("cache", c);
                 }
-                return match resp.status().as_u16() {
-                    200 | 206 | 416 => Ok(resp),
+                let status = resp.status().as_u16();
+                // The shield says the customer's storage failed (week 35): report it
+                // as theirs, with the provider's error kept for the tenant only.
+                if status >= 500 && resp.headers().get("x-shield-cause").is_some_and(|v| v == "customer_origin") {
+                    let message = resp.text().await.unwrap_or_default();
+                    crate::origin::report(state, t.tenant, t.conn_id, &t.provider, "origin.unavailable", &message).await;
+                    return Err(origin_problem("origin.unavailable"));
+                }
+                if status < 400 {
+                    crate::origin::ok(state, t.tenant, t.conn_id).await;
+                }
+                return match status {
+                    200 | 206 | 416 => {
+                        let (status, range) = (resp.status(), resp.headers().get(header::CONTENT_RANGE).cloned());
+                        match resp.bytes().await {
+                            Ok(body) => Ok((status, range, body)),
+                            Err(e) => {
+                                tracing::warn!(error = %e, "shield node failed mid-response; trying the next");
+                                last = Some(e);
+                                continue;
+                            }
+                        }
+                    }
                     404 => Err(Problem::not_found("object")),
                     403 => Err(Problem::new(StatusCode::FORBIDDEN, "region.not_allowed", "Region not allowed")
                         .detail("the shield refused: the tenant is not allowed in its region")),
                     503 => Err(Problem::new(StatusCode::SERVICE_UNAVAILABLE, "shield.busy", "Origin budget exhausted")
                         .header(header::RETRY_AFTER, "1")),
+                    // A node failing (or going down) answers 5xx: ask the next one.
+                    s if s >= 500 && i + 1 < n => {
+                        tracing::warn!(status = s, "shield node error; trying the next");
+                        continue;
+                    }
                     s => Err(Problem::new(StatusCode::BAD_GATEWAY, "shield.error", "Shield error").detail(format!("HTTP {s}"))),
                 };
             }
@@ -392,25 +390,42 @@ async fn via_shield(
     Err(Problem::new(StatusCode::BAD_GATEWAY, "shield.unavailable", "Shield unavailable"))
 }
 
-async fn read(t: &Target, revision: Uuid, path: &str, span: &tracing::Span) -> Result<Vec<u8>, Problem> {
+/// A failure of the customer's storage, as viewers see it: the code and who caused
+/// it; the provider's message goes to the tenant only (origin outages).
+fn origin_problem(code: impl Into<std::borrow::Cow<'static, str>>) -> Problem {
+    Problem::new(StatusCode::BAD_GATEWAY, code, "Origin error").with("source", "customer_storage")
+}
+
+/// Report a failed read of the customer's storage and answer with its problem.
+/// Tessera's own connector failures (an empty budget) are not the customer's.
+async fn origin_failed(state: &AppState, t: &Target, e: ConnectorError) -> Problem {
+    if !e.is_customer_origin() {
+        return Problem::new(StatusCode::BAD_GATEWAY, e.type_code(), "Origin error");
+    }
+    crate::origin::report(state, t.tenant, t.conn_id, &t.provider, e.type_code(), &e.to_string()).await;
+    origin_problem(e.type_code())
+}
+
+async fn read(state: &AppState, t: &Target, revision: Uuid, path: &str, span: &tracing::Span) -> Result<Vec<u8>, Problem> {
     if let Some(s) = &t.shield {
-        let resp = via_shield(s, t, revision, path, None, span).await?;
-        return resp.bytes().await.map(|b| b.to_vec()).map_err(|_| Problem::new(StatusCode::BAD_GATEWAY, "shield.error", "Shield error"));
+        return via_shield(state, s, t, revision, path, None, span).await.map(|(_, _, b)| b.to_vec());
     }
     let full = format!("{}/{}/{}/{}", t.root, t.asset, revision, path);
     match t.conn.read_all(&full).await {
-        Ok(b) => Ok(b.to_vec()),
+        Ok(b) => {
+            crate::origin::ok(state, t.tenant, t.conn_id).await;
+            Ok(b.to_vec())
+        }
         Err(ConnectorError::NotFound(_)) => Err(Problem::not_found("object")),
         Err(e) => {
             tracing::warn!(error = %e.type_code(), "edge origin read failed");
-            Err(Problem::new(StatusCode::BAD_GATEWAY, e.type_code(), "Origin error"))
+            Err(origin_failed(state, t, e).await)
         }
     }
 }
 
-/// Beacon fields kept (spec: "startup time, rebuffer count and duration, bitrate
-/// switches, dropped frames, fatal errors, rung and CDN used"). Counters are running
-/// totals for the session.
+/// Beacon fields kept (spec: "startup time, rebuffer count and duration, bitrate switches, dropped frames, fatal
+/// errors, rung and CDN used"). Counters are running totals for the session.
 const BEACON_FIELDS: &[&str] = &[
     "startup_ms", "watch_ms", "rebuffer_count", "rebuffer_ms", "bitrate", "bitrate_switches", "rung",
     "dropped_frames", "error", "cdn", "position_s", "player", "format", "width", "height",
@@ -454,6 +469,13 @@ async fn beacon(
             return Err(Problem::new(StatusCode::TOO_MANY_REQUESTS, "beacon.rate_limited", "Too many beacons"));
         }
     }
+    // The player sends `start` once per session, with its startup time (spec: "Video
+    // startup time, broadband, CDN warm: p75 under 1.5 s").
+    if event == "start"
+        && let Some(ms) = v["startup_ms"].as_f64().filter(|ms| (0.0..=600_000.0).contains(ms))
+    {
+        tessera_metrics::histogram(&tessera_metrics::catalog::VIDEO_STARTUP, &[]).observe(ms / 1000.0);
+    }
     if let Some(a) = &state.config.analytics {
         let row = beacon_row(a, &t, &pid, session, event, &v, &headers);
         a.beacons.push(&row);
@@ -486,10 +508,9 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// A pseudonymous viewer id (spec: "QoE data keyed by pseudonymous viewer IDs"):
-/// whatever the player sends is hashed with the tenant id, so the stored value
-/// cannot be joined across tenants or reversed to an email or account id.
-fn viewer_id(tenant: Uuid, raw: &str) -> String {
+/// A pseudonymous viewer id (spec: "QoE data keyed by pseudonymous viewer IDs"): whatever the player sends is hashed
+/// with the tenant id, so the stored value cannot be joined across tenants or reversed to an email or account id.
+pub(crate) fn viewer_id(tenant: Uuid, raw: &str) -> String {
     use sha2::Digest;
     if raw.is_empty() {
         return String::new();
@@ -655,10 +676,7 @@ async fn read_range(
     span: &tracing::Span,
 ) -> Result<Response, Problem> {
     if let Some(s) = &t.shield {
-        let resp = via_shield(s, t, revision, path, Some(range), span).await?;
-        let status = resp.status();
-        let content_range = resp.headers().get(header::CONTENT_RANGE).cloned();
-        let body = resp.bytes().await.map_err(|_| Problem::new(StatusCode::BAD_GATEWAY, "shield.error", "Shield error"))?;
+        let (status, content_range, body) = via_shield(state, s, t, revision, path, Some(range), span).await?;
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
             let mut r = Response::new(Body::empty());
             *r.status_mut() = status;
@@ -676,11 +694,11 @@ async fn read_range(
         return Ok(r);
     }
     let full = format!("{}/{}/{}/{}", t.root, t.asset, revision, path);
-    let origin = |e: ConnectorError| match e {
-        ConnectorError::NotFound(_) => Problem::not_found("object"),
-        e => Problem::new(StatusCode::BAD_GATEWAY, e.type_code(), "Origin error"),
+    let size = match t.conn.stat(&full).await {
+        Ok(m) => m.content_length(),
+        Err(ConnectorError::NotFound(_)) => return Err(Problem::not_found("object")),
+        Err(e) => return Err(origin_failed(state, t, e).await),
     };
-    let size = t.conn.stat(&full).await.map_err(origin)?.content_length();
     let (a, b) = match tessera_rangeproxy::parse_range(range, size) {
         tessera_rangeproxy::RangeSpec::Partial(a, b) => (a, b),
         tessera_rangeproxy::RangeSpec::Full => (0, size.saturating_sub(1)),
@@ -693,7 +711,12 @@ async fn read_range(
             return Ok(r);
         }
     };
-    let body = t.conn.read_range(&full, a, b - a + 1).await.map_err(origin)?;
+    let body = match t.conn.read_range(&full, a, b - a + 1).await {
+        Ok(b) => b,
+        Err(ConnectorError::NotFound(_)) => return Err(Problem::not_found("object")),
+        Err(e) => return Err(origin_failed(state, t, e).await),
+    };
+    crate::origin::ok(state, t.tenant, t.conn_id).await;
     state.meter_delivery(t.tenant, t.asset, body.len());
     let mut r = respond(body.to_vec(), path, true, cors);
     *r.status_mut() = StatusCode::PARTIAL_CONTENT;
@@ -705,7 +728,7 @@ async fn read_range(
 
 /// Rewrite the relative URIs of a DASH MPD: segment templates
 /// (`initialization`/`media` attributes) and `<BaseURL>` elements (captions).
-fn rewrite_mpd(text: &str, prefix: &str, token: &str) -> String {
+pub fn rewrite_mpd(text: &str, prefix: &str, token: &str) -> String {
     let mut out = String::with_capacity(text.len() + 512);
     let mut rest = text;
     loop {
@@ -754,13 +777,13 @@ async fn entry(state: &AppState, name: &str, q: &HashMap<String, String>, header
     let cdns = crate::cdns::for_tenant(&state, t.tenant).await?;
     let (path, body) = if !cdns.is_empty() {
         let file = if kind == "hls" { "hls/master.m3u8" } else { "dash/manifest.mpd" };
-        let text = String::from_utf8_lossy(&read(&t, rev, file, &span).await?).into_owned();
+        let text = String::from_utf8_lossy(&read(&state, &t, rev, file, &span).await?).into_owned();
         (if kind == "hls" { "master.m3u8" } else { "manifest.mpd" }, steered(&state, &cdns, &pid, kind, &text, &token, exp))
     } else if kind == "hls" {
-        let text = String::from_utf8_lossy(&read(&t, rev, "hls/master.m3u8", &span).await?).into_owned();
+        let text = String::from_utf8_lossy(&read(&state, &t, rev, "hls/master.m3u8", &span).await?).into_owned();
         ("master.m3u8", rewrite_playlist(&text, "hls/master.m3u8", &prefix, &token))
     } else {
-        let text = String::from_utf8_lossy(&read(&t, rev, "dash/manifest.mpd", &span).await?).into_owned();
+        let text = String::from_utf8_lossy(&read(&state, &t, rev, "dash/manifest.mpd", &span).await?).into_owned();
         let (base, media_token) = media_base(&state, &t, &pid, rev, exp, &token);
         ("manifest.mpd", rewrite_mpd(&text, &base, &media_token))
     };
@@ -792,10 +815,8 @@ fn steered(state: &AppState, cdns: &[crate::cdns::Cdn], pid: &str, kind: &str, t
     crate::steering::dash_mpd(&relative, &locations, &format!("/{pid}/steering?t={token}&format=dash"), default)
 }
 
-/// `GET /{playback_id}/steering?t=<derived>`: the content steering server. Clients
-/// add `_HLS_pathway`/`_HLS_throughput` (DASH: `_DASH_pathway`/`_DASH_throughput`);
-/// the current pathway stays first while it is healthy and its throughput is kept
-/// as a health signal.
+/// `GET /{playback_id}/steering?t=<derived>`: the content steering server. Clients add
+/// `_HLS_pathway`/`_HLS_throughput` (DASH: `_DASH_pathway`/`_DASH_throughput`);
 async fn steering(
     State(state): State<AppState>,
     Path(pid): Path<String>,
@@ -805,7 +826,7 @@ async fn steering(
     let t = target(&state, &pid).await?;
     let cors = cors(&t, &headers)?;
     let derived = q.get("t").ok_or_else(|| forbidden(TokenError::Malformed))?;
-    check_derived_full(&state.config.edge_key, &pid, derived, now()).map_err(forbidden)?;
+    state.config.check_derived(&pid, derived, now()).map_err(forbidden)?;
     let dash = q.get("format").is_some_and(|f| f == "dash");
     let current = q.get("_HLS_pathway").or_else(|| q.get("_DASH_pathway")).map(|p| p.trim_matches('"'));
     let throughput = q.get("_HLS_throughput").or_else(|| q.get("_DASH_throughput")).and_then(|v| v.parse::<f64>().ok());
@@ -821,10 +842,8 @@ async fn steering(
     Ok(respond(body.into_bytes(), "steering.json", false, cors))
 }
 
-/// CDN tokens presented to the edge must be valid for this CDN-side path: a CAT
-/// (any of the request's whose `kid` is one of the tenant's CDN keys) and an HMAC
-/// `ct`. This is on top of the derived token, which pins the revision and stays
-/// required.
+/// CDN tokens presented to the edge must be valid for this CDN-side path: a CAT (any of the request's whose `kid` is
+/// one of the tenant's CDN keys) and an HMAC `ct`.
 fn check_cdn_tokens(
     cdns: &[crate::cdns::Cdn],
     pid: &str,
@@ -899,20 +918,20 @@ async fn object(
         let exp = viewer(&state, &t, &pid, q.get("token"), "t").await?;
         let rev = playable(&t)?;
         if path == "thumbnail.jpg" {
-            let b = read(&t, rev, "thumbs/poster.jpg", &span).await?;
+            let b = read(&state, &t, rev, "thumbs/poster.jpg", &span).await?;
             state.meter_delivery(t.tenant, t.asset, b.len());
             return Ok(respond(b, &path, false, cors));
         }
         let token = derive(&state.config.edge_key, &pid, rev, exp);
         let (base, media_token) = media_base(&state, &t, &pid, rev, exp, &token);
-        let vtt = String::from_utf8_lossy(&read(&t, rev, "thumbs/sprite.vtt", &span).await?)
+        let vtt = String::from_utf8_lossy(&read(&state, &t, rev, "thumbs/sprite.vtt", &span).await?)
             .replace("sprite_", &format!("{base}/thumbs/sprite_"))
             .replace(".jpg#", &format!(".jpg?t={media_token}#"));
         state.meter_delivery(t.tenant, t.asset, vtt.len());
         return Ok(respond(vtt.into_bytes(), &path, false, cors));
     }
     let derived = q.get("t").ok_or_else(|| forbidden(TokenError::Malformed))?;
-    let (rev, exp) = check_derived_full(&state.config.edge_key, &pid, derived, now()).map_err(forbidden)?;
+    let (rev, exp) = state.config.check_derived(&pid, derived, now()).map_err(forbidden)?;
     let allowed = ["hls/", "cmaf/", "thumbs/", "dash/", "captions/"].iter().any(|p| path.starts_with(p));
     if !allowed || resolve("", &path).as_deref() != Some(path.as_str()) {
         return Err(Problem::not_found("object"));
@@ -947,7 +966,7 @@ async fn object(
     {
         return read_range(&state, &t, rev, &path, range, cors, &span).await;
     }
-    let body = read(&t, rev, &path, &span).await?;
+    let body = read(&state, &t, rev, &path, &span).await?;
     if path.ends_with(".m3u8") {
         let text = String::from_utf8_lossy(&body).into_owned();
         // Media and subtitle playlists list media objects: the CDN this playlist came

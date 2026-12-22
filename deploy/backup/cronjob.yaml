@@ -1,0 +1,42 @@
+# Kubernetes: daily D0 base backup, verification restore and retention. The tessera-backup image holds the binary and
+# the PostgreSQL 16 server programs; the secret holds TESSERA_BACKUP_TARGET, TESSERA_BACKUP_DATABASE_URL and AWS_*.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tessera-d0-backup
+spec:
+  schedule: "15 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 7
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsUser: 999
+            runAsNonRoot: true
+          containers:
+            - name: backup
+              image: tessera/tessera-backup:latest
+              envFrom:
+                - secretRef:
+                    name: tessera-d0-backup
+              env:
+                - name: TESSERA_PG_BIN
+                  value: /usr/lib/postgresql/16/bin
+              command: ["/bin/sh", "-ec"]
+              args:
+                - |
+                  tessera-backup base --scratch /scratch
+                  tessera-backup verify --scratch /scratch --check "SELECT count(*) FROM tenants"
+                  tessera-backup retention --keep-last 7 --keep-days 30 --apply
+              resources:
+                requests: { cpu: 500m, memory: 512Mi }
+              volumeMounts:
+                - { name: scratch, mountPath: /scratch }
+          volumes:
+            - name: scratch
+              emptyDir: { sizeLimit: 50Gi }

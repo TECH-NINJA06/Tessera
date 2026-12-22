@@ -1,30 +1,4 @@
 //! Encoding steps: fast-start (week 7) and the chunked ladder (week 8).
-//!
-//! Both write into `<root>/<asset_id>/<revision_id>/` and commit a `tessera.json`
-//! generation last:
-//! - **fast-start** (generation 1, `fast_start_ready`): one 360p rung at `veryfast`,
-//!   the audio renditions, poster and thumbnail sprites, from one decode;
-//! - **ladder** (generation 2, `committed`): the rungs the storage policy writes at
-//!   ingest, encoded as 60 s chunks in parallel (one decode, every rung) with
-//!   straggler re-dispatch; the fast-start 360p rung stays as is;
-//! - **rung jobs** (generation 3 and on, still `committed`): lazy and archive assets
-//!   materialize further rungs on demand, and idle ones are demoted.
-//!
-//! Week 29 (media breadth):
-//! - **AV1** (opt-in per asset): `av1_<rung>` rungs mirror the H.264 ladder and are
-//!   encoded in the same chunk processes (one decode, both encoders, one GOP grid).
-//!   H.264 is always kept as the fallback. Storage policies treat AV1 rungs like
-//!   any other non-anchor rung: eager writes them at ingest (Tier B/C sources are
-//!   read once, so that is the only chance); lazy builds them on demand (three
-//!   sessions in 24 h: AV1 saves delivery bytes only on assets people watch), and
-//!   archive on first play. Fast-start stays H.264, so every asset starts playable
-//!   everywhere.
-//! - **Extras** (spec: "Extras ... captions"): before the ladder commits, CEA-608/708
-//!   captions embedded in the video and, when the asset opts in, speech-recognition
-//!   captions ([`tessera_encode::asr`]) are added as WebVTT tracks.
-//!
-//! Segments are numbered on one global grid (segment `n` = frames
-//! `[(n-1)·F, n·F)`), so rungs from either step align for ABR switching.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -334,23 +308,24 @@ fn manifests(
     (files, index)
 }
 
+/// The sealed commit body. `recovery` carries what D0 needs to rebuild the asset and revision from storage alone
+/// (spec P2: "Tessera's database can be rebuilt from the customer's folders"; [`crate::recovery`]).
 fn commit_body(
     generation: u64,
     state: RevisionState,
-    job: &AssetJob,
-    source_path: &str,
-    source_version: &Value,
+    l: &Loaded,
     index: &Index,
     index_sha: &str,
     thumbnails: &Value,
     objects: usize,
 ) -> Value {
+    let source_version = l.asset.source_version.as_ref().map(|v| v.0.clone()).unwrap_or(Value::Null);
     json!({
         "generation": generation,
         "state": state.as_str(),
-        "asset_id": job.asset_id,
-        "revision_id": job.revision_id,
-        "source": {"path": source_path, "version": source_version},
+        "asset_id": l.asset.id,
+        "revision_id": l.rev.id,
+        "source": {"path": l.asset.source_path, "version": source_version},
         "duration_s": index.duration_s,
         "renditions": index.renditions.iter().map(|r| json!({
             "id": r.id,
@@ -366,12 +341,12 @@ fn commit_body(
         "thumbnails": thumbnails,
         "objects": objects,
         "tessera": env!("CARGO_PKG_VERSION"),
+        "recovery": crate::recovery::record(l),
     })
 }
 
-/// The commit record, also in the mirror (written after the drive's commit, so D3
-/// never claims a generation the drive does not have); then the D3 accounting and
-/// (Tier C) the write-back ([`crate::d3::after_commit`]).
+/// The commit record, also in the mirror (written after the drive's commit, so D3 never claims a generation the drive
+/// does not have); then the D3 accounting and (Tier C) the write-back ([`crate::d3::after_commit`]).
 async fn mirror_commit(deps: &Deps, l: &Loaded, body: &Value) -> Result<(), StepError> {
     if let Some(m) = &l.mirror {
         m.conn
@@ -650,13 +625,10 @@ pub async fn fast_start(
     let index_sha = sha256_hex(&serde_json::to_vec_pretty(&index).expect("index serializes"));
     let bytes_out: u64 = records.iter().map(|r| r.size).sum::<u64>();
     records.extend(upload(&l.conn, &prefix, mfiles, l.mirror.as_ref()).await?);
-    let source_version = l.asset.source_version.as_ref().map(|v| v.0.clone()).unwrap_or(Value::Null);
     let body = commit_body(
         1,
         RevisionState::FastStartReady,
-        job,
-        &l.asset.source_path,
-        &source_version,
+        &l,
         &index,
         &index_sha,
         &thumbnails,
@@ -721,6 +693,8 @@ pub async fn fast_start(
         .await
         .map_err(retry)?;
     tx.commit().await.map_err(retry)?;
+    crate::slo::encoded("fast_start", info.duration_s, encode_s);
+    crate::slo::fast_start_ready(l.conn.tier(), info.duration_s, crate::slo::since(l.rev.created_at));
     tracing::info!(revision = %l.rev.id, encode_s, "fast-start committed");
     Ok(StageOutcome {
         state: RevisionState::FastStartReady.as_str().into(),
@@ -781,10 +755,8 @@ async fn encode_chunk(env: Arc<ChunkEnv>, c: plan::ChunkSpec, attempt: u32) -> R
     Ok(ChunkOut { rungs, encode_s })
 }
 
-/// Run chunk encodes with bounded parallelism and speculative re-dispatch of
-/// stragglers (spec: "a chunk running past 2× the median chunk time is
-/// re-dispatched to a second worker; the first to finish wins"). `on_done` runs
-/// for the winner of each chunk, in completion order.
+/// Run chunk encodes with bounded parallelism and speculative re-dispatch of stragglers (spec: "a chunk running past
+/// 2× the median chunk time is re-dispatched to a second worker; the first to finish wins").
 async fn run_chunks<F, Fut, T>(
     env: Arc<ChunkEnv>,
     chunks: Vec<plan::ChunkSpec>,
@@ -1042,11 +1014,8 @@ struct Layered {
     chunk_times: Vec<(u64, f64)>,
 }
 
-/// Encode `outputs` as parallel chunks and lay them over `base` (the revision's
-/// committed index): segments and init segments first, then every manifest, so a
-/// manifest never names an object that does not exist. The caller commits the next
-/// `tessera.json` generation. `chunk_rows`: record a job row per chunk (the ingest
-/// ladder's timeline); materializations report chunk times in their own row.
+/// Encode `outputs` as parallel chunks and lay them over `base` (the revision's committed index): segments and init
+/// segments first, then every manifest, so a manifest never names an object that does not exist.
 #[allow(clippy::too_many_arguments)]
 async fn add_rungs(
     deps: &Deps,
@@ -1301,15 +1270,8 @@ fn read_vtt(path: &std::path::Path) -> Option<Vec<u8>> {
     (text.trim_start_matches('\u{feff}').starts_with("WEBVTT") && text.contains("-->")).then_some(b)
 }
 
-/// Step 4 (spec: "Extras"), run with the ladder: captions that need their own pass
-/// over the source.
-/// - EC-M08: CEA-608/708 captions inside the video stream (subtitle *streams*,
-///   including QuickTime `c608` tracks, are converted by fast-start);
-/// - opt-in (`auto_captions` in the ladder spec): speech recognition on the default
-///   audio track through `TESSERA_ASR_CMD`, labelled auto-generated.
-///
-/// A failure here costs the asset a caption track, never its playback: it is
-/// reported as a warning on the job.
+/// Step 4 (spec: "Extras"), run with the ladder: captions that need their own pass over the source. EC-M08:
+/// CEA-608/708 captions inside the video stream (subtitle *streams*,
 async fn extras(
     deps: &Deps,
     l: &Loaded,
@@ -1378,10 +1340,8 @@ async fn extras(
     Ok(out)
 }
 
-/// Step 3: the chunked ladder. Writes the rungs the asset's storage policy builds at
-/// ingest (eager: all; lazy: the 720p anchor; archive: none beyond fast-start's
-/// 360p), commits generation 2 and moves the revision to `committed`; supersedes the
-/// asset's previous revision.
+/// Step 3: the chunked ladder. Writes the rungs the asset's storage policy builds at ingest (eager: all; lazy: the
+/// 720p anchor; archive: none beyond fast-start's 360p), commits generation 2 and moves the revision to `committed`;
 pub async fn encode_ladder(
     deps: &Deps,
     job: &AssetJob,
@@ -1436,13 +1396,10 @@ pub async fn encode_ladder(
         commit::CommitRead::Committed(b) => b,
         other => return Err(retry(format!("generation 1 not readable: {other:?}"))),
     };
-    let source_version = l.asset.source_version.as_ref().map(|v| v.0.clone()).unwrap_or(Value::Null);
     let body = commit_body(
         2,
         RevisionState::Committed,
-        job,
-        &l.asset.source_path,
-        &source_version,
+        &l,
         &layered.index,
         &layered.index_sha,
         &gen1_body["thumbnails"],
@@ -1517,6 +1474,8 @@ pub async fn encode_ladder(
     .await
     .map_err(retry)?;
     tx.commit().await.map_err(retry)?;
+    crate::slo::encoded("ladder", info.duration_s, encode_s);
+    crate::slo::full_ladder_ready(l.conn.tier(), &l.asset.storage_policy, info.duration_s, crate::slo::since(l.rev.created_at));
     // The ladder was the last step to read the source: free the D1 copy.
     crate::d1::release(deps, l.rev.id);
     tracing::info!(revision = %l.rev.id, chunks = layered.chunks, encode_s, "ladder committed");
@@ -1538,6 +1497,7 @@ async fn rung_job_fatal(deps: &Deps, rj: &RungJob, code: &str, detail: String) -
 
 /// Record a rung job's failure (also the engine's last resort when retries run out).
 pub async fn fail_rung_job(deps: &Deps, rj: &RungJob, code: &str, detail: &str) -> Result<(), StepError> {
+    crate::slo::failed("rung");
     let mut tx = deps.db.tenant_tx(rj.tenant_id).await.map_err(retry)?;
     demand::finish_job(
         &mut tx,
@@ -1549,23 +1509,16 @@ pub async fn fail_rung_job(deps: &Deps, rj: &RungJob, code: &str, detail: &str) 
     )
     .await
     .map_err(retry)?;
-    tx.commit().await.map_err(retry)
+    tx.commit().await.map_err(retry)?;
+    crate::steps::record_origin(deps, rj.tenant_id, Some(rj.asset_id), rj.revision_id, code, detail).await;
+    Ok(())
 }
 
-/// Materialize or demote rungs on a committed revision (spec: "A lazy revision stays
-/// committed while rungs are added; each addition is a new tessera.json
-/// generation"). The job row (claimed by the edge, the API or the janitor) names the
-/// kind and the rungs.
-///
-/// Idempotent: the step works from what storage has committed. A retry after a
-/// crash that happened after the commit finds nothing left to encode and only
-/// brings D0 up to date; one that happened between the manifests and the commit
-/// commits those manifests (every object they name was written first).
-/// A rung job's revision as storage has committed it.
+/// Materialize or demote rungs on a committed revision (spec: "A lazy revision stays committed while rungs are added;
+/// each addition is a new tessera.json generation").
 struct RungCtx {
     kind: JobKind,
     wanted: Vec<String>,
-    job: AssetJob,
     l: Loaded,
     info: MediaInfo,
     current: Value,
@@ -1575,9 +1528,8 @@ struct RungCtx {
     have: Vec<String>,
 }
 
-/// Load a rung job: `None` when there is nothing to do (finished already, or the
-/// revision is no longer the asset's current, committed one: then it is cancelled).
-/// `mark_running` starts the job row (an attempt).
+/// Load a rung job: `None` when there is nothing to do (finished already, or the revision is no longer the asset's
+/// current, committed one: then it is cancelled). `mark_running` starts the job row (an attempt).
 async fn load_rung(deps: &Deps, rj: &RungJob, workflow_id: Option<&str>, mark_running: bool) -> Result<Option<RungCtx>, StepError> {
     let t = rj.tenant_id;
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
@@ -1624,7 +1576,7 @@ async fn load_rung(deps: &Deps, rj: &RungJob, workflow_id: Option<&str>, mark_ru
     let (base, base_sha) = read_index(&l).await?;
     let index_committed = current["index"]["sha256"].as_str() == Some(base_sha.as_str());
     let have = video_rungs(&base.renditions);
-    Ok(Some(RungCtx { kind, wanted, job, l, info, current, generation, base, index_committed, have }))
+    Ok(Some(RungCtx { kind, wanted, l, info, current, generation, base, index_committed, have }))
 }
 
 /// Temporal fan-out, step 1: what a rung job will encode, chunk by chunk. `None`:
@@ -1707,7 +1659,7 @@ pub async fn rung_job(
     chunks: Option<Vec<ChunkDone>>,
 ) -> Result<StageOutcome, StepError> {
     let t = rj.tenant_id;
-    let Some(RungCtx { kind, wanted, job, l, info, current, generation, base, index_committed, have }) =
+    let Some(RungCtx { kind, wanted, l, info, current, generation, base, index_committed, have }) =
         load_rung(deps, rj, workflow_id, chunks.is_none()).await?
     else {
         return Ok(StageOutcome { state: "done".into(), generation: 0, renditions: vec![] });
@@ -1765,13 +1717,10 @@ pub async fn rung_job(
         Some(lay) => {
             let next = generation + 1;
             let objects = current["objects"].as_u64().unwrap_or(0) as usize + lay.records.len();
-            let source_version = l.asset.source_version.as_ref().map(|v| v.0.clone()).unwrap_or(Value::Null);
             let body = commit_body(
                 next,
                 RevisionState::Committed,
-                &job,
-                &l.asset.source_path,
-                &source_version,
+                &l,
                 &lay.index,
                 &lay.index_sha,
                 &current["thumbnails"],
@@ -1853,6 +1802,9 @@ pub async fn rung_job(
         .await
         .map_err(retry)?;
     tx.commit().await.map_err(retry)?;
+    if !added.is_empty() {
+        crate::slo::encoded("rung", info.duration_s, started.elapsed().as_secs_f64());
+    }
     // Fan-out chunk results are not needed once committed (best effort: a leftover
     // is a few KB in Tessera's own folder, deleted with the revision).
     let _ = l
@@ -1872,9 +1824,8 @@ pub async fn rung_job(
 mod tests {
     use super::*;
 
-    /// Week 29: an AV1 rung and an H.264 rung from one chunk decode, chunked like
-    /// the ladder (two chunks with warm-up): identical init segments across chunks,
-    /// a codec string from the stream's own `av1C`, segments that decode as AV1.
+    /// Week 29: an AV1 rung and an H.264 rung from one chunk decode, chunked like the ladder (two chunks with warm-up): identical init segments
+    /// across chunks, a codec string from the stream's own `av1C`, segments that decode…
     #[tokio::test]
     async fn av1_rungs_encode_in_chunks_and_decode() {
         let dir = tempfile::tempdir().unwrap();

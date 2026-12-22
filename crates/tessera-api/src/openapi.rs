@@ -1,6 +1,5 @@
-//! The OpenAPI 3.1 description of `/v1` (spec: "One REST API (OpenAPI 3.1, JSON)";
-//! server SDKs are generated from it). Served at `GET /openapi.json`. A test checks
-//! that every route the router registers is described here.
+//! The OpenAPI 3.1 description of `/v1` (spec: "One REST API (OpenAPI 3.1, JSON)"; server SDKs are generated from
+//! it). Served at `GET /openapi.json`. A test checks that every route the router registers is described here.
 
 use serde_json::{Value, json};
 
@@ -91,7 +90,7 @@ pub fn document() -> Value {
                 "post": with_id(op("Issue a new enrollment token for an agent connection (returned once); the old token stops working and its session ends at the next heartbeat", "connections", None, ok("200", "The connection, with `enrollment_token`", "Connection"), &[("404", "resource.not_found"), ("409", "connection.not_agent")], true)),
             },
             "/v1/connections/{id}/health": {
-                "get": with_id(op("Credential validity, quota burn, I/O and last error", "connections", None, ok("200", "Health", "ConnectionHealth"), &[("404", "resource.not_found")], false)),
+                "get": with_id(op("Credential validity, quota burn, I/O, last error (with its `source`) and the customer-origin outage, if the storage is failing", "connections", None, ok("200", "Health", "ConnectionHealth"), &[("404", "resource.not_found")], false)),
             },
             "/v1/assets": {
                 "post": op("Register an existing file by path; its job graph starts", "assets", Some("CreateAsset"), ok("201", "Created, state `pending`", "Asset"), &[("402", "d3.quota_exceeded"), ("409", "connection.not_active"), ("422", "asset.invalid"), ("503", "workflow.unavailable")], true),
@@ -204,9 +203,24 @@ pub fn document() -> Value {
                     "responses": {"200": {"description": "Totals", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Usage"}}}}, "default": {"$ref": "#/components/responses/Problem"}}
                 }
             },
+            "/v1/features": {
+                "get": op("Phase 4 features and whether each is enabled for this account (operators enable them)", "account", None, ok("200", "Features", "Features"), &[], false),
+            },
             "/v1/settings": {
                 "get": op("Tenant settings", "account", None, ok("200", "Settings", "Settings"), &[], false),
                 "patch": op("Update tenant settings", "account", Some("Settings"), ok("200", "Settings", "Settings"), &[("422", "settings.invalid")], true),
+            },
+            "/v1/origin-outages": {
+                "get": {
+                    "summary": "Customer-origin outages: your storage failing, with the provider's error, apart from Tessera's incidents (open ones and the last 30 days)", "tags": ["connections"],
+                    "parameters": [
+                        {"name": "state", "in": "query", "schema": {"enum": ["open", "all"], "default": "all"}},
+                        {"name": "connection_id", "in": "query", "schema": {"type": "string", "format": "uuid"}}
+                    ],
+                    "responses": {"200": {"description": "Outages, newest first", "content": {"application/json": {"schema": {"type": "object", "properties": {
+                        "data": {"type": "array", "items": {"$ref": "#/components/schemas/OriginOutage"}}, "next_cursor": {"type": ["string", "null"]}
+                    }}}}}, "422": {"$ref": "#/components/responses/Problem"}, "default": {"$ref": "#/components/responses/Problem"}}
+                }
             },
             "/v1/regions": {
                 "get": op("Regions this Tessera runs in (workers, shields), for region pinning and connection placement", "account", None, ok("200", "Regions", "Regions"), &[], false),
@@ -283,7 +297,18 @@ pub fn document() -> Value {
                     "state": {"type": "string"}, "credentials": {"type": "object"}, "quota": {"type": ["array", "null"]},
                     "io": {"type": ["object", "null"]}, "last_error": {"type": ["object", "null"]},
                     "token": {"type": ["object", "null"], "description": "OAuth: `{ok, code?}`; `oauth.invalid_grant` means reconnect"},
-                    "token_checked_at": {"type": ["string", "null"]}
+                    "token_checked_at": {"type": ["string", "null"]},
+                    "outage": {"oneOf": [{"$ref": "#/components/schemas/OriginOutage"}, {"type": "null"}], "description": "The open customer-origin outage: the storage is failing (not Tessera)"},
+                    "recent_outages": {"type": "array", "items": {"$ref": "#/components/schemas/OriginOutage"}, "description": "Outages of the last 30 days, newest first"}
+                }},
+                "OriginOutage": {"type": "object", "description": "The customer's storage failing, reported apart from Tessera's incidents (spec: \"Customer-origin outages are reported separately, with the provider's error\").", "properties": {
+                    "id": {"type": "string", "format": "uuid"}, "connection_id": {"type": "string", "format": "uuid"},
+                    "provider": {"type": "string"}, "source": {"const": "customer_storage"},
+                    "state": {"enum": ["open", "resolved"]},
+                    "provider_error": {"type": "object", "properties": {"code": {"type": "string", "description": "Stable code, e.g. connection.permission_denied, storage.error, agent.offline, origin.unavailable"}, "message": {"type": "string", "description": "The provider's message (URL query strings removed)"}}},
+                    "errors": {"type": "integer", "description": "Failed requests counted"},
+                    "started_at": {"type": "string", "format": "date-time"}, "last_seen_at": {"type": "string", "format": "date-time"},
+                    "resolved_at": {"type": ["string", "null"], "format": "date-time", "description": "When the storage answered again, or after 15 quiet minutes"}
                 }},
                 "CreateAsset": {"type": "object", "required": ["connection_id"], "additionalProperties": false, "properties": {
                     "connection_id": {"type": "string", "format": "uuid"},
@@ -378,6 +403,9 @@ pub fn document() -> Value {
                 "Usage": {"type": "object", "properties": {"usage": {"type": "array", "items": {"type": "object", "properties": {
                     "kind": {"type": "string", "description": "e.g. `encode.source_minutes`, `delivery.bytes`, `streaming.bytes_evicted`, `streaming.objects_evicted`, `streaming.bytes_restored`, `writeback.bytes`"}, "quantity": {"type": "number"}, "events": {"type": "integer"}
                 }}}, "streaming_copies": {"type": "object", "description": "Drive and agent videos in your own streaming buckets: resident `bytes`, `objects`, `revisions`, plus `evicted_revisions` and `idle_days` (null: never evicted)"}}},
+                "Features": {"type": "object", "properties": {"data": {"type": "array", "items": {"type": "object", "properties": {
+                    "feature": {"enum": ["vpc_workers", "ai_index", "semantic_clips", "p2p", "hdr", "per_title"]}, "enabled": {"type": "boolean"}
+                }}}}},
                 "Settings": {"type": "object", "properties": {
                     "superseded_grace_days": {"type": "integer", "minimum": 0, "maximum": 365},
                     "streaming_idle_days": {"type": ["integer", "null"], "minimum": 0, "maximum": 3650, "description": "Drive and agent videos: streaming copies nobody played for this many days are deleted from your bucket once the drive or NAS is confirmed to hold a full copy, and copied back on the next play. 0 or null (default): never."},
@@ -412,6 +440,7 @@ pub fn document() -> Value {
         }
     });
     cdn_paths(&mut doc, &with_id);
+    security_paths(&mut doc, &with_id);
     attach_examples(&mut doc);
     doc
 }
@@ -468,6 +497,48 @@ fn cdn_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
             "throughput_kbps": {"type": ["number", "null"], "description": "Last throughput a steering client reported on this pathway"}
         }},
         "created_at": {"type": "string"}, "updated_at": {"type": "string"}
+    }});
+}
+
+/// Phase 3 week 33: webhook secret rotation, data-key rotation, deletion on request.
+fn security_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
+    let mut add = |path: &str, ops: Value| doc["paths"][path] = ops;
+    add("/v1/webhook-endpoints/{id}/rotate-secret", json!({
+        "post": with_id(op("Rotate the endpoint's signing secret (returned once). Until overlap_s ends, deliveries carry two signatures (`v1,<new> v1,<old>`), so receivers switch with no failed delivery", "webhooks", Some("RotateWebhookSecret"), ok("200", "The endpoint with the new secret", "WebhookEndpoint"), &[("404", "resource.not_found"), ("422", "webhook_endpoint.invalid")], true)),
+    }));
+    add("/v1/account/rotate-data-key", json!({
+        "post": op("Give the account a new data key and re-seal every stored credential and secret with it", "account", None, json!({"200": {"description": "Rotated", "content": {"application/json": {"schema": {"type": "object", "properties": {"rotated": {"type": "boolean"}, "resealed": {"type": "object"}}}}}}}), &[], true),
+    }));
+    add("/v1/account/delete", json!({
+        "post": op("Step 1 of deleting the account (dashboard session only): a confirmation code valid 15 minutes. Nothing is deleted yet", "account", None, json!({"202": {"description": "Confirmation code", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DeletionRequest"}}}}}), &[("403", "account.session_required")], true),
+    }));
+    add("/v1/account/delete/confirm", json!({
+        "post": op("Step 2: confirm with the code and your password. Deletes D0 (keys, sessions, connections, assets, webhooks...), QoE data and shield caches, and with delete_storage_folders the folders Tessera created in your storage; your source media stays. Answers with a receipt token: GET /deletion-receipts/{id} with it", "account", Some("ConfirmDeletion"), json!({"202": {"description": "Deletion started", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DeletionStarted"}}}}}), &[("403", "account.confirmation_invalid / account.session_required")], true),
+    }));
+    let viewer = json!([{"name": "viewer_id", "in": "path", "required": true, "schema": {"type": "string", "maxLength": 128}, "description": "The viewer id your player sent; Tessera stores only its pseudonym"}]);
+    let mut del = op("Delete one viewer's QoE data (beacons, sessions and their CMCD request logs)", "analytics", None, json!({"200": {"description": "Deleted", "content": {"application/json": {"schema": {"type": "object", "properties": {"viewer_id": {"type": "string", "description": "The pseudonym"}, "sessions_deleted": {"type": "integer"}, "deleted": {"type": "boolean"}}}}}}}), &[("422", "viewer.invalid"), ("503", "analytics.unavailable")], true);
+    if let Some(Value::Array(p)) = del.get("parameters").cloned() {
+        let mut v = viewer.as_array().unwrap().clone();
+        v.extend(p);
+        del["parameters"] = v.into();
+    } else {
+        del["parameters"] = viewer;
+    }
+    add("/v1/analytics/viewers/{viewer_id}", json!({"delete": del}));
+    let schemas = &mut doc["components"]["schemas"];
+    schemas["RotateWebhookSecret"] = json!({"type": "object", "additionalProperties": false, "properties": {
+        "overlap_s": {"type": "integer", "minimum": 0, "maximum": 604800, "default": 86400, "description": "How long the old secret keeps signing"}
+    }});
+    schemas["DeletionRequest"] = json!({"type": "object", "properties": {
+        "deletion_id": {"type": "string", "format": "uuid"}, "confirmation": {"type": "string"}, "expires_at": {"type": "string"}, "confirm": {"type": "string"}
+    }});
+    schemas["ConfirmDeletion"] = json!({"type": "object", "required": ["deletion_id", "confirmation", "password"], "additionalProperties": false, "properties": {
+        "deletion_id": {"type": "string", "format": "uuid"}, "confirmation": {"type": "string"}, "password": {"type": "string", "writeOnly": true},
+        "delete_storage_folders": {"type": "boolean", "default": false, "description": "Also delete the folders Tessera created in your buckets and streaming buckets (renditions, commit records). Source media is never deleted"}
+    }});
+    schemas["DeletionStarted"] = json!({"type": "object", "properties": {
+        "receipt_id": {"type": "string", "format": "uuid"}, "receipt_token": {"type": "string", "description": "Shown once; the receipt outlives the account"},
+        "receipt_url": {"type": "string"}, "state": {"enum": ["running"]}
     }});
 }
 

@@ -1,6 +1,5 @@
-// Package tessera is the Tessera server SDK for Go: the REST API, viewer tokens for
-// signed playback IDs (Ed25519 JWS), and Standard Webhooks verification. Standard
-// library only.
+// Package tessera is the Tessera server SDK for Go: the REST API, viewer tokens for signed playback IDs (Ed25519
+// JWS), and Standard Webhooks verification. Standard library only.
 package tessera
 
 import (
@@ -204,9 +203,8 @@ func (c *Client) AnalyticsViews(ctx context.Context, params url.Values) (Object,
 	return c.Do(ctx, http.MethodGet, "/v1/analytics/views"+encodeQuery(params), nil)
 }
 
-// AnalyticsExport streams raw rows for a warehouse; params: table (sessions,
-// beacons, cmcd), format (ndjson, csv, parquet), from, to, asset_id (at most 31
-// days per call). The caller closes the reader.
+// AnalyticsExport streams raw rows for a warehouse; params: table (sessions, beacons, cmcd), format (ndjson, csv,
+// parquet), from, to, asset_id (at most 31 days per call). The caller closes the reader.
 func (c *Client) AnalyticsExport(ctx context.Context, params url.Values) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/v1/analytics/export"+encodeQuery(params), nil)
 	if err != nil {
@@ -237,9 +235,8 @@ func encodeQuery(params url.Values) string {
 
 var b64url = base64.RawURLEncoding
 
-// SignViewerToken makes a viewer token for a signed playback ID (append ?token= to
-// the HLS or DASH URL). privateKey is the seed from CreateSigningKey; audience is
-// "v" (video) or "t" (thumbnails).
+// SignViewerToken makes a viewer token for a signed playback ID (append ?token= to the HLS or DASH URL). privateKey
+// is the seed from CreateSigningKey; audience is "v" (video) or "t" (thumbnails).
 func SignViewerToken(privateKey, keyID, playbackID, audience string, ttl time.Duration) (string, error) {
 	seed, err := b64url.DecodeString(privateKey)
 	if err != nil || len(seed) != ed25519.SeedSize {

@@ -1,0 +1,43 @@
+# Tessera on-call rotation (Phase 3 week 35). The PagerDuty schedule and escalation policy behind Alertmanager's
+# `oncall-pager` receiver are kept in step with this file;
+schedule:
+  name: tessera-platform
+  timezone: UTC
+  rotation: weekly
+  # The week changes hands Monday 09:00 UTC; open incidents are handed over then.
+  handoff:
+    weekday: monday
+    time: "09:00"
+  # Primary in this order from `start`; the secondary is the next member.
+  start: "2027-01-04"
+  members:
+    - id: oncall-1
+      name: Platform engineer 1
+      pagerduty_user: PXXXXX1
+    - id: oncall-2
+      name: Platform engineer 2
+      pagerduty_user: PXXXXX2
+    - id: oncall-3
+      name: Platform engineer 3
+      pagerduty_user: PXXXXX3
+
+escalation:
+  - after_minutes: 0
+    notify: primary
+  - after_minutes: 15
+    notify: secondary
+  - after_minutes: 30
+    notify: engineering-lead
+
+# Targets the runbook `incident-process` states.
+response:
+  acknowledge_minutes: 5
+  status_page_minutes: 15
+  update_every_minutes: 30
+
+# Alertmanager receivers by severity, and the interval that holds tickets.
+routing:
+  page: oncall-pager
+  ticket: oncall-ticket
+  customer_origin: customer-support
+  quiet_hours: quiet-hours

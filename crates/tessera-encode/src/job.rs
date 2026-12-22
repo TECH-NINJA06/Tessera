@@ -1,16 +1,4 @@
 //! Production ffmpeg commands for the job graph (Phase 1).
-//!
-//! - [`fast_start_args`]: one pass over the whole source (spec: "Fast-start. One
-//!   360p rung, single pass, fast preset, encoded straight from the source"), with
-//!   the audio renditions, the poster and the thumbnail sprites from the same decode.
-//! - [`ladder_chunk_args`]: one chunk of the ladder: seek, decode once, encode every
-//!   remaining rung, warm-up and warm-down frames included (the packager drops them).
-//!
-//! Both read the source through the loopback range proxy with the demuxer pinned to
-//! the one the probe found and only file/http/tcp allowed, and write single-track
-//! fragmented MP4 (one fragment per 2 s GOP for video, ~4 s for audio) that
-//! `tessera-packager` re-cuts into CMAF segments. Video is normalized to constant
-//! frame rate (EC-M02) and rotation is applied by ffmpeg's autorotate (EC-M03).
 
 use crate::encoders::VideoEncoder;
 use crate::ffmpeg::X264Settings;
@@ -328,11 +316,8 @@ fn filter_escape(v: &str) -> String {
     esc(&esc(v, "\\':"), "\\'[],;")
 }
 
-/// EC-M08: CEA-608/708 captions carried inside the video stream (H.264/HEVC SEI,
-/// MPEG-2 user data) are frame side data, not a stream `-map` can select. The
-/// `movie` source decodes the video and exposes them as a subtitle output
-/// (`[out0+subcc]`), which ffmpeg's `cc_dec` turns into WebVTT. The source URL is
-/// the loopback range proxy, opened with the probed demuxer.
+/// EC-M08: CEA-608/708 captions carried inside the video stream (H.264/HEVC SEI, MPEG-2 user data) are frame side
+/// data, not a stream `-map` can select.
 pub fn closed_caption_args(src: &Source, path: &str) -> Vec<String> {
     let mut a = vec![s("-hide_banner"), s("-v"), s("error"), s("-nostdin"), s("-y"), s("-f"), s("lavfi"), s("-i")];
     let mut movie = format!("movie=filename={}", filter_escape(&src.url));

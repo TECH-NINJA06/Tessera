@@ -1,17 +1,5 @@
-//! `tessera-gdrive-upload`: resumable upload of one large file to Google Drive, for
-//! test fixtures such as E7's 10 GB file. OpenDAL's gdrive writer uses a single-request
-//! upload, which does not suit multi-GB files.
-//!
-//! ```text
-//! cargo run -p tessera-devtools --bin tessera-gdrive-upload -- --file D:/tessera-media/e4/moov_end_10g.mp4
-//! ```
-//!
-//! - Uses `GDRIVE_CLIENT_ID` / `GDRIVE_CLIENT_SECRET` / `GDRIVE_REFRESH_TOKEN` from
-//!   `secrets.local.env`; never prints tokens.
-//! - Uploads in chunks (multiples of 256 KiB) to a resumable session. The session URI
-//!   is kept next to the file (`<file>.gdrive-upload.json`), so a rerun resumes.
-//! - Refreshes the access token before it expires (uploads can outlast one hour).
-//! - At the end, compares Drive's `md5Checksum` with the local file.
+//! `tessera-gdrive-upload`: resumable upload of one large file to Google Drive, for test fixtures such as E7's 10 GB
+//! file. OpenDAL's gdrive writer uses a single-request upload, which does not suit multi-GB files.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

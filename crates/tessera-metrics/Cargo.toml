@@ -1,0 +1,9 @@
+[package]
+name = "tessera-metrics"
+description = "Tessera Prometheus metrics: one process-wide registry, a fixed catalog of families with bounded labels, the text exposition and a tiny /_metrics server for workers."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]

@@ -1,9 +1,4 @@
 //! The agent's tunnel: dial the relay, authenticate, serve requests, reconnect.
-//!
-//! The agent never listens. Its only socket is the UDP socket of a client-only QUIC
-//! endpoint ([`quinn::Endpoint::client`]: no server configuration, so it refuses
-//! every inbound handshake), created per dial and recorded in [`Agent::sockets`].
-//! Requests arrive as streams the relay opens inside the tunnel the agent dialed.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -321,9 +316,8 @@ impl Agent {
         let _ = reply(&mut send, &answer).await;
     }
 
-    /// A write-back request: append the `len` bytes that follow to the part file,
-    /// then answer with its size (see [`crate::proto`]). A stream that ends short
-    /// (the tunnel dropped) keeps what arrived; the writer resumes from there.
+    /// A write-back request: append the `len` bytes that follow to the part file, then answer with its size (see
+    /// [`crate::proto`]). A stream that ends short (the tunnel dropped) keeps what arrived;
     #[allow(clippy::too_many_arguments)]
     async fn receive(&self, path: &str, offset: u64, len: u64, last: bool, md5: Option<String>, recv: &mut quinn::RecvStream, conn: &quinn::Connection) -> Msg {
         use std::io::Write;

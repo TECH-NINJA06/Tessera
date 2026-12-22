@@ -1,31 +1,4 @@
 //! `tessera-e5`: Phase 0 experiment E5, "Shield hit ratio and coalescing".
-//!
-//! Spec method: 10,000 simulated viewers on 50 assets, Zipf popularity. Pass: origin
-//! request rate at or under 1% of viewer requests.
-//!
-//! The chain is the spec's request path:
-//!
-//! viewers → CDN edges (simulated, in process) → `tessera-shield` (real Pingora
-//! process) → synthetic origin (in process).
-//!
-//! - **Origin:** a synthetic origin that generates deterministic bytes, counts every
-//!   request, and adds latency like an object store.
-//! - **Viewers:** each joins during the ramp, picks an asset by Zipf popularity and a
-//!   rung by a fixed distribution, may seek, watches for an exponentially distributed
-//!   time, and requests one video and one audio segment every segment duration.
-//!   Payloads are scaled down (`--scale`) so the test is about request counts, not
-//!   bandwidth.
-//! - **Edges:** each holds what passed through it and collapses concurrent identical
-//!   misses, as CDNs do.
-//!
-//! Reported: hit ratios per layer, coalescing, origin requests vs viewer requests (the
-//! spec metric), and vs the **compulsory floor**. The floor is the number of distinct
-//! slices viewers asked for. No cache can go below it, so origin/floor measures the
-//! shield itself, while floor/viewers measures the workload.
-//!
-//! ```text
-//! tessera-e5 --viewers 10000 --assets 50 --duration 180
-//! ```
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -267,9 +240,8 @@ const CLUSTER_KEY: &str = "e5-cluster-key";
 struct Load {
     cat: Catalog,
     http: reqwest::Client,
-    /// Shield nodes; each request goes to a random live one (a load balancer / CDN
-    /// origin group). A failed connection marks the node down and is retried once on
-    /// another (one segment retry).
+    /// Shield nodes; each request goes to a random live one (a load balancer / CDN origin group). A failed connection
+    /// marks the node down and is retried once on another (one segment retry).
     shields: Vec<String>,
     down: Vec<AtomicBool>,
     retries: AtomicU64,

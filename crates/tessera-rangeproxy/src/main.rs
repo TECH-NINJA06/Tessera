@@ -1,9 +1,4 @@
 //! `tessera-rangeproxy`
-//!
-//! ```text
-//! tessera-rangeproxy serve --conn local-media --path big.mp4        # serve one source
-//! tessera-rangeproxy e4 --conn local-media --path a.mp4 --path b.mkv  # run experiment E4
-//! ```
 
 use std::path::PathBuf;
 use std::process::Stdio;

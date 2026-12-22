@@ -1,31 +1,4 @@
 //! Loopback range proxy (spec: "Worker sandbox"; Phase 0 E4).
-//!
-//! The worker supervisor serves the job's source at `http://127.0.0.1:<port>/src`
-//! with full HTTP Range support. Each range request becomes connector reads, block
-//! aligned, through a small D1 block cache with single-flight, so ffmpeg can seek
-//! freely: MP4/MOV with the moov atom at the end, MKV and MXF all work without pipes
-//! and without downloading the file. ffmpeg never sees credentials.
-//!
-//! ffmpeg always asks for open-ended ranges (`bytes=N-`) and hangs up when it seeks.
-//! Whatever the proxy has pushed into the HTTP stack and TCP buffers by then was
-//! read from origin for nothing; on Windows loopback that was ~1 MiB per abandoned
-//! request regardless of socket options. So the proxy bounds its own commitment
-//! instead of relying on TCP backpressure (E4 findings):
-//!
-//! - **Bounded responses**: a ranged request is answered with a 206 covering at most
-//!   a window (64 KiB to start). A request continuing exactly where the last window
-//!   ended gets double the window, up to 16 MiB, so sequential decoding ramps up
-//!   quickly. ffmpeg follows short 206s when run with `-reconnect 1`
-//!   ([`ProxyConfig::ffmpeg_input_options`]); the worker always passes it.
-//! - Blocks are small (64 KiB), bounding the origin cost of each abandoned request.
-//! - Read-ahead is adaptive: a response that has streamed `n` blocks keeps up to
-//!   `min(n, max_readahead_blocks)` blocks ahead *within its window*, fetched as one
-//!   origin read per run (up to 4 MiB), so object stores still see large GETs.
-//! - hyper's per-connection write buffer is capped (default ~400 KB) and sockets get
-//!   a small SO_SNDBUF, which also helps where the OS honors it.
-//!
-//! Spike limitations (to address in Phase 1): D1 is in memory, not encrypted NVMe;
-//! reads are not pinned to the source's version (If-Match), see EC-S02.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -81,9 +54,8 @@ impl Default for ProxyConfig {
 }
 
 impl ProxyConfig {
-    /// ffmpeg/ffprobe input options the worker must pass when reading through this
-    /// proxy. With bounded responses ffmpeg sees a 206 shorter than it asked for and
-    /// needs `-reconnect 1` to continue from where it ended.
+    /// ffmpeg/ffprobe input options the worker must pass when reading through this proxy. With bounded responses
+    /// ffmpeg sees a 206 shorter than it asked for and needs `-reconnect 1` to continue from where it ended.
     pub fn ffmpeg_input_options(&self) -> Vec<String> {
         if self.window_initial > 0 {
             vec!["-reconnect".into(), "1".into()]
@@ -255,11 +227,8 @@ impl Inner {
         self.inflight.lock().unwrap().contains_key(&idx) || self.cache_contains(idx)
     }
 
-    /// Start (or join) one origin read covering blocks `first..first+count`, trimmed
-    /// to the object and to the leading run of blocks that are neither cached nor in
-    /// flight. Every block in the run gets its own shared future so any reader can
-    /// join it (single-flight). The read runs as its own task, so it completes and is
-    /// cached even if the requesting client hangs up. Returns block `first`'s future.
+    /// Start (or join) one origin read covering blocks `first..first+count`, trimmed to the object and to the leading
+    /// run of blocks that are neither cached nor in flight.
     fn fetch_run(self: &Arc<Self>, first: u64, count: u64) -> BlockFut {
         let bs = self.cfg.block_size;
         let mut inflight = self.inflight.lock().unwrap();
@@ -341,9 +310,8 @@ impl Inner {
         self.fetch_run(idx, 1).await
     }
 
-    /// Keep up to `window` blocks after `idx` (and not past `last`) cached or in
-    /// flight. Refills only when less than half the window remains, so origin reads
-    /// come in runs rather than one block at a time.
+    /// Keep up to `window` blocks after `idx` (and not past `last`) cached or in flight. Refills only when less than
+    /// half the window remains, so origin reads come in runs rather than one block at a time.
     fn ensure_ahead(self: &Arc<Self>, idx: u64, window: u64, last: u64) {
         if window == 0 {
             return;
@@ -637,9 +605,8 @@ impl RangeProxy {
         let send_buffer = inner.cfg.send_buffer as usize;
         let http_buf = (inner.cfg.http_buffer as usize).max(8192);
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
-        // hyper is driven directly (not via axum::serve) so its per-connection write
-        // buffer can be capped: the ~400 KB default is pure waste for every request
-        // ffmpeg abandons (E4 finding).
+        // hyper is driven directly (not via axum::serve) so its per-connection write buffer can be capped: the ~400
+        // KB default is pure waste for every request ffmpeg abandons (E4 finding).
         let task = tokio::spawn(async move {
             loop {
                 let (tcp, _) = tokio::select! {

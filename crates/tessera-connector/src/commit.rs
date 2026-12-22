@@ -1,20 +1,4 @@
 //! Commit protocol (spec: "Asset model and commit protocol").
-//!
-//! 1. Every output object is written and recorded (size + checksum) by the caller.
-//! 2. Each object is verified ([`crate::verify`]).
-//! 3. `tessera.json` is written last: create-only (If-None-Match) where the provider
-//!    enforces it, otherwise stat-check + write + read-back.
-//! 4. (Caller) D0 is updated and the webhook emitted.
-//!
-//! **Sealed commit records.** `tessera.json` carries a SHA-256 of its own body, and a
-//! reader treats a record that does not parse or does not match its seal as *not
-//! committed*. Writing a file is not atomic on every backend: OpenDAL's local-fs
-//! create-only write opens the target with `create_new` and then writes, so a crash in
-//! between leaves an empty or torn `tessera.json` in place. Object stores only expose
-//! complete objects, but the seal makes the rule hold everywhere. A torn record found
-//! at commit time is deleted and the commit retried, so a crash never blocks a
-//! revision for good. Experiment E6 kills workers at random points to prove that no
-//! reader ever sees a partial revision.
 
 use bytes::Bytes;
 use serde::Serialize;
@@ -100,9 +84,13 @@ pub enum CommitRead {
     Committed(serde_json::Value),
 }
 
-/// Verify records 16 at a time. (Batches of `join_all` rather than a stream
-/// combinator: futures built by a closure kept inside a stream are not provably
-/// `Send` when borrowed, which callers spawned onto tokio need.)
+/// A provider error worth another try (timeouts, 5xx, throttling).
+fn transient(e: &ConnectorError) -> bool {
+    matches!(e, ConnectorError::Throttled(_)) || e.opendal().is_some_and(|o| o.is_temporary())
+}
+
+/// Verify records 16 at a time. (Batches of `join_all` rather than a stream combinator: futures built by a closure
+/// kept inside a stream are not provably `Send` when borrowed, which callers spawned onto tokio need.)
 async fn verify_all(
     conn: &Connection,
     records: &[ObjectRecord],
@@ -147,9 +135,8 @@ pub async fn is_committed(
     ))
 }
 
-/// Commit a revision folder. `revision_prefix` is `<root>/<asset_id>/<revision_id>`
-/// relative to the connection root; `records` are the objects already written;
-/// `body` becomes the sealed `tessera.json`.
+/// Commit a revision folder. `revision_prefix` is `<root>/<asset_id>/<revision_id>` relative to the connection root;
+/// `records` are the objects already written; `body` becomes the sealed `tessera.json`.
 pub async fn commit_revision(
     conn: &Connection,
     revision_prefix: &str,
@@ -173,6 +160,7 @@ pub async fn commit_revision(
     let path = commit_path(revision_prefix);
     let sealed = seal(body);
     let mut repaired = false;
+    let mut transient_retries = 0;
     let mode = loop {
         let attempt = if caps.conditional_write.effective() {
             match conn.write_if_not_exists(&path, sealed.clone()).await {
@@ -190,6 +178,17 @@ pub async fn commit_revision(
         };
         match attempt {
             Ok(mode) => break mode,
+            // A create-only write is not retried blindly: after a timeout or a 429 the record may or may not have landed. Look: our own record
+            // means done; nothing there means write again (week 34 chaos: provider faults).
+            Err(Some(e)) if transient(&e) && transient_retries < 3 => {
+                transient_retries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(200 * transient_retries)).await;
+                match read_commit(conn, revision_prefix).await? {
+                    CommitRead::Committed(b) if &b == body => break CommitMode::ConditionalWrite,
+                    CommitRead::Committed(_) => return Err(CommitError::AlreadyCommitted(path)),
+                    CommitRead::Absent | CommitRead::Torn(_) => continue,
+                }
+            }
             Err(Some(e)) => return Err(e.into()),
             // A record is already there: committed, or torn by an earlier crash.
             Err(None) => match read_commit(conn, revision_prefix).await? {
@@ -217,17 +216,8 @@ pub async fn commit_revision(
     })
 }
 
-/// Commit generation `generation` of a revision (spec: "A lazy revision stays
-/// committed while rungs are added; each addition is a new tessera.json
-/// generation"). `body` must carry `"generation": generation`.
-///
-/// - Generation 1 is [`commit_revision`]: create-only.
-/// - Generation `n > 1` replaces a committed generation `n - 1`: conditional on its
-///   ETag (If-Match) where the provider supports it, else overwrite and read back.
-///   Object stores replace objects atomically; `fs` connections use OpenDAL's
-///   atomic write directory, so a reader sees the old record or the new one.
-/// - Re-committing an identical body is a no-op success, so a step retried after a
-///   crash that happened right after its commit converges.
+/// Commit generation `generation` of a revision (spec: "A lazy revision stays committed while rungs are added; each
+/// addition is a new tessera.json generation"). `body` must carry `"generation": generation`.
 pub async fn commit_generation(
     conn: &Connection,
     revision_prefix: &str,

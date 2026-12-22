@@ -1,15 +1,5 @@
-//! Webhooks (Phase 2 week 22; spec: "Signed with the Standard Webhooks scheme
-//! (webhook-id, webhook-timestamp, webhook-signature), so customers verify with
-//! existing libraries"; "At-least-once delivery, retries with exponential backoff
-//! for 72 h, then a dead-letter view in the dashboard with replay").
-//!
-//! - `POST /v1/webhook-endpoints {url, event_types?}` returns the signing secret
-//!   (`whsec_…`) once; it is stored sealed with the tenant's data key.
-//! - Events are written to an outbox in the same transaction as the change they
-//!   announce ([`tessera_db::webhooks::emit`]); the dispatcher here delivers them.
-//! - Signature: `v1,` + base64(HMAC-SHA256(secret, "{id}.{timestamp}.{body}")).
-//! - Retries: 5 s, 5 min, 30 min, 2 h, 5 h, then every 10 h, until 72 h after the
-//!   event; then the delivery is `failed` (dead letter) and can be replayed.
+//! Webhooks (Phase 2 week 22; spec: "Signed with the Standard Webhooks scheme (webhook-id, webhook-timestamp,
+//! webhook-signature), so customers verify with existing libraries";
 
 use std::time::Duration;
 
@@ -57,13 +47,63 @@ pub fn sign(secret: &str, id: &str, timestamp: i64, body: &[u8]) -> Result<Strin
 }
 
 fn endpoint_view(e: &EndpointRow) -> Value {
+    let previous = e.previous_secret_expires_at.filter(|t| *t > OffsetDateTime::now_utc());
     json!({
         "id": e.id,
         "url": e.url,
         "event_types": e.event_types,
         "state": e.state,
         "created_at": ts(e.created_at),
+        "previous_secret_expires_at": previous.map(ts),
     })
+}
+
+/// Longest overlap of a secret rotation.
+pub const MAX_OVERLAP_S: u64 = 7 * 24 * 3600;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateSecret {
+    /// How long the old secret keeps signing (default 24 h, at most 7 days; 0 ends
+    /// it at once).
+    #[serde(default)]
+    pub overlap_s: Option<u64>,
+}
+
+/// `POST /v1/webhook-endpoints/{id}/rotate-secret`: a new signing secret, shown once.
+pub async fn rotate_secret(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, Problem> {
+    let id = path_id(&id, "webhook endpoint")?;
+    // The body is optional.
+    let req: RotateSecret = if body.is_empty() {
+        RotateSecret::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| Problem::new(StatusCode::UNPROCESSABLE_ENTITY, "request.invalid_body", "Invalid request body").detail(e.to_string()))?
+    };
+    let overlap = req.overlap_s.unwrap_or(24 * 3600);
+    if overlap > MAX_OVERLAP_S {
+        return Err(Problem::invalid("webhook_endpoint.invalid", vec![FieldError::new("overlap_s", format!("at most {MAX_OVERLAP_S}"))]));
+    }
+    let tenant = auth.tenant_id;
+    let mut tx = state.db.tenant_tx(tenant).await?;
+    let ep = hooks::get_endpoint(&mut tx, tenant, id).await?.ok_or_else(|| Problem::not_found("webhook endpoint"))?;
+    let secret = format!("whsec_{}", STANDARD.encode(rand_bytes()));
+    let dek = state.tenant_dek(&mut tx, tenant).await?;
+    let sealed = vault::seal(&dek, &vault::credentials_aad(tenant, id), secret.as_bytes());
+    drop(dek);
+    let until = OffsetDateTime::now_utc() + Duration::from_secs(overlap);
+    let row = hooks::rotate_secret(&mut tx, tenant, id, &sealed, &ep.secret, until)
+        .await?
+        .ok_or_else(|| Problem::not_found("webhook endpoint"))?;
+    tx.commit().await?;
+    let mut v = endpoint_view(&row);
+    v["secret"] = secret.into();
+    Ok(Json(v))
 }
 
 fn delivery_view(d: &Delivery) -> Value {
@@ -213,7 +253,9 @@ pub async fn dispatch_once(state: &AppState) -> Result<DispatchReport, Problem> 
     let mut c = state.db.pool().acquire().await?;
     let due = hooks::due(&mut c).await?;
     drop(c);
-    let http = reqwest::Client::builder()
+    // Development mode delivers to local receivers; otherwise public addresses only.
+    let builder = if state.config.dev_mode { reqwest::Client::builder() } else { tessera_connector::egress::public_client() };
+    let http = builder
         .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -224,11 +266,21 @@ pub async fn dispatch_once(state: &AppState) -> Result<DispatchReport, Problem> 
         async move { deliver(&state, &http, tenant, &event, endpoint).await }
     }))
     .await;
+    let attempts = |result: &str| tessera_metrics::counter(&tessera_metrics::catalog::WEBHOOK_ATTEMPTS, &[result]).inc();
     for r in results {
         match r {
-            Ok(Outcome::Delivered) => report.delivered += 1,
-            Ok(Outcome::Retry) => report.retrying += 1,
-            Ok(Outcome::DeadLetter) => report.dead_lettered += 1,
+            Ok(Outcome::Delivered) => {
+                report.delivered += 1;
+                attempts("delivered");
+            }
+            Ok(Outcome::Retry) => {
+                report.retrying += 1;
+                attempts("retry");
+            }
+            Ok(Outcome::DeadLetter) => {
+                report.dead_lettered += 1;
+                attempts("dead_letter");
+            }
             Ok(Outcome::Skipped) => {}
             Err(p) => tracing::warn!(error = %p.title, detail = ?p.detail, "webhook delivery bookkeeping failed"),
         }
@@ -261,13 +313,42 @@ async fn deliver(state: &AppState, http: &reqwest::Client, tenant: Uuid, event: 
         finish(false, None, Some("endpoint deleted".into()), None).await?;
         return Ok(Outcome::DeadLetter);
     };
-    let secret = vault::open(&dek, &vault::credentials_aad(tenant, endpoint), &ep.secret)
-        .map_err(|_| Problem::internal("webhook secret unreadable"))?;
+    let aad = vault::credentials_aad(tenant, endpoint);
+    let open = |sealed: &[u8]| {
+        vault::open(&dek, &aad, sealed)
+            .map(|s| tessera_core::SecretString::new(String::from_utf8_lossy(&s).into_owned()))
+            .map_err(|_| Problem::internal("webhook secret unreadable"))
+    };
+    let mut secrets = vec![open(&ep.secret)?];
+    // During a rotation's overlap the old secret signs too.
+    if let (Some(prev), Some(until)) = (&ep.previous_secret, ep.previous_secret_expires_at)
+        && until > OffsetDateTime::now_utc()
+    {
+        secrets.push(open(prev)?);
+    }
     drop(dek);
-    let secret = String::from_utf8_lossy(&secret).into_owned();
     let body = serde_json::to_vec(&d.payload.0).expect("payload serializes");
+    if d.attempts == 0 {
+        // Event to first attempt: Tessera's part of "p99 under 60 s from event"; a
+        // customer endpoint that refuses is retried on its own schedule.
+        let waited = (OffsetDateTime::now_utc() - d.event_created_at).as_seconds_f64().max(0.0);
+        tessera_metrics::histogram(&tessera_metrics::catalog::WEBHOOK_LATENCY, &[]).observe(waited);
+    }
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    let signature = sign(&secret, &d.event_id, now, &body).map_err(Problem::internal)?;
+    // Literal addresses skip the resolver: check them here (saved URLs were checked
+    // already; this is the second line).
+    if !state.config.dev_mode && !tessera_connector::egress::literal_ok(&ep.url) {
+        let next = Some(OffsetDateTime::now_utc() + backoff(d.attempts as u32 + 1)).filter(|n| *n <= d.event_created_at + RETRY_WINDOW);
+        let outcome = if next.is_some() { Outcome::Retry } else { Outcome::DeadLetter };
+        finish(false, None, Some("egress refused: not a public address".into()), next).await?;
+        return Ok(outcome);
+    }
+    let signature = secrets
+        .iter()
+        .map(|s| sign(s.expose(), &d.event_id, now, &body))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(Problem::internal)?
+        .join(" ");
     let sent = http
         .post(&ep.url)
         .header("content-type", "application/json")

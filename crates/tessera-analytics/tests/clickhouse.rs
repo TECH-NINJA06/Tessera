@@ -1,6 +1,5 @@
-//! Against a real ClickHouse: TESSERA_CLICKHOUSE_URL / _USER / _PASSWORD from the
-//! environment or secrets.local.env; skipped when unset. Each test uses a throwaway
-//! database.
+//! Against a real ClickHouse: TESSERA_CLICKHOUSE_URL / _USER / _PASSWORD from the environment or secrets.local.env;
+//! skipped when unset. Each test uses a throwaway database.
 
 use std::time::Duration;
 

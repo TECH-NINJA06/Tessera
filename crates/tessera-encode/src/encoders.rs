@@ -1,9 +1,4 @@
 //! Which video encoders this ffmpeg has (spec: "AV1 (SVT-AV1) ladder", opt-in).
-//!
-//! AV1 prefers `libsvtav1` (the spec's encoder: fast, multi-threaded) and falls back
-//! to `libaom-av1` in real-time mode (`cpu-used 8`, row multi-threading, tiles),
-//! which builds such as gyan.dev's "essentials" ship instead. Detection runs
-//! `ffmpeg -encoders` once per binary and is cached for the process.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};

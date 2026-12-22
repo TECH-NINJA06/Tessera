@@ -1,0 +1,10 @@
+DROP FUNCTION IF EXISTS tessera_slo_webhooks(timestamptz);
+DROP FUNCTION IF EXISTS tessera_slo_jobs(timestamptz);
+DROP FUNCTION IF EXISTS tessera_job_queue();
+DROP FUNCTION IF EXISTS tessera_origin_outages_sweep(double precision);
+DROP FUNCTION IF EXISTS tessera_origin_outage_summary();
+DROP TABLE IF EXISTS origin_outages;
+DROP TABLE IF EXISTS status_incident_updates;
+DROP TABLE IF EXISTS status_incidents;
+DROP TABLE IF EXISTS slo_samples;
+DROP TABLE IF EXISTS status_samples;

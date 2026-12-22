@@ -1,6 +1,4 @@
-// End-to-end check of the SDK against a running Tessera (dev mode). Environment:
-// TESSERA_BASE_URL, TESSERA_EDGE_URL, TESSERA_API_KEY, TESSERA_FS_DIR, TESSERA_SOURCE,
-// and a sample webhook: WEBHOOK_SECRET, WEBHOOK_ID, WEBHOOK_TS, WEBHOOK_BODY, WEBHOOK_SIG.
+// End-to-end check of the SDK against a running Tessera (dev mode).
 
 import { Tessera, TesseraError, signViewerToken, verifyWebhook } from "../src/index.ts";
 

@@ -1,27 +1,22 @@
-//! Tessera's job graph (spec: "Workflow: job graph probe -> fast-start -> chunk
-//! encodes -> package -> commit; retries and timeouts per step").
-//!
-//! - [`steps`]: the steps as plain, idempotent async functions that record their
-//!   own outcome in D0.
-//! - `temporal` (feature `temporal`): production engine (OQ-3, decided at the Phase 0 gate): one
-//!   workflow per revision, one activity per step.
-//! - [`Orchestrator::Inline`]: the same steps in-process with bounded retries, for
-//!   tests and for running without a Temporal server. No durability: a restart
-//!   loses in-flight jobs.
+//! Tessera's job graph (spec: "Workflow: job graph probe -> fast-start -> chunk encodes -> package -> commit; retries
+//! and timeouts per step").
 
 use std::sync::Arc;
 use std::time::Duration;
 
 pub mod d1;
 pub mod d3;
+pub mod grants;
 pub mod media;
 pub mod placement;
 pub mod recovery;
+pub mod slo;
 pub mod steps;
 #[cfg(feature = "temporal")]
 pub mod temporal;
 pub mod writeback;
 
+pub use grants::CredentialSource;
 pub use media::MediaConfig;
 pub use placement::{PlaceError, Placement};
 pub use steps::{AssetJob, Deps, ProbeOutcome, RungJob, StepError};
@@ -98,9 +93,8 @@ impl Orchestrator {
     }
 }
 
-/// Restart the job graphs of revisions left in flight by a crash. Temporal resumes
-/// its own workflows; starting one that is still running is refused, harmlessly.
-/// Each goes back to its placement's region.
+/// Restart the job graphs of revisions left in flight by a crash. Temporal resumes its own workflows; starting one
+/// that is still running is refused, harmlessly. Each goes back to its placement's region.
 pub async fn resume_in_flight(o: &Orchestrator, db: &tessera_db::Db, regions: &tessera_core::region::Regions) -> anyhow::Result<usize> {
     let jobs = recovery::in_flight(db).await?;
     let rung_jobs = recovery::rung_jobs_in_flight(db).await?;

@@ -1,14 +1,5 @@
-//! `tessera-relay`: a regional relay. Accepts local agents' QUIC tunnels on UDP and
-//! serves Tessera's workers on an internal HTTP port (keep it on a private network).
-//!
-//! ```text
-//! TESSERA_DATABASE_URL=postgres://tessera_app@db/tessera TESSERA_RELAY_KEY=... \
-//! tessera-relay --listen 0.0.0.0:4433 --http 10.0.0.5:7400 --cert relay.pem --key relay.key
-//! ```
-//!
-//! Workers and the API reach it with `TESSERA_RELAY_URL=http://10.0.0.5:7400` and the
-//! same `TESSERA_RELAY_KEY`. Agents pin the certificate fingerprint printed at start,
-//! or trust its CA.
+//! `tessera-relay`: a regional relay. Accepts local agents' QUIC tunnels on UDP and serves Tessera's workers on an
+//! internal HTTP port (keep it on a private network).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -69,6 +60,18 @@ async fn main() -> anyhow::Result<()> {
         },
         Arc::new(DbDirectory { db }),
     )?;
+    // Rotation: earlier keys still accepted (TESSERA_RELAY_KEYS_PREVIOUS, comma-separated).
+    let previous: Vec<SecretString> = std::env::var("TESSERA_RELAY_KEYS_PREVIOUS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(SecretString::new)
+        .collect();
+    if !previous.is_empty() {
+        tracing::info!(count = previous.len(), "previous relay keys accepted until removed");
+    }
+    relay.accept_previous_keys(previous);
     tracing::info!(quic = %relay.quic_addr(), http = %a.http, "relay listening");
     let listener = tokio::net::TcpListener::bind(a.http).await?;
     axum::serve(listener, tessera_relay::http::router(relay))

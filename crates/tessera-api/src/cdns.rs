@@ -1,22 +1,5 @@
-//! `/v1/cdns`: a tenant's CDNs in front of the playback edge, their token keys and
-//! health (Phase 3 week 31: "Common Access Token; second CDN; content steering
-//! failover"; spec: "For multi-CDN setups, Tessera also issues CTA-5007 Common
-//! Access Tokens").
-//!
-//! Each CDN is a content steering pathway ([`crate::steering`]) named by `name`,
-//! pulling from the edge (`<base_url>/<playback id>/...` maps to the edge's
-//! `/<playback id>/...`). Media URLs on it carry the edge's derived token `t` and
-//! the CDN's own token: a CAT in `cat` (`token_type: cat`, CTA-5007) or the HMAC
-//! CDN token in `ct` (`token_type: hmac`, the scheme of `deploy/cdn`), scoped to
-//! `<base path>/<playback id>/`.
-//!
-//! - Keys: 32 random bytes (or the customer's own), shown once, sealed with the
-//!   tenant's data key. Rotation adds a key that signs at once; older keys verify
-//!   for `grace_seconds` more.
-//! - Health: every enabled CDN is probed (`GET <base_url>/_health`, which the CDN
-//!   forwards to the edge) on an interval; with ClickHouse, the player error rate
-//!   per CDN over the last two minutes counts too. `enabled: false` is the manual
-//!   switch. Steering orders pathways by health, priority and weight.
+//! `/v1/cdns`: a tenant's CDNs in front of the playback edge, their token keys and health (Phase 3 week 31: "Common
+//! Access Token; second CDN; content steering failover";
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -205,17 +188,14 @@ pub fn order(state: &AppState, cdns: &[Cdn], current: Option<&str>, session: &st
     crate::steering::order(&cands, current, session)
 }
 
-fn key_aad(tenant: Uuid, kid: &str) -> Vec<u8> {
+pub(crate) fn key_aad(tenant: Uuid, kid: &str) -> Vec<u8> {
     format!("tessera:cdn-key:v1:{tenant}:{kid}").into_bytes()
 }
 
 /// Probe every enabled CDN every `every`; with ClickHouse, also read player errors
 /// per CDN.
 pub async fn health_loop(state: AppState, every: Duration) {
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2).min(every * 4))
-        .build()
-        .expect("http client");
+    let http = probe_client(&state, Duration::from_secs(2).min(every * 4));
     loop {
         if let Err(e) = probe_once(&state, &http).await {
             tracing::warn!(error = %e, "CDN health round failed");
@@ -224,12 +204,23 @@ pub async fn health_loop(state: AppState, every: Duration) {
     }
 }
 
-async fn probe_once(state: &AppState, http: &reqwest::Client) -> anyhow::Result<()> {
+/// The prober's client: public addresses only outside development mode, never a redirect.
+pub fn probe_client(state: &AppState, timeout: Duration) -> reqwest::Client {
+    let builder = if state.config.dev_mode { reqwest::Client::builder() } else { tessera_connector::egress::public_client() };
+    builder.timeout(timeout).redirect(reqwest::redirect::Policy::none()).build().expect("http client")
+}
+
+/// One probe round over every enabled CDN.
+pub async fn probe_once(state: &AppState, http: &reqwest::Client) -> anyhow::Result<()> {
     let mut c = state.db.pool().acquire().await?;
     let targets = cdns::probe_targets(&mut c).await?;
     drop(c);
     let probes = targets.iter().map(|(id, _, base)| async move {
         let started = Instant::now();
+        // Literal addresses skip the resolver (saved URLs were checked already).
+        if !state.config.dev_mode && !tessera_connector::egress::literal_ok(base) {
+            return (*id, Err("connection failed".to_string()), started.elapsed());
+        }
         let r = http.get(format!("{}/_health", base.trim_end_matches('/'))).send().await;
         let outcome = match r {
             Ok(r) if r.status().is_success() => Ok(()),
@@ -341,11 +332,18 @@ fn invalid(field: &str, message: &str) -> Problem {
     Problem::invalid("cdn.invalid", vec![FieldError::new(field, message)])
 }
 
-fn check_base_url(state: &AppState, raw: &str) -> Result<String, Problem> {
+async fn check_base_url(state: &AppState, raw: &str) -> Result<String, Problem> {
     let u = url::Url::parse(raw).map_err(|_| invalid("base_url", "must be an absolute URL"))?;
     let scheme_ok = u.scheme() == "https" || (state.config.dev_mode && u.scheme() == "http");
-    if !scheme_ok || u.host_str().is_none() || u.query().is_some() || u.fragment().is_some() || !u.username().is_empty() {
+    if !scheme_ok || u.host_str().is_none() || u.query().is_some() || u.fragment().is_some() || !u.username().is_empty() || u.password().is_some() {
         return Err(invalid("base_url", "must be https://host[/path], without query, fragment or credentials"));
+    }
+    if !state.config.dev_mode {
+        let origin = format!("https://{}", u.host_str().unwrap_or_default());
+        let literal_ok = tessera_connector::provider::check_endpoint(&origin, false).is_ok();
+        if !literal_ok || tessera_connector::egress::check_url(u.as_str()).await.is_err() {
+            return Err(invalid("base_url", "must be a public host"));
+        }
     }
     // The parsed form: quotes and spaces are percent-encoded, so it is safe in manifests.
     Ok(u.as_str().trim_end_matches('/').to_string())
@@ -438,7 +436,7 @@ pub async fn create(
     if !name_ok {
         return Err(invalid("name", "1-32 of a-z, 0-9, '.', '_', '-', starting with a letter or digit (it is the steering pathway id)"));
     }
-    let base_url = check_base_url(&state, &body.base_url)?;
+    let base_url = check_base_url(&state, &body.base_url).await?;
     let token_type = body.token_type.as_deref().unwrap_or("cat");
     if !["cat", "hmac"].contains(&token_type) {
         return Err(invalid("token_type", "cat or hmac"));
@@ -503,7 +501,10 @@ pub async fn patch(
     ApiJson(body): ApiJson<PatchCdn>,
 ) -> Result<Json<Value>, Problem> {
     let id = path_id(&id, "CDN")?;
-    let base_url = body.base_url.as_deref().map(|u| check_base_url(&state, u)).transpose()?;
+    let base_url = match body.base_url.as_deref() {
+        Some(u) => Some(check_base_url(&state, u).await?),
+        None => None,
+    };
     check_ranges(body.priority, body.weight)?;
     let mut tx = state.db.tenant_tx(auth.tenant_id).await?;
     let row = cdns::update(&mut tx, auth.tenant_id, id, base_url.as_deref(), body.priority, body.weight, body.enabled)

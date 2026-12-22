@@ -3,9 +3,8 @@
 use serde::Deserialize;
 use zeroize::Zeroize;
 
-/// A string that prints as `[redacted]` and is wiped from memory on drop. It can be
-/// deserialized (request bodies carry credentials in) but not serialized, so it
-/// cannot leak into a response or a JSON log by accident.
+/// A string that prints as `[redacted]` and is wiped from memory on drop. It can be deserialized (request bodies
+/// carry credentials in) but not serialized, so it cannot leak into a response or a JSON log by accident.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct SecretString(String);
@@ -37,9 +36,8 @@ impl Drop for SecretString {
     }
 }
 
-/// Replace every occurrence of each secret in `text` with `[redacted]`. Used on
-/// provider error messages before they are stored or returned: an S3 error body,
-/// for example, echoes the access key id.
+/// Replace every occurrence of each secret in `text` with `[redacted]`. Used on provider error messages before they
+/// are stored or returned: an S3 error body, for example, echoes the access key id.
 pub fn redact(text: &str, secrets: &[&str]) -> String {
     let mut out = text.to_string();
     for s in secrets {

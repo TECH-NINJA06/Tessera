@@ -1,14 +1,4 @@
 //! Chunk planning (spec: "Chunked encoding").
-//!
-//! Everything is in frames so boundaries are exact at any frame rate: a GOP is
-//! `round(2 s × fps)` frames, a segment two GOPs, a chunk 30 GOPs (60 s nominal).
-//! Chunk `k > 0` is encoded starting `warmup` frames early; those frames prime the
-//! encoder's lookahead and VBV and are dropped from the output.
-//!
-//! Every chunk but the last can also be encoded `warmdown` frames past its end and
-//! those frames dropped. GOPs are closed at the boundary, so no kept frame refers to
-//! them; they only give x264's lookahead (mbtree, VBV planning) a future to see. E1
-//! found that the last frames of a chunk otherwise lose quality.
 
 use serde::Serialize;
 

@@ -1,12 +1,4 @@
 //! Cut ffmpeg's fragments into CMAF segments on the global grid.
-//!
-//! Video: every chunk encode yields `[warm-up GOP][kept GOPs...][warm-down GOP]`
-//! (closed GOPs forced on the global grid, one fragment each). [`cut_video`] drops
-//! the warm frames at fragment boundaries, without re-encoding, and groups the kept
-//! GOPs into segments of `frames_per_segment` frames, re-timed so frame `k` of the
-//! chunk lands at global frame `first_frame + k`. Segment `n` (1-based) always
-//! covers global frames `[(n-1)·F, n·F)`, so segments from different chunks, and
-//! from different rungs, line up exactly.
 
 use crate::mp4::{Fmp4, Mp4Error};
 

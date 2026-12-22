@@ -1,35 +1,5 @@
-// <tessera-player>: Tessera's web player (spec: "web player wrapping hls.js and
-// Shaka, with token refresh, QoE beacons, CMCD, captions and accessible controls").
-//
-//   <script type="module" src="/tessera-player.js"></script>
-//   <tessera-player edge="https://edge.example" playback-id="AbC…" token="eyJ…"
-//                   token-url="/api/viewer-token?playback_id=AbC…"></tessera-player>
-//
-// Attributes:
-// - `edge`, `playback-id`: the edge base URL and the playback ID;
-// - `token`: a viewer token (signed playback IDs); `token-url`: your endpoint that
-//   returns `{"token": "…"}`, called when the edge refuses an expired token;
-// - `format`: `hls` (default) or `dash`; `autoplay`, `muted`, `loop`;
-// - `beacons="off"` disables QoE beacons;
-// - `viewer-id`: your id for the viewer (unique-viewer counts). The edge hashes it
-//   with your tenant id before storing it; still, prefer an opaque id to an email.
-//
-// Playback: Safari plays HLS natively; elsewhere hls.js (HLS) or Shaka (DASH),
-// loaded from jsDelivr on first use. Captions come from the manifest (WebVTT) and
-// show in the native controls, which are keyboard and screen-reader accessible.
-// CMCD (session id, content id) rides on every request. Beacons go to
-// `<edge>/<playback-id>/beacon` every 10 s and on events.
-//
-// Codecs (week 29): assets may carry an AV1 ladder next to the H.264 one. The
-// player keeps one codec family per session: AV1 where `MediaSource.isTypeSupported`
-// says it decodes, else H.264. If AV1 then decodes poorly (EC-M09: over 10% of
-// frames dropped), the session falls back to H.264 and reloads in place; QoE
-// beacons name the rung with its family (`av1_720p`), so the fallback shows there.
-//
-// Content steering (week 31): with several CDNs the manifests list one pathway per
-// CDN. hls.js and Shaka poll the edge's steering server and fail over on errors by
-// themselves; the player keeps segment retries short so a dead CDN is left before
-// the buffer runs out, and names the CDN that served the last segment in beacons.
+// <tessera-player>: Tessera's web player (spec: "web player wrapping hls.js and Shaka, with token refresh, QoE
+// beacons, CMCD, captions and accessible controls").
 
 const HLS_JS = "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js";
 const SHAKA_JS = "https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.js";

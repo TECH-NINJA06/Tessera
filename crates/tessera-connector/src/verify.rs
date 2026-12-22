@@ -1,18 +1,4 @@
 //! Commit verifier (spec: "Commit protocol", step 2).
-//!
-//! When Tessera writes an object it already holds the bytes, so it records size,
-//! SHA-256, MD5 and the hashes of a few sampled ranges. Verification then uses the
-//! cheapest method that is still sound for this provider and object:
-//!
-//! 1. **Provider MD5**: when the provider exposes an MD5 for the stored object
-//!    (Content-MD5, or a single-part ETag that is the hex MD5), compare it.
-//! 2. **Full read-back**: small objects (manifests, tessera.json) are read back in
-//!    full and SHA-256 compared.
-//! 3. **Stat + sampled read**: large objects get a size check plus reads of the
-//!    recorded sample ranges.
-//!
-//! A stat is always done first: it also covers the E8 gap where a provider's write
-//! call returns no metadata (gdrive).
 
 use base64::Engine;
 use bytes::Bytes;
@@ -129,9 +115,8 @@ pub fn etag_md5(meta: &opendal::Metadata) -> Option<String> {
         .then(|| etag.to_ascii_lowercase())
 }
 
-/// Verify that `rec` is what the provider now holds at `rec.path`.
-/// `trust_etag_md5` should be true only when the conformance kit verified that this
-/// provider's single-part ETag is the content MD5.
+/// Verify that `rec` is what the provider now holds at `rec.path`. `trust_etag_md5` should be true only when the
+/// conformance kit verified that this provider's single-part ETag is the content MD5.
 pub async fn verify_object(
     conn: &Connection,
     rec: &ObjectRecord,

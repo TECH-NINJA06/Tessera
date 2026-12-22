@@ -1,14 +1,5 @@
-//! Breakdowns, time series and warehouse exports (Phase 3 week 26; spec: "views,
-//! startup time, rebuffer ratio, bitrate, errors by asset, device, country and CDN;
-//! GET /v1/analytics/views; warehouse export").
-//!
-//! Two sources:
-//! - `raw`: per-session rows (`sessions`), kept for the plan's raw retention (90 days
-//!   free, 395 paid). Every metric and grouping, by the minute.
-//! - `daily`: the rollup (`daily`), kept while the tenant exists ("13 months raw for
-//!   paid plans, then aggregates"). Groups by asset, device, country, CDN and day;
-//!   no OS, browser or hourly series, and no distinct viewers (they do not add up
-//!   across days), so `viewers` is null. Windows are whole UTC days.
+//! Breakdowns, time series and warehouse exports (Phase 3 week 26; spec: "views, startup time, rebuffer ratio,
+//! bitrate, errors by asset, device, country and CDN; GET /v1/analytics/views; warehouse export").
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;

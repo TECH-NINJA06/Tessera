@@ -1,10 +1,5 @@
-//! Viewer QoE on ClickHouse (spec: "QoE analytics: ClickHouse pipeline for player
-//! beacons and CMCD; views, startup time, rebuffer ratio, bitrate, errors by asset,
-//! device, country and CDN").
-//!
-//! The edge pushes rows into [`Sink`]s (non-blocking, batched); queries read the
-//! `sessions` rollup that ClickHouse maintains from `beacons`. See [`schema`] for
-//! tables and retention, and [`report`] for breakdowns, time series and exports.
+//! Viewer QoE on ClickHouse (spec: "QoE analytics: ClickHouse pipeline for player beacons and CMCD; views, startup
+//! time, rebuffer ratio, bitrate, errors by asset, device, country and CDN").
 
 pub mod client;
 pub mod client_info;
@@ -170,9 +165,8 @@ impl std::fmt::Debug for Analytics {
     }
 }
 
-/// Per-session aggregates, re-merged at query time (the `sessions` table may hold
-/// several partial rows per session until ClickHouse merges them). Filter viewer
-/// context outside it ([`DIMS`]): inside, `device` is the `max(device)` alias.
+/// Per-session aggregates, re-merged at query time (the `sessions` table may hold several partial rows per session
+/// until ClickHouse merges them).
 pub(crate) const SESSIONS: &str = "
     SELECT asset_id, session_id,
            min(first_seen) AS started,
@@ -218,6 +212,32 @@ impl Analytics {
             node,
             region,
         })
+    }
+
+    /// Start without waiting for ClickHouse (week 34 chaos: "ClickHouse unavailable"): the sinks start at once, and
+    /// the schema is migrated in the background, retried every `retry` until it succeeds.
+    pub fn start_background(ch: ClickHouse, opts: SinkOptions, retry: std::time::Duration) -> Analytics {
+        let node = std::env::var("TESSERA_NODE_ID")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_default();
+        let migrate = ch.clone();
+        tokio::spawn(async move {
+            loop {
+                match schema::migrate(&migrate).await {
+                    Ok(()) => return,
+                    Err(e) => tracing::warn!(error = %e, "ClickHouse unavailable; analytics schema not migrated yet"),
+                }
+                tokio::time::sleep(retry).await;
+            }
+        });
+        Analytics {
+            beacons: Sink::spawn(ch.clone(), "beacons", opts.clone()),
+            cmcd: Sink::spawn(ch.clone(), "cmcd_requests", opts),
+            ch,
+            node,
+            region: std::env::var("TESSERA_REGION").unwrap_or_default(),
+        }
     }
 
     pub async fn flush(&self) -> Result<(), String> {
@@ -301,6 +321,38 @@ impl Analytics {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Remove one viewer's QoE data (week 33: deletion on request;
+    pub async fn delete_viewer(&self, tenant: Uuid, viewer: &str) -> Result<usize, Error> {
+        #[derive(serde::Deserialize)]
+        struct S {
+            session_id: String,
+        }
+        let t = ("tenant", tenant.to_string());
+        let v = ("viewer", viewer.to_string());
+        let sessions: Vec<S> = self
+            .ch
+            .query(
+                "SELECT DISTINCT session_id FROM beacons WHERE tenant_id = {tenant:UUID} AND viewer_id = {viewer:String}",
+                &[t.clone(), v.clone()],
+            )
+            .await?;
+        if !sessions.is_empty() {
+            let list = format!("[{}]", sessions.iter().map(|s| format!("'{}'", s.session_id.replace(['\\', '\''], ""))).collect::<Vec<_>>().join(","));
+            self.ch
+                .execute(
+                    "DELETE FROM cmcd_requests WHERE tenant_id = {tenant:UUID} AND session_id IN {sessions:Array(String)}",
+                    &[t.clone(), ("sessions", list)],
+                )
+                .await?;
+        }
+        for table in ["sessions", "beacons"] {
+            self.ch
+                .execute(&format!("DELETE FROM {table} WHERE tenant_id = {{tenant:UUID}} AND viewer_id = {{viewer:String}}"), &[t.clone(), v.clone()])
+                .await?;
+        }
+        Ok(sessions.len())
     }
 
     /// Remove one asset's QoE data.

@@ -1,48 +1,5 @@
-//! `tessera-agent`: serve folders on a NAS, disk or server to Tessera with no inbound
-//! ports (spec: "Local agent (Tier C)").
-//!
-//! The agent dials *out* to a Tessera relay over QUIC (UDP 4433 by default) and keeps
-//! that tunnel open; Tessera's workers reach the exported folders through it. Nothing
-//! listens on the machine, so there is no port forwarding, firewall rule or public
-//! address to set up: if the machine can reach the internet, it works behind NAT.
-//!
-//! # Setup
-//!
-//! 1. Create a connection: `POST /v1/connections {"name": "nas", "provider": "agent"}`.
-//!    The response carries `enrollment_token` (`tsa_...`), shown once
-//!    (`POST /v1/connections/{id}/agent-token` issues a new one and revokes the old).
-//! 2. Run the agent with the token, the relay and the folders to export, read-only by
-//!    default. Register files as `<root name>/<path inside it>`.
-//! 3. Export one writable folder named after the connection's `root` (`tessera` unless
-//!    set): finished renditions are written back there, one folder per asset, so the
-//!    canonical copy is yours. Without it the only copy of the renditions is in your streaming bucket.
-//!
-//! # Binary (Linux, macOS, Windows, NAS shells)
-//!
-//! ```text
-//! tessera-agent --relay relay.eu-west.tessera.example:4433 \
-//!     --root media=/volume1/video --root-rw tessera=/volume1/tessera \
-//!     --token-file /etc/tessera-agent/token
-//! ```
-//!
-//! Or put the same settings in `agent.toml` (see [`tessera_agent::config`]) and run
-//! `tessera-agent --config agent.toml`. Run it as a service (systemd, launchd, a
-//! Windows service wrapper, Synology Task Scheduler "at boot") as a user that can
-//! read the exported folders (and write the writable one) and nothing else.
-//!
-//! # Docker (Synology, QNAP, Unraid, TrueNAS)
-//!
-//! ```text
-//! docker run -d --restart unless-stopped --name tessera-agent \
-//!     -v /volume1/video:/media:ro -v /volume1/tessera:/out \
-//!     -e TESSERA_AGENT_RELAY=relay.eu-west.tessera.example:4433 \
-//!     -e TESSERA_AGENT_TOKEN=tsa_... \
-//!     -e TESSERA_AGENT_ROOT=media=/media -e TESSERA_AGENT_ROOT_RW=tessera=/out \
-//!     tessera/agent
-//! ```
-//!
-//! Mount the media read-only; no `-p` flag is needed because nothing listens. The
-//! agent reconnects by itself after sleep, network changes and relay restarts.
+//! `tessera-agent`: serve folders on a NAS, disk or server to Tessera with no inbound ports (spec: "Local agent (Tier
+//! C)").
 
 use std::path::PathBuf;
 use std::time::Duration;

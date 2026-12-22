@@ -1,0 +1,79 @@
+# Alertmanager for Tessera (Phase 3 week 35: "SLO dashboards, on-call, runbooks, status page"). Routing follows the
+# on-call rotation in oncall.yml:
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: oncall-ticket
+  group_by: [alertname, slo, provider, budget]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['severity="page"']
+      receiver: oncall-pager
+      group_wait: 10s
+      repeat_interval: 1h
+    - matchers: ['source="customer_origin"']
+      receiver: customer-support
+      mute_time_intervals: [quiet-hours]
+    - matchers: ['severity="ticket"']
+      receiver: oncall-ticket
+      mute_time_intervals: [quiet-hours]
+
+inhibit_rules:
+  # A fast burn (page) of an SLO silences the slow burn (ticket) of the same SLO.
+  - source_matchers: ['severity="page"', 'slo=~".+"']
+    target_matchers: ['severity="ticket"', 'slo=~".+"']
+    equal: [slo]
+  # Everything depends on the control database.
+  - source_matchers: ['alertname="TesseraDatabaseDown"']
+    target_matchers: ['service=~"api|jobs|webhooks|status|database"', 'alertname!="TesseraDatabaseDown"']
+  # No worker: queue and encode alerts are consequences.
+  - source_matchers: ['alertname="TesseraWorkerDown"']
+    target_matchers: ['service="jobs"', 'alertname!="TesseraWorkerDown"']
+  # A dead API node explains its own latency and missing samples.
+  - source_matchers: ['alertname="TesseraApiDown"']
+    target_matchers: ['alertname=~"TesseraApiLatencyHigh|TesseraStatusSamplerStale"']
+    equal: [instance]
+  # A shield node down explains its peers marking it down.
+  - source_matchers: ['alertname="TesseraShieldScrapeDown"']
+    target_matchers: ['alertname="TesseraShieldPeerDown"']
+
+receivers:
+  - name: oncall-pager
+    pagerduty_configs:
+      # The PagerDuty service whose escalation policy is the `tessera-platform`
+      # schedule (oncall.yml). Opsgenie instead: opsgenie_configs with api_key_file.
+      - routing_key_file: /etc/alertmanager/secrets/pagerduty-routing-key
+        severity: critical
+        description: '{{ .CommonAnnotations.summary }}'
+        links:
+          - href: '{{ .CommonAnnotations.runbook_url }}'
+            text: Runbook
+        details:
+          description: '{{ .CommonAnnotations.description }}'
+          runbook: '{{ .CommonAnnotations.runbook_url }}'
+  - name: oncall-ticket
+    webhook_configs:
+      # The team's ticket queue (a webhook bridge to the issue tracker).
+      - url_file: /etc/alertmanager/secrets/ticket-webhook-url
+        send_resolved: true
+  - name: customer-support
+    webhook_configs:
+      # Support's queue: they contact the customer with the provider's error.
+      - url_file: /etc/alertmanager/secrets/support-webhook-url
+        send_resolved: true
+
+time_intervals:
+  # Tickets wait for working hours; pages never do.
+  - name: quiet-hours
+    time_intervals:
+      - times:
+          - start_time: "00:00"
+            end_time: "08:00"
+          - start_time: "20:00"
+            end_time: "24:00"
+        location: UTC
+      - weekdays: [saturday, sunday]
+        location: UTC

@@ -1,7 +1,5 @@
-//! Phase 1 acceptance: "No credentials, tokens or signed URLs appear in logs
-//! (scanner in CI)". Captures every log line (DEBUG and up) while exercising the
-//! secret-bearing paths, then scans for each secret. Its own test binary, so the
-//! global log subscriber sees everything.
+//! Phase 1 acceptance: "No credentials, tokens or signed URLs appear in logs (scanner in CI)". Captures every log
+//! line (DEBUG and up) while exercising the secret-bearing paths, then scans for each secret.
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -63,7 +61,7 @@ async fn logs_never_contain_secrets() {
     let keys = KeyWrapper::Local(MasterKey::from_base64(&master_b64).unwrap());
     let deps = Arc::new(Deps {
         db: t.db.clone(),
-        keys: keys.clone(),
+        creds: keys.clone().into(),
         probe: ProbeCommand::default(),
         proxy: ProxyConfig::default(),
         worker_id: "log-scan".into(),

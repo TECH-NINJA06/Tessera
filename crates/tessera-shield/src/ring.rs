@@ -1,14 +1,5 @@
-//! Shield cluster membership and request ownership (spec: "Shield: consistent
-//! hashing ... shield-to-edge auth"; region-pinned nodes hashed by object and slice).
-//!
-//! Ownership is **rendezvous (highest-random-weight) hashing**: every node scores
-//! `hash(node id, key)` and the highest score owns the key. All nodes compute the same
-//! ranking from the same peer list; when a node goes down only the keys it owned move
-//! (to each key's next-ranked node), which is the property consistent hashing is for.
-//!
-//! A request's key is its object path plus a 16 MiB group of the requested range, so
-//! one segment (or one chunk-file region) has one owner, while a 60 s Tier B chunk
-//! file spreads across nodes.
+//! Shield cluster membership and request ownership (spec: "Shield: consistent hashing ... shield-to-edge auth";
+//! region-pinned nodes hashed by object and slice).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

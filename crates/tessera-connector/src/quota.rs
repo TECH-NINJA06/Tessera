@@ -1,10 +1,4 @@
 //! Quota budgets (spec: "What Tessera builds on top of OpenDAL").
-//!
-//! Token buckets per provider, per OAuth project, per tenant and per file. Every
-//! connector call *spends before it runs*; a 403/429 from the provider shrinks the
-//! bucket's refill rate (multiplicative decrease) and successes slowly restore it
-//! (additive increase). There is no retry loop here: callers that cannot spend get a
-//! wait hint, which is what keeps throttling from turning into a retry storm.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -83,10 +77,8 @@ impl QuotaConfig {
             burst,
         };
         let buckets = match scheme {
-            // Drive: 1,000,000 units/min/project and 325,000/user (spec, Dec 2026).
-            // One connection is one user; keep well under the per-user share.
-            // Per connection (one connection is one user). The project-wide limits
-            // are shared buckets: see [`drive_project_buckets`].
+            // Drive: 1,000,000 units/min/project and 325,000/user (spec, Dec 2026). One connection is one user; keep
+            // well under the per-user share. Per connection (one connection is one user).
             "gdrive" => vec![
                 b("gdrive.requests", Meter::Requests, 50.0, 100.0),
                 b(
@@ -120,10 +112,8 @@ impl QuotaConfig {
     }
 }
 
-/// Buckets shared by every connection in this process that names them: Drive's
-/// per-OAuth-project and per-tenant budgets (spec: "Token buckets per provider, per
-/// OAuth project, per tenant and per file"). Process-wide: each worker spends its
-/// share; a cluster-wide total needs a shared counter (later, with more workers).
+/// Buckets shared by every connection in this process that names them: Drive's per-OAuth-project and per-tenant
+/// budgets (spec: "Token buckets per provider, per OAuth project, per tenant and per file").
 pub fn shared(name: &str, make: impl FnOnce() -> BucketConfig) -> Arc<QuotaBudget> {
     static SHARED: Mutex<Option<std::collections::HashMap<String, Arc<QuotaBudget>>>> = Mutex::new(None);
     let mut m = SHARED.lock().unwrap();
@@ -133,9 +123,8 @@ pub fn shared(name: &str, make: impl FnOnce() -> BucketConfig) -> Arc<QuotaBudge
         .clone()
 }
 
-/// Drive's project-wide budgets for an OAuth client, and the tenant's share of it.
-/// Projects get 1,000,000 units per minute (spend up to 80%) and are budgeted 1 TiB
-/// of egress per day as if Google enforced it; one tenant may use a quarter.
+/// Drive's project-wide budgets for an OAuth client, and the tenant's share of it. Projects get 1,000,000 units per
+/// minute (spend up to 80%) and are budgeted 1 TiB of egress per day as if Google enforced it;
 pub fn drive_project_buckets(client_id: &str, tenant: &str) -> Vec<Arc<QuotaBudget>> {
     use sha2::Digest;
     let project = hex::encode(&sha2::Sha256::digest(client_id.as_bytes())[..6]);
@@ -175,6 +164,88 @@ pub struct QuotaBudget {
     /// The rate never drops below this fraction of the configured rate.
     floor_frac: f64,
     state: Mutex<BucketState>,
+    metrics: BudgetMetrics,
+}
+
+/// A budget's class for metric labels: its name with ids (`:<id>` segments) removed, so `gdrive.project:ab12.tenant:<uuid>` is
+/// `gdrive.project.tenant` (spec: "quota burn per budget", with bounded cardinality).
+pub fn budget_class(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut skipping = false;
+    for c in name.chars() {
+        match c {
+            ':' => skipping = true,
+            '.' => {
+                skipping = false;
+                out.push('.');
+            }
+            c if !skipping => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn meter_name(m: Meter) -> &'static str {
+    match m {
+        Meter::Requests => "requests",
+        Meter::QuotaUnits => "quota_units",
+        Meter::Bytes => "bytes",
+    }
+}
+
+struct BudgetMetrics {
+    spent: tessera_metrics::Counter,
+    throttled: tessera_metrics::Counter,
+}
+
+impl std::fmt::Debug for BudgetMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BudgetMetrics")
+    }
+}
+
+/// Live budgets, for the scrape-time gauges (configured rate, drawdown).
+static LIVE: Mutex<Vec<std::sync::Weak<QuotaBudget>>> = Mutex::new(Vec::new());
+
+fn track(b: &Arc<QuotaBudget>) {
+    let mut live = LIVE.lock().unwrap();
+    if live.len() > 4096 {
+        live.retain(|w| w.strong_count() > 0);
+    }
+    live.push(Arc::downgrade(b));
+    tessera_metrics::register_collector("quota", collect);
+}
+
+fn collect() -> Vec<tessera_metrics::Sample> {
+    use std::collections::BTreeMap;
+    let live: Vec<Arc<QuotaBudget>> = {
+        let mut l = LIVE.lock().unwrap();
+        l.retain(|w| w.strong_count() > 0);
+        l.iter().filter_map(|w| w.upgrade()).collect()
+    };
+    let mut rate: BTreeMap<(String, &'static str), f64> = BTreeMap::new();
+    let mut drawdown: BTreeMap<String, f64> = BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for b in live {
+        // A shared bucket is in many sets: count it once.
+        if !seen.insert(Arc::as_ptr(&b) as usize) {
+            continue;
+        }
+        let s = b.snapshot();
+        let class = budget_class(&s.name);
+        *rate.entry((class.clone(), meter_name(s.meter))).or_default() += s.configured_rate;
+        let d = if s.capacity > 0.0 { (1.0 - s.tokens / s.capacity).clamp(0.0, 1.0) } else { 0.0 };
+        let e = drawdown.entry(class).or_default();
+        *e = e.max(d);
+    }
+    use tessera_metrics::catalog::{QUOTA_DRAWDOWN, QUOTA_RATE};
+    let mut out: Vec<_> = rate
+        .into_iter()
+        .map(|((b, m), v)| tessera_metrics::Sample { family: &QUOTA_RATE, labels: vec![b, m.to_string()], value: v })
+        .collect();
+    out.extend(drawdown.into_iter().map(|(b, v)| tessera_metrics::Sample { family: &QUOTA_DRAWDOWN, labels: vec![b], value: v }));
+    out
 }
 
 /// Point-in-time view of a bucket, for health endpoints and reports.
@@ -193,7 +264,13 @@ pub struct BudgetSnapshot {
 impl QuotaBudget {
     pub fn new(cfg: BucketConfig) -> Self {
         let now = Instant::now();
+        let class = budget_class(&cfg.name);
+        let metrics = BudgetMetrics {
+            spent: tessera_metrics::counter(&tessera_metrics::catalog::QUOTA_SPENT, &[&class, meter_name(cfg.meter)]),
+            throttled: tessera_metrics::counter(&tessera_metrics::catalog::QUOTA_THROTTLED, &[&class]),
+        };
         QuotaBudget {
+            metrics,
             state: Mutex::new(BucketState {
                 tokens: cfg.burst,
                 rate: cfg.rate_per_sec,
@@ -250,6 +327,7 @@ impl QuotaBudget {
         s.rate = (s.rate * 0.5).max(self.cfg.rate_per_sec * self.floor_frac);
         s.tokens = s.tokens.min(0.0);
         s.throttle_events += 1;
+        self.metrics.throttled.inc();
     }
 
     /// A call succeeded: recover 1% of the configured rate, up to the configured rate.
@@ -291,6 +369,7 @@ pub struct BudgetSet {
 
 impl BudgetSet {
     pub fn new(buckets: Vec<Arc<QuotaBudget>>) -> Self {
+        buckets.iter().for_each(track);
         BudgetSet { buckets }
     }
 
@@ -306,6 +385,7 @@ impl BudgetSet {
 
     /// A new set that also spends from `extra` (e.g. a per-tenant or per-file bucket).
     pub fn with(&self, extra: Arc<QuotaBudget>) -> Self {
+        track(&extra);
         let mut buckets = self.buckets.clone();
         buckets.push(extra);
         BudgetSet { buckets }
@@ -330,6 +410,9 @@ impl BudgetSet {
                 }
             }
         }
+        for (i, amount) in taken {
+            self.buckets[i].metrics.spent.add(amount);
+        }
         Ok(())
     }
 
@@ -342,6 +425,7 @@ impl BudgetSet {
                 Err(e) => {
                     let now = Instant::now();
                     if now + e.retry_after > deadline {
+                        tessera_metrics::counter(&tessera_metrics::catalog::QUOTA_EXHAUSTED, &[&budget_class(&e.budget)]).inc();
                         return Err(e);
                     }
                     tokio::time::sleep(e.retry_after.max(Duration::from_millis(1))).await;
@@ -374,6 +458,31 @@ mod tests {
             rate_per_sec: rate,
             burst,
         }))
+    }
+
+    /// Week 35: quota burn per budget, with ids stripped from the label.
+    #[test]
+    fn budget_metrics_are_bounded_classes() {
+        assert_eq!(budget_class("gdrive.project:ab12cd.tenant:0190-uuid"), "gdrive.project.tenant");
+        assert_eq!(budget_class("gdrive.project:ab12cd.units"), "gdrive.project.units");
+        assert_eq!(budget_class("s3.requests"), "s3.requests");
+        let set = BudgetSet::new(vec![bucket("w35.test:xyz.requests", Meter::Requests, 10.0, 4.0)]);
+        for _ in 0..3 {
+            set.try_spend(&Spend::request()).unwrap();
+        }
+        set.on_throttled();
+        use tessera_metrics::catalog::*;
+        assert_eq!(tessera_metrics::sum(&QUOTA_SPENT, |l| l[0] == "w35.test.requests"), 3.0);
+        assert_eq!(tessera_metrics::sum(&QUOTA_THROTTLED, |l| l[0] == "w35.test.requests"), 1.0);
+        let text = tessera_metrics::render();
+        assert!(text.contains("tessera_quota_configured_rate{budget=\"w35.test.requests\",meter=\"requests\"} 10"), "{text}");
+        let drawdown: f64 = text
+            .lines()
+            .find_map(|l| l.strip_prefix("tessera_quota_drawdown_ratio{budget=\"w35.test.requests\"} "))
+            .and_then(|v| v.parse().ok())
+            .unwrap();
+        assert!(drawdown > 0.9, "throttling drains the bucket: {drawdown}");
+        drop(set);
     }
 
     #[test]

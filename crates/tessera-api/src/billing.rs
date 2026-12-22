@@ -1,14 +1,5 @@
-//! Plans, free-tier limits and Stripe billing in test mode (Phase 2 week 23; spec:
-//! "A free tier covers 1,000 encoded minutes and 100,000 delivered minutes a
-//! month"; "Stripe billing in test mode").
-//!
-//! - `free`: the free tier. Registering a source is refused once the month's encoded
-//!   minutes reach 1,000; playback is refused once delivered minutes reach 100,000.
-//! - `pro`: Stripe Checkout (`POST /v1/billing/checkout`) starts a subscription;
-//!   Stripe's webhook (`POST /stripe/webhook`, signed) switches the plan. Usage is
-//!   reported hourly to Stripe meters (`tessera_encoded_minutes`,
-//!   `tessera_delivered_minutes`), each report idempotent.
-//! - Delivered minutes are delivered bytes at 720p (3 Mbps), the price list's unit.
+//! Plans, free-tier limits and Stripe billing in test mode (Phase 2 week 23; spec: "A free tier covers 1,000 encoded
+//! minutes and 100,000 delivered minutes a month"; "Stripe billing in test mode").
 
 use std::time::Duration;
 

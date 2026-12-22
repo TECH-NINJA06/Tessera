@@ -156,7 +156,10 @@
       </div>
     </section>
   </div>
-  <div id="connections" hidden><section><h2>Connections</h2><table id="conn-table"></table></section></div>
+  <div id="connections" hidden><section><h2>Connections</h2><table id="conn-table"></table></section>
+    <section aria-labelledby="outages-h"><h2 id="outages-h">Storage outages</h2>
+      <p class="muted">Failures of your own storage, with the provider's error, kept apart from Tessera's incidents (<a href="/status">status page</a>). Last 30 days.</p>
+      <table id="outage-table"></table></section></div>
   <div id="webhooks" hidden>
     <section><h2>Webhook endpoints</h2>
       <p><input id="wh-url" size="50" placeholder="https://example.com/tessera-webhooks"> <button class="primary" onclick="addWebhook()">Add endpoint</button></p>
@@ -478,6 +481,12 @@ async function loadConnections() {
   $('#conn-table').innerHTML = '<tr><th>Name</th><th>Provider</th><th>Bucket</th><th>Root</th><th>Streams from</th><th>State</th><th>Health</th></tr>' +
     data.map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.provider)}</td><td>${esc(c.bucket || c.path || '')}</td><td class="mono">${esc(c.root)}</td>
       <td>${streamsFrom(c, data)}</td><td>${pill(c.state)}</td><td class="muted">${esc(c.last_error ? c.last_error.code : c.health && !c.health.ok ? c.health.code : '')}</td></tr>`).join('');
+  const names = Object.fromEntries(data.map(c => [c.id, c.name]));
+  const outages = (await api('/v1/origin-outages')).data;
+  $('#outage-table').innerHTML = outages.length === 0 ? '<tr><td class="muted">No storage outages in the last 30 days.</td></tr>' :
+    '<tr><th>Connection</th><th>Provider error</th><th>State</th><th>Started</th><th>Last error</th><th>Errors</th></tr>' +
+    outages.map(o => `<tr><td>${esc(names[o.connection_id] || o.connection_id)}</td><td><span class="mono">${esc(o.provider_error.code)}</span><br><span class="muted">${esc(o.provider_error.message)}</span></td>
+      <td>${pill(o.state)}</td><td>${esc(o.started_at)}</td><td>${esc(o.last_seen_at)}</td><td>${esc(o.errors)}</td></tr>`).join('');
 }
 
 // Webhooks

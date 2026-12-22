@@ -1,10 +1,4 @@
 //! Capability descriptor (spec: "What Tessera builds on top of OpenDAL").
-//!
-//! Every connection carries a descriptor of what its provider can do. Each capability
-//! has two halves: what OpenDAL *declares* for the service, and what the conformance
-//! kit *verified* against the real provider. A capability that fails verification is
-//! turned off (EC-S07: a provider that claims conditional writes but does not enforce
-//! them loses the capability and commits fall back to read-back verification).
 
 use serde::{Deserialize, Serialize};
 
@@ -33,9 +27,8 @@ impl Cap {
         }
     }
 
-    /// Usable: declared and not disproven. An untested declared capability counts as
-    /// usable so a fresh connection works before the kit runs; the kit runs on
-    /// `POST /v1/connections` in production, so that window is short.
+    /// Usable: declared and not disproven. An untested declared capability counts as usable so a fresh connection
+    /// works before the kit runs; the kit runs on `POST /v1/connections` in production, so that window is short.
     pub fn effective(&self) -> bool {
         self.declared && !matches!(self.verified, Verified::Fail { .. })
     }

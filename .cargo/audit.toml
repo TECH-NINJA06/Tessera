@@ -1,0 +1,20 @@
+# cargo audit configuration (Phase 3 week 33, spec "Security: cargo-audit, dependency review").
+[advisories]
+ignore = [
+  # rsa 0.9 "Marvin" timing side channel in RSA *decryption*. Pulled in by reqsign-core/-google/-azure-storage
+  # (OpenDAL's request signers), which only *sign* service-account JWTs;
+  "RUSTSEC-2023-0071",
+  # chrono unmaintained: dependency of pingora-core (the shield's HTTP server);
+  # Tessera's own code uses `time`. No known vulnerability.
+  "RUSTSEC-2026-0543",
+  # derivative unmaintained: a proc-macro of pingora-core, build time only.
+  "RUSTSEC-2024-0388",
+  # unsafe-libyaml unmaintained: serde_yaml under pingora-core, which reads only
+  # its own optional config file (the shield is configured by flags and env).
+  "RUSTSEC-2024-0449",
+]
+
+[output]
+# Warnings (unmaintained, unsound, yanked) fail like vulnerabilities.
+deny = ["unmaintained", "unsound", "yanked"]
+quiet = false

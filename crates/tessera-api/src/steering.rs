@@ -1,18 +1,5 @@
-//! Content steering across CDNs (spec: "second CDN behind content steering for
-//! failover"; Phase 3 week 31: "Disabling the primary CDN shifts traffic with no
-//! playback failure"). Pure functions; the edge ([`crate::edge`]) and the CDN
-//! registry ([`crate::cdns`]) feed them.
-//!
-//! - **HLS** (RFC 8216bis content steering): the master playlist carries
-//!   `#EXT-X-CONTENT-STEERING:SERVER-URI=...,PATHWAY-ID=<default>` and one copy of
-//!   every variant per CDN, tagged `PATHWAY-ID`, with rendition groups renamed per
-//!   pathway (`128k` becomes `128k-cdn-a`) so each pathway's audio and subtitles
-//!   come from its own CDN.
-//! - **DASH** (DASH-IF content steering): one MPD-level
-//!   `<BaseURL serviceLocation=...>` per CDN, `<ContentSteering>` naming the
-//!   steering server, and segment templates relative to the BaseURL.
-//! - **Steering manifest**: `{"VERSION":1,"TTL":..,"PATHWAY-PRIORITY":[..]}` (DASH
-//!   clients also get `SERVICE-LOCATION-PRIORITY`), ordered by [`order`].
+//! Content steering across CDNs (spec: "second CDN behind content steering for failover"; Phase 3 week 31: "Disabling
+//! the primary CDN shifts traffic with no playback failure"). Pure functions;
 
 use serde_json::{Value, json};
 use sha2::Digest;
@@ -123,11 +110,8 @@ fn score(session: &str, name: &str, weight: i32) -> f64 {
     -u.ln() / weight as f64
 }
 
-/// Pathway priority for one session: healthy enabled CDNs by priority, then by
-/// weight (a stable weighted choice per session); the client's current pathway
-/// stays first while it is healthy and among the best priority (no needless
-/// switches). Unhealthy CDNs follow as a last resort; disabled ones are left out
-/// unless nothing else is left.
+/// Pathway priority for one session: healthy enabled CDNs by priority, then by weight (a stable weighted choice per
+/// session);
 pub fn order(cands: &[Candidate<'_>], current: Option<&str>, session: &str) -> Vec<String> {
     let key = |c: &Candidate<'_>| (c.priority, score(session, c.name, c.weight));
     let mut usable: Vec<&Candidate<'_>> = cands.iter().filter(|c| c.enabled && c.healthy).collect();

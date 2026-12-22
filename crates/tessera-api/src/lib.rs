@@ -1,8 +1,4 @@
 //! Tessera control-plane API (spec: "APIs, SDKs and webhooks").
-//!
-//! One REST API under `/v1`, JSON in and out, authenticated with tenant API keys.
-//! Every mutating call accepts `Idempotency-Key`; errors are RFC 9457 problem
-//! documents with stable codes; list endpoints use cursor pagination.
 #![recursion_limit = "512"]
 
 use std::time::Instant;
@@ -13,7 +9,6 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-#[allow(unused_imports)]
 use axum::routing::patch;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -28,19 +23,28 @@ pub mod billing;
 pub mod cdns;
 pub mod connections;
 pub mod d3;
+pub mod deletion;
 pub mod demand;
 pub mod edge;
 pub mod examples;
 pub mod extract;
+pub mod grants;
 pub mod idempotency;
+pub mod incidents;
 pub mod janitor;
+pub mod metrics;
 pub mod oauth;
 pub mod openapi;
+pub mod origin;
 pub mod playback;
 pub mod problem;
 pub mod regions;
+pub mod rotation;
+pub mod runbooks;
 pub mod state;
 pub mod status;
+pub mod features;
+pub mod readiness;
 pub mod steering;
 pub mod uploads;
 pub mod verify;
@@ -76,13 +80,17 @@ pub fn router(state: AppState) -> Router {
         .route("/usage", get(janitor::get_usage))
         .route("/analytics/views", get(analytics::get_views))
         .route("/analytics/export", get(analytics::get_export))
+        .route("/analytics/viewers/{viewer_id}", delete(deletion::delete_viewer))
         .route("/settings", get(janitor::get_settings).patch(janitor::patch_settings))
+        .route("/features", get(features::list))
         .route("/regions", get(regions::list))
+        .route("/origin-outages", get(origin::list))
         .route("/watch-folders", post(watch::create).get(watch::list))
         .route("/watch-folders/{id}", get(watch::get).delete(watch::delete))
         .route("/webhook-endpoints", post(webhooks::create).get(webhooks::list))
         .route("/webhook-endpoints/{id}", delete(webhooks::delete))
         .route("/webhook-endpoints/{id}/test", post(webhooks::test))
+        .route("/webhook-endpoints/{id}/rotate-secret", post(webhooks::rotate_secret))
         .route("/webhook-deliveries", get(webhooks::deliveries))
         .route("/webhook-deliveries/{event_id}/{endpoint_id}/replay", post(webhooks::replay))
         .route("/uploads", post(uploads::create))
@@ -103,6 +111,10 @@ pub fn router(state: AppState) -> Router {
         .route("/cdns", post(cdns::create).get(cdns::list))
         .route("/cdns/{id}", get(cdns::get).patch(cdns::patch).delete(cdns::delete))
         .route("/cdns/{id}/rotate-key", post(cdns::rotate_key))
+        // Phase 3 week 33: deletion on request, data-key rotation.
+        .route("/account/delete", post(deletion::request))
+        .route("/account/delete/confirm", post(deletion::confirm))
+        .route("/account/rotate-data-key", post(rotation::rotate_data_key))
         // Layers run outermost-last-added: auth, then idempotency, then the handler.
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -126,22 +138,32 @@ pub fn router(state: AppState) -> Router {
         .route("/status", get(status::status_page))
         .route("/status.json", get(status::status_json))
         .route("/docs", get(status::docs_page))
+        // Week 35: runbooks every alert links to, Prometheus metrics, incidents.
+        .route("/docs/runbooks", get(runbooks::index))
+        .route("/docs/runbooks.json", get(runbooks::index_json))
+        .route("/docs/runbooks/{id}", get(runbooks::page))
+        .route("/_metrics", get(metrics::scrape))
+        .route("/ops/incidents", post(incidents::create).get(incidents::list))
+        .route("/ops/incidents/{id}", patch(incidents::update))
         // Google's redirect lands here (a browser, no API key): the state nonce is the capability.
         .route("/oauth/google/callback", get(oauth::callback))
         .route("/drive/picker", get(oauth::picker_page))
         .route("/openapi.json", get(|| async { axum::Json(openapi::document()) }))
         .route("/readyz", get(readyz))
+        // A deleted account's receipt: its own token, no API key (week 33).
+        .route("/deletion-receipts/{id}", get(deletion::get_receipt))
+        // Workers' credential broker: worker tokens, not API keys (week 33).
+        .route("/internal/v1/credential-grants", post(grants::issue))
         .fallback(|| async { Problem::not_found("route") })
         .layer(DefaultBodyLimit::max(1 << 20))
         .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn(metrics::api_layer))
         .layer(middleware::from_fn(request_log))
         .with_state(state)
 }
 
-/// The dashboard (Phase 2 week 23): sign-up, onboarding (connect storage, register
-/// a video, watch it), assets (with a per-asset QoE panel), viewer analytics (week
-/// 26: QoE cards, inline SVG series, breakdowns, export), connections, webhooks,
-/// API keys, plan and usage. The session token stays in the tab's sessionStorage.
+/// The dashboard (Phase 2 week 23): sign-up, onboarding (connect storage, register a video, watch it), assets (with a
+/// per-asset QoE panel), viewer analytics (week 26: QoE cards, inline SVG series, breakdowns, export)…
 async fn dashboard() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("dashboard.html"))
 }
@@ -169,9 +191,8 @@ async fn readyz(State(state): State<AppState>) -> Response {
     }
 }
 
-/// One log line per request: method, path, status, latency, request id. Never the
-/// query string or headers (they can carry tokens and keys).
-/// Hardening for every API response (the playback edge is separate: players embed it).
+/// One log line per request: method, path, status, latency, request id. Never the query string or headers (they can
+/// carry tokens and keys). Hardening for every API response (the playback edge is separate: players embed it).
 async fn security_headers(req: Request, next: Next) -> Response {
     use axum::http::{HeaderValue, header};
     let mut r = next.run(req).await;
@@ -179,6 +200,10 @@ async fn security_headers(req: Request, next: Next) -> Response {
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Week 33 (finding L2): no framing, plugins or <base> rewriting on any page.
+    if !h.contains_key(header::CONTENT_SECURITY_POLICY) {
+        h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'; object-src 'none'; base-uri 'none'"));
+    }
     if !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }

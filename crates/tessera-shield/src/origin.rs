@@ -1,12 +1,4 @@
 //! Where the shield reads from on a miss.
-//!
-//! - [`HttpOrigin`]: any HTTP server with Range support (load tests).
-//! - [`ConnectorOrigin`]: a tenant's own storage through `tessera-connector`, with the
-//!   credentials unsealed from D0 like a worker does. Request paths are
-//!   `/t/<tenant>/<connection>/<object path>`, so cache keys carry the tenant.
-//!   Drives and agents are never read this way: their renditions stream from the
-//!   customer's own bucket, whose connection the path names (spec: "shield reads Tier B
-//!   from D3 only").
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -35,15 +27,47 @@ pub enum FetchError {
     BadPath,
     #[error("origin error: {0}")]
     Origin(String),
+    /// The shield's own failure (its database, vault): not the customer's origin.
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+/// Who caused a failed request (spec: "Segment delivery from shield (excluding
+/// customer-origin outages) 99.9%").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cause {
+    /// The customer's storage failed (an origin error, or the circuit opened on them).
+    CustomerOrigin,
+    /// The shield refused (its origin budget was spent).
+    Tessera,
+}
+
+impl Cause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Cause::CustomerOrigin => "customer_origin",
+            Cause::Tessera => "tessera",
+        }
+    }
 }
 
 impl FetchError {
+    /// `None`: not a failure of the service (not found, bad range or path).
+    pub fn cause(&self) -> Option<Cause> {
+        match self {
+            FetchError::Origin(_) | FetchError::Unavailable => Some(Cause::CustomerOrigin),
+            FetchError::BudgetExhausted | FetchError::Internal(_) => Some(Cause::Tessera),
+            FetchError::NotFound | FetchError::Unsatisfiable | FetchError::BadPath => None,
+        }
+    }
+
     pub fn status(&self) -> u16 {
         match self {
             FetchError::NotFound | FetchError::BadPath => 404,
             FetchError::Unsatisfiable => 416,
             FetchError::BudgetExhausted | FetchError::Unavailable => 503,
             FetchError::Origin(_) => 502,
+            FetchError::Internal(_) => 500,
         }
     }
 }
@@ -52,6 +76,10 @@ impl FetchError {
 pub trait Origin: Send + Sync {
     /// Bytes `[start, start + len)` of `path` (fewer at the end) and the object size.
     async fn read(&self, path: &str, start: u64, len: u64, mutable: bool) -> Result<(Bytes, u64), FetchError>;
+
+    /// Drop whatever the origin keeps for a tenant (opened connections, which hold
+    /// its credentials; known sizes): account deletion.
+    fn forget_tenant(&self, _tenant: Uuid) {}
 }
 
 pub struct HttpOrigin {
@@ -162,8 +190,8 @@ impl ConnectorOrigin {
             .db
             .get_or_try_init(|| Db::connect(&self.database_url, 8))
             .await
-            .map_err(|e| FetchError::Origin(format!("database: {e}")))?;
-        let err = |e: tessera_db::sqlx::Error| FetchError::Origin(format!("database: {e}"));
+            .map_err(|e| FetchError::Internal(format!("database: {e}")))?;
+        let err = |e: tessera_db::sqlx::Error| FetchError::Internal(format!("database: {e}"));
         let mut tx = db.tenant_read_tx(tenant).await.map_err(err)?;
         let row = connections::get(&mut tx, tenant, id).await.map_err(err)?.ok_or(FetchError::NotFound)?;
         if tessera_core::model::read_once(&row.provider, &row.tier) {
@@ -177,7 +205,7 @@ impl ConnectorOrigin {
             .keys
             .unwrap(&t.dek_wrapper, tenant, &t.wrapped_dek)
             .await
-            .map_err(|e| FetchError::Origin(format!("vault: {e}")))?;
+            .map_err(|e| FetchError::Internal(format!("vault: {e}")))?;
         let (mut conn, _) = provider::open_sealed(
             &SealedConnection {
                 id: row.id,
@@ -202,12 +230,19 @@ fn map_err(e: ConnectorError) -> FetchError {
     match e {
         ConnectorError::NotFound(_) => FetchError::NotFound,
         ConnectorError::QuotaExhausted(_) | ConnectorError::Throttled(_) => FetchError::BudgetExhausted,
+        ConnectorError::Unsupported(_) => FetchError::Internal("connection.unsupported".into()),
         other => FetchError::Origin(other.type_code().to_string()),
     }
 }
 
 #[async_trait]
 impl Origin for ConnectorOrigin {
+    fn forget_tenant(&self, tenant: Uuid) {
+        self.conns.lock().unwrap().retain(|(t, _), _| *t != tenant);
+        let prefix = format!("/t/{tenant}/");
+        self.sizes.lock().unwrap().retain(|p, _| !p.starts_with(&prefix));
+    }
+
     async fn read(&self, path: &str, start: u64, len: u64, mutable: bool) -> Result<(Bytes, u64), FetchError> {
         let (tenant, conn_id, object) = Self::parse(path).ok_or(FetchError::BadPath)?;
         let conn = self.connection(tenant, conn_id).await?;

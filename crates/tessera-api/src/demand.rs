@@ -1,15 +1,5 @@
-//! Demand-driven rungs at the edge (spec: "On-demand rung requests": "When a session
-//! asks for a rung the policy has not built yet, the manifest simply does not list
-//! it; the demand counter in D0 triggers a materialization job").
-//!
-//! Triggers, per the storage-policy table:
-//! - **lazy**: a session that plays the tallest rung built so far is asking for more
-//!   than the ladder offers, so the pending rungs above it are built at once; three
-//!   sessions within 24 h build every pending rung;
-//! - **archive**: the first session builds every pending rung.
-//!
-//! New rungs reach new sessions only: the edge reads the master playlist when a
-//! session starts, and a session keeps the ladder it started with.
+//! Demand-driven rungs at the edge (spec: "On-demand rung requests": "When a session asks for a rung the policy has
+//! not built yet, the manifest simply does not list it; the demand counter in D0 triggers a materialization job").
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -178,9 +168,8 @@ async fn session(state: &AppState, p: &Pending) -> Result<(), Problem> {
 /// How often one edge node records plays of one rung (activity and triggers).
 const PLAY_EVERY: Duration = Duration::from_secs(600);
 
-/// A viewer fetched an object of `rung` (its media playlist or a segment). Records
-/// the play for idle-rung demotion and, on a lazy revision, treats playing the
-/// tallest built rung as a request for the pending rungs above it.
+/// A viewer fetched an object of `rung` (its media playlist or a segment). Records the play for idle-rung demotion
+/// and, on a lazy revision, treats playing the tallest built rung as a request for the pending rungs above it.
 pub fn on_rung_played(state: &AppState, tenant: Uuid, revision: Uuid, rung: &str, p: Option<Arc<Pending>>) {
     {
         let mut seen = state.edge_cache.plays.lock().unwrap();

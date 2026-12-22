@@ -1,21 +1,5 @@
-// Tessera sample app: a video site in one file, built from the TypeScript SDK and
-// <tessera-player>. Run: `node examples/sample-app/server.ts` (Node 22.6+).
-//
-// Environment:
-//   TESSERA_API_KEY     an API key (ak_….secret)
-//   TESSERA_BASE_URL    the API (default http://127.0.0.1:8080)
-//   TESSERA_EDGE_URL    the playback edge (default http://127.0.0.1:8081)
-//   WEBHOOK_SECRET      the whsec_… of a webhook endpoint pointing at /webhooks
-//   PORT                default 3000
-//
-// What it shows:
-//   /                    your assets, with links to watch them
-//   /watch/<asset id>    a signed playback ID, a viewer token, and the player
-//   /token/<playback id> fresh viewer tokens (the player calls it when one expires)
-//   POST /webhooks       Tessera events, signature-checked, logged to the console
-//
-// The signing key is created on first run and kept in .sample-app-state.json; in
-// production keep it in your secret store.
+// Tessera sample app: a video site in one file, built from the TypeScript SDK and <tessera-player>. Run: `node
+// examples/sample-app/server.ts` (Node 22.6+).
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";

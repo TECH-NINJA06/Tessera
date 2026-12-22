@@ -1,16 +1,5 @@
-//! HLS, DASH and index.json for a revision folder (spec: "Folder layout in customer
-//! storage"). Every URI is relative, so a revision folder copied anywhere plays from
-//! a static file server with no Tessera service running (spec P4).
-//!
-//! ```text
-//! <revision>/hls/master.m3u8            committed rungs only
-//! <revision>/hls/<rendition>/media.m3u8
-//! <revision>/cmaf/<rendition>/init.mp4, seg_00001.m4s ...   Tier A: one object per segment
-//! <revision>/cmaf/<rendition>/chunk_00001.mp4 ...           Tier B/C: one file per 60 s
-//!                                                             chunk, byte-range addressed
-//! <revision>/dash/manifest.mpd
-//! <revision>/index.json                 segment table with SHA-256 per object
-//! ```
+//! HLS, DASH and index.json for a revision folder (spec: "Folder layout in customer storage"). Every URI is relative,
+//! so a revision folder copied anywhere plays from a static file server with no Tessera service running (spec P4).
 
 use serde::{Deserialize, Serialize};
 
@@ -24,9 +13,8 @@ pub fn segment_path(rendition: &str, number: u32) -> String {
     format!("cmaf/{rendition}/seg_{number:05}.m4s")
 }
 
-/// Tier B/C: one fMP4 file per chunk holding its segments back to back (spec:
-/// "cmaf/<rung>/chunk_001.mp4 Tier B/C: one 60 s fMP4 per chunk, byte-range
-/// addressed"); segments are `(offset, size)` ranges of it.
+/// Tier B/C: one fMP4 file per chunk holding its segments back to back (spec: "cmaf/<rung>/chunk_001.mp4 Tier B/C:
+/// one 60 s fMP4 per chunk, byte-range addressed"); segments are `(offset, size)` ranges of it.
 pub fn chunk_path(rendition: &str, number: u32) -> String {
     format!("cmaf/{rendition}/chunk_{number:05}.mp4")
 }
@@ -184,9 +172,8 @@ pub fn codec_family(codec: &str) -> &str {
     codec.split('.').next().unwrap_or(codec)
 }
 
-/// Variant order across codec families: AV1 first, so clients that can decode it
-/// (hls.js and Shaka check `MediaSource.isTypeSupported`; Safari reads CODECS)
-/// start there, and every other client skips to the H.264 variants.
+/// Variant order across codec families: AV1 first, so clients that can decode it (hls.js and Shaka check `MediaSource.isTypeSupported`; Safari
+/// reads CODECS) start there, and every other client skips to the H.264 variants.
 fn family_rank(codec: &str) -> u8 {
     match codec_family(codec) {
         "av01" => 0,

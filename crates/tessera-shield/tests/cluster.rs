@@ -1,7 +1,5 @@
-//! Shield cluster acceptance tests with real `tessera-shield` processes (Phase 2
-//! weeks 15 and 17): misses route to the owning node; killing a node causes no
-//! errors; budget exhaustion and origin outages degrade to cached/stale content,
-//! never to 5xx storms.
+//! Shield cluster acceptance tests with real `tessera-shield` processes (Phase 2 weeks 15 and 17): misses route to
+//! the owning node; killing a node causes no errors;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -1,14 +1,5 @@
-//! One example request and response per endpoint (Phase 2 week 24; spec: "Docs:
-//! every endpoint has an example request and response tested in CI").
-//!
-//! The list is a scenario: run in order against a live API, each call's response
-//! feeds later calls (`capture`), and some wait for background work (`wait`). The
-//! OpenAPI document embeds every example (so the docs site shows it), and the test
-//! `every_endpoint_has_a_tested_example` runs them all and checks each status and
-//! that every field of the example response is in the real one.
-//!
-//! Placeholders in paths and bodies: `{name}` is a captured value, or one the runner
-//! provides (`{fs_dir}`, `{hook_url}`).
+//! One example request and response per endpoint (Phase 2 week 24; spec: "Docs: every endpoint has an example request
+//! and response tested in CI").
 
 use serde_json::{Value, json};
 
@@ -78,7 +69,7 @@ pub fn examples() -> Vec<Example> {
             wait: Some(("/v1/connections/{id}", &["conn"], "/state", json!("active"))),
             ..ex("POST", "/v1/connections/{id}/verify", &["conn"], Some(json!({"profile": "connect"})), 202, json!({"id": UUID, "state": "verifying"}))
         },
-        ex("GET", "/v1/connections/{id}/health", &["conn"], None, 200, json!({"id": UUID, "state": "active", "credentials": {"valid": true}, "quota": [], "io": {}})),
+        ex("GET", "/v1/connections/{id}/health", &["conn"], None, 200, json!({"id": UUID, "state": "active", "credentials": {"valid": true}, "quota": [], "io": {}, "outage": null, "recent_outages": []})),
         Example {
             capture: &[("agent_conn", "/id")],
             wait: Some(("/v1/connections/{id}", &["agent_conn"], "/state", json!("active"))),
@@ -177,10 +168,14 @@ pub fn examples() -> Vec<Example> {
         ex("GET", "/v1/uploads/{id}", &["upload"], None, 200, json!({"id": UUID, "state": "open", "offset": 0, "size": 1048576, "url": "https://api.example/v1/tus/…"})),
         ex("GET", "/v1/usage", &[], None, 200, json!({"from": TS, "to": TS, "usage": [{"kind": "encode.source_minutes", "quantity": 0.1, "events": 1}],
             "streaming_copies": {"bytes": 0, "objects": 0, "revisions": 0, "evicted_revisions": 0, "idle_days": null}})),
+        ex("GET", "/v1/features", &[], None, 200, json!({"data": [{"feature": "vpc_workers", "enabled": false}, {"feature": "ai_index", "enabled": false}]})),
         ex("GET", "/v1/settings", &[], None, 200, json!({"tenant_id": UUID, "name": "Example Films", "superseded_grace_days": 7, "streaming_idle_days": null, "regions_allowed": []})),
         ex("PATCH", "/v1/settings", &[], Some(json!({"superseded_grace_days": 14, "streaming_idle_days": 60})), 200, json!({"tenant_id": UUID, "superseded_grace_days": 14, "streaming_idle_days": 60, "regions_allowed": []})),
         // With TESSERA_REGIONS=ap-south=ap-south-1;us-east=us-east-1 this lists both.
         ex("GET", "/v1/regions", &[], None, 200, json!({"region": null, "regions": []})),
+        ex("GET", "/v1/origin-outages", &[], None, 200, json!({"data": [{"id": UUID, "connection_id": UUID, "provider": "s3", "source": "customer_storage", "state": "open",
+            "provider_error": {"code": "connection.permission_denied", "message": "PermissionDenied (persistent) at read => S3Error { code: \"AccessDenied\" }"},
+            "errors": 42, "started_at": TS, "last_seen_at": TS, "resolved_at": null}], "next_cursor": null})),
         ex("GET", "/v1/analytics/views", &[], None, 200, json!({"from": TS, "to": TS, "source": "postgres", "views": {"sessions": 0, "watch_seconds": 0.0, "rebuffer_seconds": 0.0, "sessions_with_errors": 0}})),
         // The examples run without ClickHouse; with it this streams NDJSON rows such as
         // {"asset_id": "…", "session_id": "…", "started": "2026-12-13 09:00:00.000", "startup_ms": 640, …}.
@@ -202,8 +197,41 @@ pub fn examples() -> Vec<Example> {
     // (the test runner does it; it is a browser redirect, not an API call).
     let logout = v.len() - 1;
     v.splice(logout..logout, cdn_examples());
+    let logout = v.len() - 1;
+    v.splice(logout..logout, security_examples());
     v.shrink_to_fit();
     v
+}
+
+/// Week 33: secret and data-key rotation, deletion on request. The account deletion
+/// example stops at a refused confirmation: the scenario goes on with the account.
+fn security_examples() -> Vec<Example> {
+    let endpoint = json!({"id": UUID, "url": "https://example.com/tessera-webhooks", "event_types": [], "state": "active", "created_at": TS});
+    vec![
+        Example {
+            capture: &[("wh2", "/id")],
+            ..ex("POST", "/v1/webhook-endpoints", &[], Some(json!({"url": "{hook_url}", "event_types": ["asset.ready"]})), 201, {
+                let mut e = endpoint.clone();
+                e["secret"] = json!("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw");
+                e
+            })
+        },
+        ex("POST", "/v1/webhook-endpoints/{id}/rotate-secret", &["wh2"], Some(json!({"overlap_s": 86400})), 200, {
+            let mut e = endpoint;
+            e["secret"] = json!("whsec_… (the new secret, shown once)");
+            e["previous_secret_expires_at"] = json!(TS);
+            e
+        }),
+        ex("POST", "/v1/account/rotate-data-key", &[], None, 200, json!({"rotated": true, "resealed": {"connections": 2, "webhook_secrets": 1, "cdn_keys": 0, "idempotent_responses": 0}})),
+        ex("DELETE", "/v1/analytics/viewers/{viewer_id}", &["viewer"], None, 200, json!({"viewer_id": "3f9a1c2b7d4e8f0a1b2c3d4e5f6a7b8c", "sessions_deleted": 0, "deleted": true})),
+        Example {
+            capture: &[("deletion", "/deletion_id")],
+            ..ex("POST", "/v1/account/delete", &[], None, 202, json!({"deletion_id": UUID, "confirmation": "Xk3pQ9mN2rT7", "expires_at": TS, "confirm": "POST /v1/account/delete/confirm with deletion_id, confirmation and your password"}))
+        },
+        // With the right code this answers 202 {receipt_id, receipt_token, receipt_url, state: "running"}.
+        ex("POST", "/v1/account/delete/confirm", &[], Some(json!({"deletion_id": "{deletion}", "confirmation": "not-the-code", "password": "correct horse battery"})), 403,
+            json!({"type": "urn:tessera:problem:account.confirmation_invalid", "title": "Confirmation failed", "status": 403, "code": "account.confirmation_invalid"})),
+    ]
 }
 
 /// `/v1/cdns` (week 31).

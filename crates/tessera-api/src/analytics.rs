@@ -1,17 +1,5 @@
-//! Viewer analytics API (Phase 3 week 26; spec: "GET /v1/analytics/views — QoE and
-//! views, filterable by asset, device, country, CDN"; "13 months raw for paid
-//! plans, then aggregates. Exportable to the customer's warehouse").
-//!
-//! - `GET /v1/analytics/views`: totals (`views`) plus, with `group_by`, one group per
-//!   asset, device, country, CDN, OS, browser, day or hour. Time series include
-//!   empty buckets. Windows past the plan's raw retention are answered from the
-//!   daily rollup (`source: "daily"`: whole UTC days; no OS, browser, hourly series
-//!   or distinct viewers).
-//! - `GET /v1/analytics/export`: sessions, beacons or CMCD request logs as NDJSON,
-//!   CSV or Parquet, streamed from ClickHouse.
-//!
-//! Without ClickHouse, `views` totals come from Postgres; breakdowns, filters and
-//! exports answer `503 analytics.unavailable`.
+//! Viewer analytics API (Phase 3 week 26; spec: "GET /v1/analytics/views — QoE and views, filterable by asset,
+//! device, country, CDN"; "13 months raw for paid plans, then aggregates. Exportable to the customer's warehouse").
 
 use axum::Json;
 use axum::body::Body;
@@ -181,10 +169,8 @@ pub struct ExportQuery {
     pub asset_id: Option<Uuid>,
 }
 
-/// `GET /v1/analytics/export?table=&format=&from=&to=&asset_id=`: the tenant's raw
-/// QoE rows for a window (default: the last day; at most 31 days per request),
-/// streamed as NDJSON, CSV (with a header row) or Parquet. Sessions are by start
-/// time, beacons and CMCD requests by arrival; UUIDs are text; no tenant id.
+/// `GET /v1/analytics/export?table=&format=&from=&to=&asset_id=`: the tenant's raw QoE rows for a window (default:
+/// the last day; at most 31 days per request), streamed as NDJSON, CSV (with a header row) or Parquet.
 pub async fn get_export(
     State(state): State<AppState>,
     auth: AuthContext,

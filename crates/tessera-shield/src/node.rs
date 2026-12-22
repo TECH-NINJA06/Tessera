@@ -1,27 +1,5 @@
-//! One shield node's request handling, independent of the HTTP server it runs in
-//! (the `tessera-shield` binary adapts it to Pingora).
-//!
-//! - **Edge-to-shield auth:** every request must carry `x-tessera-shield-key` equal to
-//!   the cluster key (the CDN adds it as a custom origin header; the Tessera edge
-//!   adds it itself). Only `/_health` is open. Alternatively (week 31) a CDN can
-//!   present a CTA-5007 Common Access Token (`cat` query parameter or
-//!   `CTA-Common-Access-Token` header) signed with one of the node's CAT keys and
-//!   scoped (`catu`) to the requested path: it expires and covers only what it
-//!   names, unlike a static shared header.
-//! - **Routing:** a request belongs to the node that ranks highest for its key
-//!   ([`crate::ring`]). Other nodes forward it there, marked `x-tessera-forwarded`
-//!   so it is never forwarded twice. If the owner cannot be reached it is marked down
-//!   and the next-ranked node (possibly this one) serves: a dead node costs viewers
-//!   nothing beyond the failed connection attempt.
-//! - **Prefetch:** read-ahead also belongs to the owner. When a node serves a miss it
-//!   sends the owner of each next segment a fire-and-forget hint
-//!   (`x-tessera-prefetch: 1`), so the cluster still fetches every slice once.
-//! - **Health:** peers are probed every second; a peer that answers again is
-//!   brought back.
-//! - **Region (Phase 3 week 30):** with a [`RegionGate`], tenants not allowed in the
-//!   node's region get 403 `region.not_allowed` before cache or origin. Requests
-//!   with a `traceparent` are spans of the playback session's trace, tagged with
-//!   tenant, region, node and cache outcome.
+//! One shield node's request handling, independent of the HTTP server it runs in (the `tessera-shield` binary adapts
+//! it to Pingora).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +14,8 @@ use crate::shield::Shield;
 pub const AUTH_HEADER: &str = "x-tessera-shield-key";
 pub const FORWARDED_HEADER: &str = "x-tessera-forwarded";
 pub const PREFETCH_HEADER: &str = "x-tessera-prefetch";
+/// On an error response: who caused it (`customer_origin` or `tessera`).
+pub const CAUSE_HEADER: &str = "x-shield-cause";
 
 pub struct NodeRequest<'a> {
     pub method: &'a str,
@@ -72,6 +52,8 @@ pub struct Node {
     pub shield: Arc<Shield>,
     pub ring: Arc<Ring>,
     key: Option<String>,
+    /// Earlier cluster keys still accepted (rotation).
+    previous_keys: Vec<String>,
     /// CAT keys (kid, key) accepted instead of the cluster key.
     cat_keys: Vec<(String, Vec<u8>)>,
     http: reqwest::Client,
@@ -124,7 +106,18 @@ impl Node {
                 false
             }));
         }
-        Node { shield, ring, key, cat_keys: vec![], http, gate: None }
+        Node { shield, ring, key, previous_keys: vec![], http, cat_keys: vec![], gate: None }
+    }
+
+    /// Also accept these earlier cluster keys (`TESSERA_SHIELD_KEYS_PREVIOUS`).
+    pub fn with_previous_keys(mut self, keys: Vec<String>) -> Self {
+        self.previous_keys = keys.into_iter().filter(|k| !k.is_empty()).collect();
+        self
+    }
+
+    fn key_ok(&self, presented: Option<&str>) -> bool {
+        let Some(p) = presented else { return false };
+        self.key.iter().chain(&self.previous_keys).fold(false, |ok, k| ok | ct_eq(p, k))
     }
 
     /// Accept Common Access Tokens under these keys (`TESSERA_SHIELD_CAT_KEYS`).
@@ -173,11 +166,21 @@ impl Node {
         if req.path == "/_health" {
             return NodeResponse::text(200, "ok");
         }
-        if let Some(k) = &self.key
-            && !req.auth.is_some_and(|a| ct_eq(a, k))
-            && !self.cat_ok(&req)
-        {
+        if self.key.is_some() && !self.key_ok(req.auth) && !self.cat_ok(&req) {
             return NodeResponse::text(401, "missing or wrong x-tessera-shield-key or Common Access Token");
+        }
+        if let Some(t) = req.path.strip_prefix("/_purge/t/") {
+            // The cluster key itself, not a CAT (which only grants reads of a path).
+            if req.method != "POST" || (self.key.is_some() && !self.key_ok(req.auth)) {
+                return NodeResponse::text(405, "POST with the cluster key");
+            }
+            let Ok(tenant) = uuid::Uuid::parse_str(t) else { return NodeResponse::text(404, "bad tenant") };
+            let n = self.shield.purge_tenant(tenant);
+            return NodeResponse {
+                status: 200,
+                headers: vec![("content-type", "application/json".into())],
+                body: Bytes::from(json!({"purged": n}).to_string()),
+            };
         }
         match req.path {
             "/_stats" => return self.stats_response(),
@@ -239,6 +242,10 @@ impl Node {
             }
             Err(e) => {
                 let mut r = NodeResponse::text(e.status(), &e.to_string());
+                if let Some(c) = e.cause() {
+                    // The edge reports customer-origin failures separately.
+                    r.headers.push((CAUSE_HEADER, c.as_str().to_string()));
+                }
                 if e.status() == 503 {
                     // Back off instead of retrying into an exhausted budget.
                     r.headers.push(("retry-after", "1".into()));
@@ -270,7 +277,7 @@ impl Node {
         let resp = r.send().await?;
         let status = resp.status().as_u16();
         let mut headers = vec![];
-        for name in ["content-range", "accept-ranges", "x-shield", "x-shield-node", "retry-after", "content-type"] {
+        for name in ["content-range", "accept-ranges", "x-shield", "x-shield-node", "retry-after", "content-type", CAUSE_HEADER] {
             if let Some(v) = resp.headers().get(name).and_then(|v| v.to_str().ok()) {
                 headers.push((name, v.to_string()));
             }
@@ -332,6 +339,10 @@ impl Node {
             out.push_str(&format!(
                 "# HELP tessera_shield_{name} {help}\n# TYPE tessera_shield_{name} gauge\ntessera_shield_{name}{{node=\"{node}\"}} {v}\n"
             ));
+        }
+        out.push_str("# HELP tessera_shield_failed_requests_total Failed requests by cause (customer_origin: the customer's storage; tessera: the shield).\n# TYPE tessera_shield_failed_requests_total counter\n");
+        for (cause, v) in [("customer_origin", s.failed_origin), ("tessera", s.failed_tessera)] {
+            out.push_str(&format!("tessera_shield_failed_requests_total{{node=\"{node}\",cause=\"{cause}\"}} {v}\n"));
         }
         out.push_str("# HELP tessera_shield_peer_up Whether this node can reach the peer (1) or routes around it (0).\n# TYPE tessera_shield_peer_up gauge\n");
         for p in &self.ring.peers {
@@ -415,6 +426,30 @@ mod tests {
         }
     }
 
+    struct Down;
+
+    #[async_trait::async_trait]
+    impl Origin for Down {
+        async fn read(&self, _path: &str, _start: u64, _len: u64, _m: bool) -> Result<(Bytes, u64), FetchError> {
+            Err(FetchError::Origin("AccessDenied".into()))
+        }
+    }
+
+    /// Week 35: a failure of the customer's origin is labelled as theirs (header and
+    /// metrics), apart from the shield's own, for the segment delivery SLO.
+    #[tokio::test]
+    async fn customer_origin_failures_are_labelled() {
+        let shield = crate::Shield::new(ShieldConfig::default(), Arc::new(Down)).unwrap();
+        let node = Node::new(shield, Arc::new(Ring::single("s1", "http://127.0.0.1:1")), None);
+        let req = |path| NodeRequest { method: "GET", path, range: None, auth: None, forwarded_by: None, prefetch: false, cat: vec![], traceparent: None };
+        let r = node.handle(req("/t/a/c/seg.m4s")).await;
+        assert_eq!(r.status, 502);
+        assert!(r.headers.iter().any(|(k, v)| *k == CAUSE_HEADER && v == "customer_origin"), "{:?}", r.headers);
+        let m = String::from_utf8(node.handle(req("/_metrics")).await.body.to_vec()).unwrap();
+        assert!(m.contains("tessera_shield_failed_requests_total{node=\"s1\",cause=\"customer_origin\"} 1"), "{m}");
+        assert!(m.contains("tessera_shield_failed_requests_total{node=\"s1\",cause=\"tessera\"} 0"), "{m}");
+    }
+
     /// Week 31: a CDN may authenticate with a CAT instead of the cluster key.
     #[tokio::test]
     async fn common_access_tokens_authenticate_cdn_requests() {
@@ -440,5 +475,34 @@ mod tests {
         assert_eq!(status("/t/tenant-1/c/seg.m4s", None, vec![expired]).await, 401);
         assert_eq!(status("/t/tenant-1/c/seg.m4s", None, vec![other_key]).await, 401);
         assert_eq!(status("/_stats", None, vec![good]).await, 401);
+    }
+
+    /// Week 33: cluster-key rotation with no downtime, and the D2 purge.
+    #[tokio::test]
+    async fn previous_cluster_keys_and_tenant_purge() {
+        let shield = crate::Shield::new(ShieldConfig::default(), Arc::new(Fixed)).unwrap();
+        let ring = Arc::new(Ring::single("s1", "http://127.0.0.1:1"));
+        let node = Node::new(shield.clone(), ring.clone(), Some("new-key".into())).with_previous_keys(vec!["old-key".into()]);
+        let req = |method: &'static str, path: &'static str, auth: Option<&'static str>| NodeRequest { method, path, range: None, auth, forwarded_by: None, prefetch: false, cat: vec![], traceparent: None };
+        let t1 = "/t/0193c0de-0000-7000-8000-000000000001/c/seg.m4s";
+        let t2 = "/t/0193c0de-0000-7000-8000-000000000002/c/seg.m4s";
+        // During the overlap both keys work; a wrong one does not.
+        assert_eq!(node.handle(req("GET", t1, Some("old-key"))).await.status, 200);
+        assert_eq!(node.handle(req("GET", t2, Some("new-key"))).await.status, 200);
+        assert_eq!(node.handle(req("GET", t1, Some("older-key"))).await.status, 401);
+        // Purge: the cluster key only, POST only; drops tenant 1's slices, not tenant 2's.
+        assert!(shield.cache.ram_usage().1 >= 2);
+        assert_eq!(node.handle(req("POST", "/_purge/t/0193c0de-0000-7000-8000-000000000001", None)).await.status, 401);
+        assert_eq!(node.handle(req("GET", "/_purge/t/0193c0de-0000-7000-8000-000000000001", Some("new-key"))).await.status, 405);
+        let r = node.handle(req("POST", "/_purge/t/0193c0de-0000-7000-8000-000000000001", Some("new-key"))).await;
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert!(v["purged"].as_u64().unwrap() >= 1, "{v}");
+        assert_eq!(shield.cache.purge_prefix("/t/0193c0de-0000-7000-8000-000000000001/"), 0, "already gone");
+        assert!(shield.cache.purge_prefix("/t/0193c0de-0000-7000-8000-000000000002/") >= 1, "other tenants keep theirs");
+        // The overlap ends: the old key is refused.
+        let node = Node::new(shield, ring, Some("new-key".into()));
+        assert_eq!(node.handle(req("GET", t1, Some("old-key"))).await.status, 401);
+        assert_eq!(node.handle(req("GET", t1, Some("new-key"))).await.status, 200);
     }
 }

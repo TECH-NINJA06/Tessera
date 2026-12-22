@@ -1,13 +1,5 @@
-//! Demand-driven rungs (spec: "Storage policies": lazy and archive; "demand
-//! counters in D0; materialization jobs; idle-rung demotion").
-//!
-//! - **Demand events**: the edge records viewer sessions and rung requests on a
-//!   revision that still has rungs to build. A revision's events are cleared when a
-//!   materialization commits, and pruned past 24 h as new ones arrive.
-//! - **Rung jobs** (`materialize`, `demote`) change a committed revision's
-//!   `tessera.json` generation. At most one is queued or running per revision (a
-//!   unique partial index), so claiming one is the single-flight.
-//! - **Rung activity**: when each on-demand rung was built and last played.
+//! Demand-driven rungs (spec: "Storage policies": lazy and archive; "demand counters in D0; materialization jobs;
+//! idle-rung demotion").
 
 use serde_json::{Value, json};
 use sqlx::types::Json;
@@ -27,9 +19,8 @@ pub async fn record(
     kind: &str,
     rung: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    // Serialize record-then-count per revision for the rest of the transaction:
-    // without it, sessions arriving together each count only themselves and a
-    // threshold of 3 is never seen.
+    // Serialize record-then-count per revision for the rest of the transaction: without it, sessions arriving
+    // together each count only themselves and a threshold of 3 is never seen.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1::text, 7))")
         .bind(revision.to_string())
         .execute(&mut *conn)

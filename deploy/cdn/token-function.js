@@ -1,14 +1,5 @@
-// CloudFront viewer-request function (JavaScript runtime 2.0): Tessera's CDN token
-// check. Spec: "Signed playback works; expired token rejected at the edge".
-//
-// Every media object URL the Tessera edge hands out carries ?t=<exp>.<mac>, where
-//   mac = base64url(HMAC-SHA256(key, "cdn|" + <revision folder> + "|" + exp))
-// and <revision folder> is the object path up to and including the folder before
-// /cmaf/, /thumbs/ or /captions/ (`tessera_tokens::cdn_token` in Rust). One token
-// covers one revision's media and nothing else in the bucket. The token is dropped
-// before the cache lookup, so all viewers share one cached copy.
-//
-// __CDN_KEY__ is replaced at deploy time (CloudFormation parameter, NoEcho).
+// CloudFront viewer-request function (JavaScript runtime 2.0): Tessera's CDN token check. Spec: "Signed playback
+// works; expired token rejected at the edge".
 var crypto = require('crypto');
 var KEY = '__CDN_KEY__';
 var FOLDERS = ['/cmaf/', '/thumbs/', '/captions/'];

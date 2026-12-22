@@ -1,6 +1,5 @@
-//! The shield's serving core: slices, single-flight, prefetch, origin budget,
-//! freshness and serve-stale, and a circuit breaker so a failing origin is not
-//! hammered.
+//! The shield's serving core: slices, single-flight, prefetch, origin budget, freshness and serve-stale, and a
+//! circuit breaker so a failing origin is not hammered.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,7 +15,7 @@ use tokio::sync::Semaphore;
 
 use crate::budget::Budget;
 use crate::cache::{Slice, SliceCache, SliceKey};
-use crate::origin::{FetchError, Origin};
+use crate::origin::{Cause, FetchError, Origin};
 
 #[derive(Debug, Clone)]
 pub struct ShieldConfig {
@@ -96,6 +95,8 @@ struct Counters {
     prefetches: AtomicU64,
     prefetch_dropped: AtomicU64,
     errors: AtomicU64,
+    failed_origin: AtomicU64,
+    failed_tessera: AtomicU64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,6 +114,11 @@ pub struct ShieldStats {
     pub prefetches: u64,
     pub prefetch_dropped: u64,
     pub errors: u64,
+    /// Requests failed because the customer's origin failed (origin error, circuit
+    /// open): excluded from the segment delivery SLO (Phase 3 week 35).
+    pub failed_origin: u64,
+    /// Requests failed by the shield itself (origin budget spent).
+    pub failed_tessera: u64,
     pub ram_hits: u64,
     pub disk_hits: u64,
     pub slice_misses: u64,
@@ -164,6 +170,13 @@ impl Shield {
         }))
     }
 
+    /// Forget a tenant's D2 copy: every cached slice under `/t/<tenant>/` and what the
+    /// origin keeps for it (week 33: deletion on request). Returns the slices dropped.
+    pub fn purge_tenant(&self, tenant: uuid::Uuid) -> usize {
+        self.origin.forget_tenant(tenant);
+        self.cache.purge_prefix(&format!("/t/{tenant}/"))
+    }
+
     pub fn stats(&self) -> ShieldStats {
         let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let cc = &self.cache.counters;
@@ -183,6 +196,8 @@ impl Shield {
             prefetches: l(&self.c.prefetches),
             prefetch_dropped: l(&self.c.prefetch_dropped),
             errors: l(&self.c.errors),
+            failed_origin: l(&self.c.failed_origin),
+            failed_tessera: l(&self.c.failed_tessera),
             ram_hits: l(&cc.ram_hits),
             disk_hits: l(&cc.disk_hits),
             slice_misses: l(&cc.misses),
@@ -211,10 +226,7 @@ impl Shield {
         drop(self.fetch(key, true, false));
     }
 
-    /// Closed: `None`. Open: `Some(t)` with `t` in the future. Once `t` passes the
-    /// circuit is half-open: the first caller becomes the single probe (re-arming the
-    /// window so everyone else still fails fast) and its outcome closes or re-opens it.
-    /// A dead origin therefore sees one read per `OPEN_FOR` per node.
+    /// Closed: `None`. Open: `Some(t)` with `t` in the future.
     fn circuit_open(&self) -> bool {
         let mut open = self.open_until.lock().unwrap();
         match *open {
@@ -283,7 +295,7 @@ impl Shield {
         let fut: SliceFut = async move {
             handle
                 .await
-                .unwrap_or_else(|e| Err(Arc::new(FetchError::Origin(format!("task: {e}")))))
+                .unwrap_or_else(|e| Err(Arc::new(FetchError::Internal(format!("task: {e}")))))
         }
         .boxed()
         .shared();
@@ -328,6 +340,8 @@ impl Shield {
             Err(FetchError::BudgetExhausted) => {
                 self.c.budget_exhausted.fetch_add(1, Ordering::Relaxed);
             }
+            // The shield's own failure says nothing about the origin.
+            Err(FetchError::Internal(_)) => {}
             Err(_) => {
                 self.c.origin_errors.fetch_add(1, Ordering::Relaxed);
                 self.record(false);
@@ -350,8 +364,13 @@ impl Shield {
                 self.c.request_hits.fetch_add(1, Ordering::Relaxed);
             }
             Ok(_) => {}
-            Err(_) => {
+            Err(e) => {
                 self.c.errors.fetch_add(1, Ordering::Relaxed);
+                match e.cause() {
+                    Some(Cause::CustomerOrigin) => self.c.failed_origin.fetch_add(1, Ordering::Relaxed),
+                    Some(Cause::Tessera) => self.c.failed_tessera.fetch_add(1, Ordering::Relaxed),
+                    None => 0,
+                };
             }
         }
         r

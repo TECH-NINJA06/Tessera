@@ -1,19 +1,5 @@
-//! Tessera's regional relay (spec: "Local agent (Tier C) ... outbound QUIC tunnel to
-//! regional relays"; "Tessera runs ... on its relay fleet").
-//!
-//! - Agents dial in over QUIC ([`tessera_agent::proto`]); the relay checks each
-//!   agent's enrollment token (hashed) against a [`Directory`] (D0 in production),
-//!   keeps one live session per connection, and records presence (online,
-//!   last_seen, version, roots) at connect, every heartbeat and disconnect.
-//!   Tokens are re-checked at every heartbeat, so a rotated token or a deleted
-//!   connection ends the session within one heartbeat.
-//! - Tessera's workers call the relay's internal HTTP API ([`http`]) with the relay
-//!   key: agent status, `stat`, `list` and streamed `read` of a byte range. A read
-//!   is forwarded as it arrives; if the tunnel drops, the response ends short and
-//!   the caller resumes from the bytes it has (see `tessera_connector::agent`).
-//! - Write-back (protocol 1.1): `write` forwards a chunk of an output file into the
-//!   agent's part file and returns the part's size; `delete` removes a file or folder
-//!   under a writable root. Agents that do not announce the feature get `unsupported`.
+//! Tessera's regional relay (spec: "Local agent (Tier C) ... outbound QUIC tunnel to regional relays"; "Tessera runs
+//! ... on its relay fleet").
 
 pub mod directory;
 pub mod http;
@@ -110,6 +96,7 @@ struct Inner {
     name: String,
     heartbeat: Duration,
     key: SecretString,
+    previous_keys: Mutex<Vec<SecretString>>,
     stats: Stats,
 }
 
@@ -141,6 +128,7 @@ impl Relay {
                 name: cfg.name,
                 heartbeat: cfg.heartbeat,
                 key: cfg.key,
+                previous_keys: Mutex::default(),
                 stats: Stats::default(),
             }),
         };
@@ -165,6 +153,23 @@ impl Relay {
 
     pub fn key(&self) -> &SecretString {
         &self.inner.key
+    }
+
+    /// Keep accepting these earlier keys on the internal API (rotation overlap);
+    /// an empty list ends the overlap.
+    pub fn accept_previous_keys(&self, keys: Vec<SecretString>) {
+        *self.inner.previous_keys.lock().unwrap() = keys.into_iter().filter(|k| !k.is_empty()).collect();
+    }
+
+    /// Whether `presented` is the relay key or a previous one still accepted.
+    pub fn key_accepted(&self, presented: &str) -> bool {
+        let eq = |k: &SecretString| {
+            let (a, b) = (presented.as_bytes(), k.expose().as_bytes());
+            !b.is_empty() && a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        };
+        // Every key is compared: the time taken does not say which one matched.
+        let previous = self.inner.previous_keys.lock().unwrap().iter().fold(false, |ok, k| ok | eq(k));
+        eq(&self.inner.key) | previous
     }
 
     pub fn status(&self, connection: Uuid) -> AgentStatus {
@@ -373,9 +378,8 @@ impl Relay {
         Ok(s)
     }
 
-    /// Write-back: append `data` at `offset` to the part file of `path` (see
-    /// [`tessera_agent::proto`]). Returns the part's size, whether the file is now
-    /// complete (renamed into place) and, then, its MD5.
+    /// Write-back: append `data` at `offset` to the part file of `path` (see [`tessera_agent::proto`]). Returns the
+    /// part's size, whether the file is now complete (renamed into place) and, then, its MD5.
     pub async fn write(&self, connection: Uuid, path: &str, offset: u64, last: bool, md5: Option<String>, data: bytes::Bytes) -> Result<(u64, bool, Option<String>), RelayError> {
         let s = self.needs(connection, proto::feature::WRITE)?;
         let (mut send, mut recv) = s.conn.open_bi().await.map_err(|_| RelayError::Offline)?;

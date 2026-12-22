@@ -1,9 +1,5 @@
-//! Common Media Client Data (CTA-5004): the `CMCD=` query argument or the
-//! `CMCD-Object`, `CMCD-Request`, `CMCD-Session` and `CMCD-Status` headers that
-//! players (hls.js, Shaka, dash.js, AVPlayer, ExoPlayer) attach to media requests.
-//!
-//! Syntax: comma-separated `key=value` pairs; a key alone means `true`; strings are
-//! double-quoted with `\"` and `\\` escapes; tokens (`ot=v`) are bare.
+//! Common Media Client Data (CTA-5004): the `CMCD=` query argument or the `CMCD-Object`, `CMCD-Request`, `CMCD-Session` and `CMCD-Status` headers
+//! that players (hls.js, Shaka, dash.js, AVPlayer, ExoPlayer) attach to media requests.
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Cmcd {

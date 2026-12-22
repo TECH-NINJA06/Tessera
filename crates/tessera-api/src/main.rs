@@ -1,15 +1,4 @@
 //! `tessera-api`: the control-plane server and its admin commands.
-//!
-//! Configuration comes from the environment; `TESSERA_*` keys missing from the
-//! environment are also read from `secrets.local.env` in the working directory.
-//!
-//! Local development (dev cluster from the README):
-//! ```text
-//! tessera-api admin gen-master-key --save            # TESSERA_MASTER_KEY -> secrets.local.env
-//! tessera-api admin bootstrap-db                      # roles, database, migrations
-//! tessera-api admin create-tenant --name dev --save   # tenant + API key -> secrets.local.env
-//! tessera-api serve --dev
-//! ```
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -19,6 +8,7 @@ use clap::{Parser, Subcommand};
 use tessera_api::{ApiConfig, AppState, admin, router};
 use tessera_connector::config::{SECRETS_FILE, Secrets};
 use tessera_core::vault::{KeyWrapper, MasterKey};
+use tessera_api::rotation;
 use tessera_db::Db;
 use tessera_db::bootstrap;
 use tessera_db::sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -109,17 +99,80 @@ enum AdminCmd {
         #[arg(long)]
         target: i64,
     },
-    /// Recreate missing D0 rows from the commit records in a connection's bucket.
+    /// Recreate missing D0 rows from the commit records in a tenant's storage (every active connection, or one).
+    /// After a total loss: `create-tenant --id <old id>`, the customer reconnects their storage, then this.
     RebuildD0 {
         #[arg(long, env = "TESSERA_DATABASE_URL", default_value = DEV_APP_URL)]
         database_url: String,
         #[arg(long)]
         tenant: uuid::Uuid,
         #[arg(long)]
-        connection: uuid::Uuid,
+        connection: Option<uuid::Uuid>,
         /// Write the rows (default: report only).
         #[arg(long)]
         apply: bool,
+    },
+    /// Rewrap every tenant's data key (and worker grant key) under the active master
+    /// key (rotation: TESSERA_MASTER_KEYS plus TESSERA_MASTER_KEY_ID). Idempotent.
+    RewrapDeks {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
+        owner_url: String,
+    },
+    /// Give a tenant a new data key and re-seal everything sealed with the old one.
+    RotateTenantDek {
+        #[arg(long, env = "TESSERA_DATABASE_URL", default_value = DEV_APP_URL)]
+        database_url: String,
+        #[arg(long)]
+        tenant: uuid::Uuid,
+    },
+    /// Register a job worker; prints its token (TESSERA_WORKER_TOKEN), shown once.
+    CreateWorker {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
+        owner_url: String,
+        #[arg(long)]
+        name: String,
+        /// The region the worker runs in (tenants' region pinning applies to grants).
+        #[arg(long)]
+        region: Option<String>,
+    },
+    /// Revoke a worker's token: its next grant request fails.
+    RevokeWorker {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
+        owner_url: String,
+        #[arg(long)]
+        id: uuid::Uuid,
+    },
+    /// GA readiness review (Phase 3 week 36): check this deployment against the launch requirements; with --sign-off,
+    /// record that a person signed it off. Exit code 1 while anything fails.
+    GaCheck {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL")]
+        database_url: String,
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+        /// Record a sign-off by this person (refused while anything fails or a manual
+        /// or deferred item is not acknowledged).
+        #[arg(long)]
+        sign_off: Option<String>,
+        /// Acknowledge a manual or deferred item by id (repeatable).
+        #[arg(long = "ack")]
+        acks: Vec<String>,
+    },
+    /// Status page incidents (Phase 3 week 35; runbook `incident-process`).
+    #[command(subcommand)]
+    Incident(IncidentCmd),
+    /// Turn a Phase 4 feature on or off for a tenant.
+    Feature {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
+        owner_url: String,
+        #[arg(long)]
+        tenant: uuid::Uuid,
+        /// vpc_workers, ai_index, semantic_clips, p2p, hdr or per_title.
+        #[arg(long)]
+        feature: String,
+        /// Turn it off instead of on.
+        #[arg(long)]
+        off: bool,
     },
     /// Create a tenant and its first API key.
     CreateTenant {
@@ -127,10 +180,47 @@ enum AdminCmd {
         owner_url: String,
         #[arg(long)]
         name: String,
+        /// Re-create a tenant lost with D0 under its old id.
+        #[arg(long)]
+        id: Option<uuid::Uuid>,
         /// Write the key to secrets.local.env (TESSERA_API_KEY_ID, TESSERA_API_KEY_SECRET)
         /// instead of printing the secret.
         #[arg(long)]
         save: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum IncidentCmd {
+    /// Declare an incident on the status page.
+    Create {
+        #[arg(long, env = "TESSERA_DATABASE_URL", default_value = DEV_APP_URL)]
+        database_url: String,
+        #[arg(long)]
+        title: String,
+        /// none, minor, major or critical.
+        #[arg(long)]
+        impact: String,
+        /// Affected components (api, database, jobs, webhooks, watch_folders).
+        #[arg(long = "component")]
+        components: Vec<String>,
+        #[arg(long, default_value = "investigating")]
+        status: String,
+        #[arg(long)]
+        message: String,
+    },
+    /// Post an update; `--status resolved` resolves it.
+    Update {
+        #[arg(long, env = "TESSERA_DATABASE_URL", default_value = DEV_APP_URL)]
+        database_url: String,
+        #[arg(long)]
+        id: uuid::Uuid,
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        message: String,
+        #[arg(long)]
+        impact: Option<String>,
     },
 }
 
@@ -168,6 +258,9 @@ fn load_secrets_file() -> anyhow::Result<()> {
     let secrets = Secrets::load(SECRETS_FILE)?;
     for key in [
         "TESSERA_MASTER_KEY",
+        "TESSERA_MASTER_KEYS",
+        "TESSERA_MASTER_KEY_ID",
+        "TESSERA_EDGE_KEYS_PREVIOUS",
         "TESSERA_DATABASE_URL",
         "TESSERA_OWNER_DATABASE_URL",
         "TESSERA_ADMIN_DATABASE_URL",
@@ -196,6 +289,9 @@ fn load_secrets_file() -> anyhow::Result<()> {
         "TESSERA_SHIELDS",
         "TESSERA_SHIELD_KEY",
         "TESSERA_DATABASE_READ_URL",
+        "TESSERA_METRICS_KEY",
+        "TESSERA_OPS_KEY",
+        "TESSERA_NODE_ID",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -218,11 +314,21 @@ fn edge_key() -> anyhow::Result<Vec<u8>> {
     Ok(sha2::Sha256::digest(format!("tessera-edge-v1:{master}")).to_vec())
 }
 
+/// `TESSERA_MASTER_KEY`, or during a rotation the keyring of `TESSERA_MASTER_KEYS`
+/// with `TESSERA_MASTER_KEY_ID` active.
 fn key_wrapper() -> anyhow::Result<KeyWrapper> {
-    let raw = std::env::var("TESSERA_MASTER_KEY").context(
-        "TESSERA_MASTER_KEY is not set (run `tessera-api admin gen-master-key --save`)",
-    )?;
-    Ok(KeyWrapper::Local(MasterKey::from_base64(&raw)?))
+    KeyWrapper::from_env()?.context("TESSERA_MASTER_KEY is not set (run `tessera-api admin gen-master-key --save`)")
+}
+
+/// Earlier edge keys still verifying (`TESSERA_EDGE_KEYS_PREVIOUS`, comma-separated).
+fn edge_keys_previous() -> Vec<Vec<u8>> {
+    std::env::var("TESSERA_EDGE_KEYS_PREVIOUS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| k.as_bytes().to_vec())
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,7 +348,8 @@ async fn orchestrator(
             tracing::warn!("inline job engine: jobs run in this process and are lost on restart");
             Some(Orchestrator::Inline(std::sync::Arc::new(Deps {
                 db: db.clone(),
-                keys: keys.clone(),
+                // In the API process: the control plane holds the master key anyway.
+                creds: keys.clone().into(),
                 probe: ProbeCommand {
                     ffprobe: ffprobe.to_string(),
                     ..Default::default()
@@ -323,16 +430,21 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             if let Some(g) = &google {
                 tracing::info!(picker = g.picker_api_key.is_some(), "Google Drive connect flow enabled");
             }
+            // Tenants' storage endpoints: public addresses only at connect time too
+            // (DNS rebinding), except in development.
+            tessera_connector::egress::guard_storage(!dev);
             let config = ApiConfig {
                 dev_mode: dev,
                 edge_key: edge_key()?,
+                edge_keys_previous: edge_keys_previous(),
                 edge_base_url: edge_base,
                 cdn,
                 google,
                 stripe: tessera_api::billing::StripeConfig::from_env(),
+                // ClickHouse down at boot does not keep the API down (week 34 chaos).
                 analytics: match tessera_analytics::ClickHouse::from_env()? {
                     Some(ch) => {
-                        let a = tessera_analytics::Analytics::start(ch, Default::default()).await?;
+                        let a = tessera_analytics::Analytics::start_background(ch, Default::default(), std::time::Duration::from_secs(30));
                         tracing::info!(clickhouse = ?a.ch, "QoE analytics on ClickHouse");
                         Some(std::sync::Arc::new(a))
                     }
@@ -350,6 +462,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0.01),
                 regions,
+                // Week 35: Prometheus scrapes /_metrics with this key; operators post
+                // status page incidents with TESSERA_OPS_KEY.
+                metrics_key: std::env::var("TESSERA_METRICS_KEY").ok().filter(|k| !k.is_empty()).map(tessera_core::SecretString::new),
+                ops_key: std::env::var("TESSERA_OPS_KEY").ok().filter(|k| !k.is_empty()).map(tessera_core::SecretString::new),
                 ..Default::default()
             };
             if dev {
@@ -399,9 +515,13 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             tokio::spawn(tessera_api::webhooks::background(state.clone(), std::time::Duration::from_secs(1)));
             // Tenants' CDNs: health probes for content steering (week 31).
             tokio::spawn(tessera_api::cdns::health_loop(state.clone(), std::time::Duration::from_secs(5)));
+            // Status page: component and SLI samples (TESSERA_STATUS_SAMPLE_EVERY_S, default 60).
+            let sample_every = std::env::var("TESSERA_STATUS_SAMPLE_EVERY_S").ok().and_then(|v| v.parse().ok()).unwrap_or(60u64).max(5);
+            tokio::spawn(tessera_api::status::background(state.clone(), std::time::Duration::from_secs(sample_every)));
             let listener = tokio::net::TcpListener::bind(listen).await?;
             tracing::info!(%listen, "tessera-api listening");
-            axum::serve(listener, router(state))
+            // Peer addresses feed the sign-up and login limits.
+            axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>())
                 .with_graceful_shutdown(async {
                     let _ = tokio::signal::ctrl_c().await;
                 })
@@ -446,9 +566,57 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }) => {
             let keys = key_wrapper()?;
             let db = Db::connect(&database_url, 4).await?;
-            let report =
-                tessera_workflow::recovery::rebuild_d0(&db, &keys, tenant, connection, apply).await?;
+            let report = match connection {
+                Some(c) => tessera_workflow::recovery::rebuild_d0(&db, &keys, tenant, c, apply).await?,
+                None => tessera_workflow::recovery::rebuild_tenant(&db, &keys, tenant, apply).await?,
+            };
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Cmd::Admin(AdminCmd::GaCheck { database_url, json, sign_off, acks }) => {
+            use tessera_db::sqlx::Connection;
+            let mut c = tessera_db::sqlx::PgConnection::connect(&database_url).await?;
+            let oncall = match std::env::var("TESSERA_ONCALL_FILE") {
+                Ok(p) => std::fs::read_to_string(&p).with_context(|| format!("TESSERA_ONCALL_FILE {p}"))?,
+                Err(_) => tessera_api::readiness::ONCALL_TEMPLATE.to_string(),
+            };
+            let env = |k: &str| std::env::var(k).ok();
+            let checks = tessera_api::readiness::review(&mut c, &tessera_api::readiness::Inputs { env: &env, oncall }).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&serde_json::json!({"summary": tessera_api::readiness::summary(&checks), "checks": checks}))?);
+            } else {
+                print!("{}", tessera_api::readiness::render(&checks));
+                println!("{}", tessera_api::readiness::summary(&checks));
+            }
+            if let Some(by) = sign_off {
+                let id = tessera_api::readiness::sign_off(&mut c, &checks, &by, &acks).await?;
+                println!("GA checklist signed off by {by} ({id})");
+            } else if checks.iter().any(|c| c.status == tessera_api::readiness::Status::Fail) {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Admin(AdminCmd::Incident(cmd)) => {
+            let (database_url, errors) = match &cmd {
+                IncidentCmd::Create { database_url, title, impact, components, status, message } => {
+                    (database_url, tessera_api::incidents::validate(Some(title), Some(impact), status, components, message))
+                }
+                IncidentCmd::Update { database_url, status, message, impact, .. } => {
+                    (database_url, tessera_api::incidents::validate(None, impact.as_deref(), status, &[], message))
+                }
+            };
+            if let Some(e) = errors.first() {
+                anyhow::bail!("{}: {}", e.field, e.message);
+            }
+            let db = Db::connect(database_url, 2).await?;
+            let mut c = db.pool().acquire().await?;
+            let row = match cmd {
+                IncidentCmd::Create { title, impact, components, status, message, .. } => {
+                    tessera_db::status::create_incident(&mut c, tessera_core::ids::new_id(), &title, &impact, &status, &components, &message).await?
+                }
+                IncidentCmd::Update { id, status, message, impact, .. } => tessera_db::status::update_incident(&mut c, id, &status, impact.as_deref(), &message)
+                    .await?
+                    .ok_or_else(|| anyhow::anyhow!("no incident {id}"))?,
+            };
+            println!("incident {} {} ({})", row.id, row.status, row.impact);
         }
         Cmd::Admin(AdminCmd::Migrate { owner_url }) => {
             let pool = owner_pool(&owner_url).await?;
@@ -460,14 +628,53 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             bootstrap::undo(&pool, target).await?;
             println!("migrations reverted to {target}");
         }
+        Cmd::Admin(AdminCmd::RewrapDeks { owner_url }) => {
+            let keys = key_wrapper()?;
+            let pool = owner_pool(&owner_url).await?;
+            let report = rotation::rewrap_deks(&pool, &keys).await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if !report.unreadable.is_empty() {
+                anyhow::bail!("{} tenants are wrapped under keys this process does not have", report.unreadable.len());
+            }
+        }
+        Cmd::Admin(AdminCmd::RotateTenantDek { database_url, tenant }) => {
+            let keys = key_wrapper()?;
+            let db = Db::connect(&database_url, 2).await?;
+            let report = rotation::rotate_tenant_dek(&db, &keys, tenant)
+                .await
+                .map_err(|p| anyhow::anyhow!("{}: {}", p.code, p.detail.unwrap_or_default()))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Cmd::Admin(AdminCmd::CreateWorker { owner_url, name, region }) => {
+            let keys = key_wrapper()?;
+            let pool = owner_pool(&owner_url).await?;
+            let (id, token) = rotation::create_worker(&pool, &keys, &name, region.as_deref()).await?;
+            println!("worker {id} created");
+            println!("TESSERA_WORKER_TOKEN={}  (shown once)", token.expose());
+        }
+        Cmd::Admin(AdminCmd::RevokeWorker { owner_url, id }) => {
+            let pool = owner_pool(&owner_url).await?;
+            let mut c = pool.acquire().await?;
+            let revoked = tessera_db::workers::revoke(&mut c, id).await?;
+            println!("worker {id}: {}", if revoked { "revoked" } else { "not found or already revoked" });
+        }
+        Cmd::Admin(AdminCmd::Feature { owner_url, tenant, feature, off }) => {
+            let f = tessera_core::features::Feature::parse(&feature)
+                .ok_or_else(|| anyhow::anyhow!("unknown feature {feature:?}: vpc_workers, ai_index, semantic_clips, p2p, hdr or per_title"))?;
+            let pool = owner_pool(&owner_url).await?;
+            let mut c = pool.acquire().await?;
+            tessera_db::features::set(&mut c, tenant, f, !off).await?;
+            println!("{} {} for tenant {tenant}", f.as_str(), if off { "off" } else { "on" });
+        }
         Cmd::Admin(AdminCmd::CreateTenant {
             owner_url,
             name,
+            id,
             save,
         }) => {
             let keys = key_wrapper()?;
             let pool = owner_pool(&owner_url).await?;
-            let t = admin::create_tenant(&pool, &keys, &name).await?;
+            let t = admin::create_tenant_with_id(&pool, &keys, id.unwrap_or_else(tessera_core::ids::new_id), &name).await?;
             println!("tenant {} created", t.tenant_id);
             if save {
                 Secrets::upsert_file(SECRETS_FILE, "TESSERA_API_KEY_ID", &t.key_id)?;

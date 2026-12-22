@@ -1,21 +1,4 @@
 //! `tessera-shield`: a regional shield node on Pingora.
-//!
-//! Every request is answered in `request_filter` by [`tessera_shield::Node`]: auth,
-//! routing to the owning node, the slice cache and the shield's own budgeted,
-//! single-flight origin reads (so misses coalesce across all connections).
-//!
-//! ```text
-//! # three nodes, synthetic or D3 HTTP origin
-//! tessera-shield --node-id s1 --listen 127.0.0.1:18081 \
-//!   --peers s1=http://127.0.0.1:18081,s2=http://127.0.0.1:18082,s3=http://127.0.0.1:18083 \
-//!   --origin http://127.0.0.1:19100
-//! # tenants' own storage (paths /t/<tenant>/<connection>/<object>)
-//! tessera-shield --origin connector   # uses TESSERA_DATABASE_URL, TESSERA_MASTER_KEY
-//! ```
-//! `TESSERA_SHIELD_KEY` is the cluster key every request must carry, unless it
-//! carries a Common Access Token under one of `TESSERA_SHIELD_CAT_KEYS`
-//! (`kid=<base64url key>,...`; CDNs that sign origin requests).
-//! `TESSERA_REGION` (`--region`) places the node in a region: it refuses tenants not allowed there (week 30).
 
 // Pingora's C dependencies link against the release CRT; harmless in debug builds.
 #![allow(linker_messages)]
@@ -30,7 +13,7 @@ use pingora::http::ResponseHeader;
 use pingora::prelude::*;
 use pingora::server::configuration::ServerConf;
 use tessera_connector::config::{SECRETS_FILE, Secrets};
-use tessera_core::vault::{KeyWrapper, MasterKey};
+use tessera_core::vault::KeyWrapper;
 use tessera_shield::node::{AUTH_HEADER, FORWARDED_HEADER, PREFETCH_HEADER, health_loop};
 use tessera_shield::{ConnectorOrigin, HttpOrigin, Node, NodeRequest, Origin, Peer, Ring, Shield, ShieldConfig};
 
@@ -52,6 +35,9 @@ struct Args {
     /// Cluster key; without it the node accepts unauthenticated requests (dev only).
     #[arg(long, env = "TESSERA_SHIELD_KEY")]
     key: Option<String>,
+    /// Earlier cluster keys still accepted during a rotation (comma-separated).
+    #[arg(long, env = "TESSERA_SHIELD_KEYS_PREVIOUS", value_delimiter = ',', hide_env_values = true)]
+    previous_keys: Vec<String>,
     /// CTA-5007 CAT keys accepted instead of the cluster key: `kid=<base64url>,...`.
     #[arg(long, env = "TESSERA_SHIELD_CAT_KEYS", value_delimiter = ',', hide_env_values = true)]
     cat_keys: Vec<String>,
@@ -200,8 +186,12 @@ fn main() -> anyhow::Result<()> {
     let secrets = Secrets::load(SECRETS_FILE)?;
     for key in [
         "TESSERA_MASTER_KEY",
+        "TESSERA_MASTER_KEYS",
+        "TESSERA_MASTER_KEY_ID",
         "TESSERA_DATABASE_URL",
         "TESSERA_SHIELD_KEY",
+        "TESSERA_SHIELD_KEYS_PREVIOUS",
+        "TESSERA_DEV",
         "TESSERA_CLICKHOUSE_URL",
         "TESSERA_CLICKHOUSE_DATABASE",
         "TESSERA_CLICKHOUSE_USER",
@@ -222,9 +212,12 @@ fn main() -> anyhow::Result<()> {
         .map_err(anyhow::Error::msg)?;
     let budget_wait = Duration::from_millis(args.budget_wait_ms);
     let origin: Arc<dyn Origin> = if args.origin == "connector" {
-        let mk = std::env::var("TESSERA_MASTER_KEY")
-            .map_err(|_| anyhow::anyhow!("--origin connector needs TESSERA_MASTER_KEY"))?;
-        Arc::new(ConnectorOrigin::new(&args.database_url, KeyWrapper::Local(MasterKey::from_base64(&mk)?), budget_wait))
+        let keys = KeyWrapper::from_env()?.ok_or_else(|| anyhow::anyhow!("--origin connector needs TESSERA_MASTER_KEY (or TESSERA_MASTER_KEYS)"))?;
+        // Tenants' storage endpoints: public addresses only (DNS rebinding), except in
+        // development (TESSERA_DEV=1) where local MinIO/RustFS is the point.
+        let dev = std::env::var("TESSERA_DEV").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        tessera_connector::egress::guard_storage(!dev);
+        Arc::new(ConnectorOrigin::new(&args.database_url, keys, budget_wait))
     } else {
         Arc::new(HttpOrigin::new(&args.origin))
     };
@@ -272,7 +265,7 @@ fn main() -> anyhow::Result<()> {
             Ok((kid.to_string(), key))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut node = Node::new(shield, ring.clone(), args.key.clone()).with_cat_keys(cat_keys);
+    let mut node = Node::new(shield, ring.clone(), args.key.clone()).with_cat_keys(cat_keys).with_previous_keys(args.previous_keys.clone());
     if let Some(r) = regions.local.as_deref().filter(|_| args.origin == "connector") {
         node = node.with_region(Arc::new(tessera_shield::RegionGate::new(r, &args.database_url)));
     }

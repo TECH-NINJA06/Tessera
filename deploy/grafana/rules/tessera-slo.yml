@@ -1,0 +1,465 @@
+# Tessera SLO recording rules (Phase 3 week 35). Generated with the alert rules; error ratios per SLO over the
+# multi-window burn-rate windows, the 30-day SLI and the error budget remaining (Grafana "Tessera SLOs").
+groups:
+- name: tessera-slo-availability
+  interval: 30s
+  rules:
+  - record: slo:availability:error_ratio_rate5m
+    expr: |
+      sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome="tessera_error"}[5m]))
+      /
+      clamp_min(sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome!="origin_error"}[5m])), 1e-12)
+  - record: slo:availability:error_ratio_rate30m
+    expr: |
+      sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome="tessera_error"}[30m]))
+      /
+      clamp_min(sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome!="origin_error"}[30m])), 1e-12)
+  - record: slo:availability:error_ratio_rate1h
+    expr: |
+      sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome="tessera_error"}[1h]))
+      /
+      clamp_min(sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome!="origin_error"}[1h])), 1e-12)
+  - record: slo:availability:error_ratio_rate2h
+    expr: |
+      sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome="tessera_error"}[2h]))
+      /
+      clamp_min(sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome!="origin_error"}[2h])), 1e-12)
+  - record: slo:availability:error_ratio_rate6h
+    expr: |
+      sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome="tessera_error"}[6h]))
+      /
+      clamp_min(sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome!="origin_error"}[6h])), 1e-12)
+  - record: slo:availability:error_ratio_rate1d
+    expr: |
+      sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome="tessera_error"}[1d]))
+      /
+      clamp_min(sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome!="origin_error"}[1d])), 1e-12)
+  - record: slo:availability:error_ratio_rate3d
+    expr: |
+      sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome="tessera_error"}[3d]))
+      /
+      clamp_min(sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome!="origin_error"}[3d])), 1e-12)
+  - record: slo:availability:error_ratio_rate30d
+    expr: |
+      sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome="tessera_error"}[30d]))
+      /
+      clamp_min(sum(rate(tessera_http_requests_total{class=~"api|manifest",outcome!="origin_error"}[30d])), 1e-12)
+  - record: slo:availability:objective
+    expr: vector(0.9995)
+  - record: slo:objective
+    expr: vector(0.9995)
+    labels:
+      slo: availability
+  - record: slo:sli:ratio_rate30d
+    expr: 1 - slo:availability:error_ratio_rate30d
+    labels:
+      slo: availability
+  - record: slo:error_budget_remaining:ratio_rate30d
+    expr: 1 - slo:availability:error_ratio_rate30d / (1 - slo:availability:objective)
+    labels:
+      slo: availability
+  - record: slo:burn_rate1h
+    expr: slo:availability:error_ratio_rate1h / (1 - slo:availability:objective)
+    labels:
+      slo: availability
+- name: tessera-slo-segment-delivery
+  interval: 30s
+  rules:
+  - record: slo:segment_delivery:error_ratio_rate5m
+    expr: |
+      sum(rate(tessera_shield_failed_requests_total{cause="tessera"}[5m]))
+      /
+      clamp_min(
+        sum(rate(tessera_shield_requests_total[5m]))
+        - sum(rate(tessera_shield_failed_requests_total{cause="customer_origin"}[5m])),
+        1e-12
+      )
+  - record: slo:segment_delivery:error_ratio_rate30m
+    expr: |
+      sum(rate(tessera_shield_failed_requests_total{cause="tessera"}[30m]))
+      /
+      clamp_min(
+        sum(rate(tessera_shield_requests_total[30m]))
+        - sum(rate(tessera_shield_failed_requests_total{cause="customer_origin"}[30m])),
+        1e-12
+      )
+  - record: slo:segment_delivery:error_ratio_rate1h
+    expr: |
+      sum(rate(tessera_shield_failed_requests_total{cause="tessera"}[1h]))
+      /
+      clamp_min(
+        sum(rate(tessera_shield_requests_total[1h]))
+        - sum(rate(tessera_shield_failed_requests_total{cause="customer_origin"}[1h])),
+        1e-12
+      )
+  - record: slo:segment_delivery:error_ratio_rate2h
+    expr: |
+      sum(rate(tessera_shield_failed_requests_total{cause="tessera"}[2h]))
+      /
+      clamp_min(
+        sum(rate(tessera_shield_requests_total[2h]))
+        - sum(rate(tessera_shield_failed_requests_total{cause="customer_origin"}[2h])),
+        1e-12
+      )
+  - record: slo:segment_delivery:error_ratio_rate6h
+    expr: |
+      sum(rate(tessera_shield_failed_requests_total{cause="tessera"}[6h]))
+      /
+      clamp_min(
+        sum(rate(tessera_shield_requests_total[6h]))
+        - sum(rate(tessera_shield_failed_requests_total{cause="customer_origin"}[6h])),
+        1e-12
+      )
+  - record: slo:segment_delivery:error_ratio_rate1d
+    expr: |
+      sum(rate(tessera_shield_failed_requests_total{cause="tessera"}[1d]))
+      /
+      clamp_min(
+        sum(rate(tessera_shield_requests_total[1d]))
+        - sum(rate(tessera_shield_failed_requests_total{cause="customer_origin"}[1d])),
+        1e-12
+      )
+  - record: slo:segment_delivery:error_ratio_rate3d
+    expr: |
+      sum(rate(tessera_shield_failed_requests_total{cause="tessera"}[3d]))
+      /
+      clamp_min(
+        sum(rate(tessera_shield_requests_total[3d]))
+        - sum(rate(tessera_shield_failed_requests_total{cause="customer_origin"}[3d])),
+        1e-12
+      )
+  - record: slo:segment_delivery:error_ratio_rate30d
+    expr: |
+      sum(rate(tessera_shield_failed_requests_total{cause="tessera"}[30d]))
+      /
+      clamp_min(
+        sum(rate(tessera_shield_requests_total[30d]))
+        - sum(rate(tessera_shield_failed_requests_total{cause="customer_origin"}[30d])),
+        1e-12
+      )
+  - record: slo:segment_delivery:objective
+    expr: vector(0.999)
+  - record: slo:objective
+    expr: vector(0.999)
+    labels:
+      slo: segment_delivery
+  - record: slo:sli:ratio_rate30d
+    expr: 1 - slo:segment_delivery:error_ratio_rate30d
+    labels:
+      slo: segment_delivery
+  - record: slo:error_budget_remaining:ratio_rate30d
+    expr: 1 - slo:segment_delivery:error_ratio_rate30d / (1 - slo:segment_delivery:objective)
+    labels:
+      slo: segment_delivery
+  - record: slo:burn_rate1h
+    expr: slo:segment_delivery:error_ratio_rate1h / (1 - slo:segment_delivery:objective)
+    labels:
+      slo: segment_delivery
+- name: tessera-slo-fast-start
+  interval: 30s
+  rules:
+  - record: slo:fast_start:error_ratio_rate5m
+    expr: |
+      1 - (
+        sum(rate(tessera_fast_start_ratio_bucket{eligible="true",le="1"}[5m]))
+        /
+        clamp_min(sum(rate(tessera_fast_start_ratio_count{eligible="true"}[5m])), 1e-12)
+      )
+  - record: slo:fast_start:error_ratio_rate30m
+    expr: |
+      1 - (
+        sum(rate(tessera_fast_start_ratio_bucket{eligible="true",le="1"}[30m]))
+        /
+        clamp_min(sum(rate(tessera_fast_start_ratio_count{eligible="true"}[30m])), 1e-12)
+      )
+  - record: slo:fast_start:error_ratio_rate1h
+    expr: |
+      1 - (
+        sum(rate(tessera_fast_start_ratio_bucket{eligible="true",le="1"}[1h]))
+        /
+        clamp_min(sum(rate(tessera_fast_start_ratio_count{eligible="true"}[1h])), 1e-12)
+      )
+  - record: slo:fast_start:error_ratio_rate2h
+    expr: |
+      1 - (
+        sum(rate(tessera_fast_start_ratio_bucket{eligible="true",le="1"}[2h]))
+        /
+        clamp_min(sum(rate(tessera_fast_start_ratio_count{eligible="true"}[2h])), 1e-12)
+      )
+  - record: slo:fast_start:error_ratio_rate6h
+    expr: |
+      1 - (
+        sum(rate(tessera_fast_start_ratio_bucket{eligible="true",le="1"}[6h]))
+        /
+        clamp_min(sum(rate(tessera_fast_start_ratio_count{eligible="true"}[6h])), 1e-12)
+      )
+  - record: slo:fast_start:error_ratio_rate1d
+    expr: |
+      1 - (
+        sum(rate(tessera_fast_start_ratio_bucket{eligible="true",le="1"}[1d]))
+        /
+        clamp_min(sum(rate(tessera_fast_start_ratio_count{eligible="true"}[1d])), 1e-12)
+      )
+  - record: slo:fast_start:error_ratio_rate3d
+    expr: |
+      1 - (
+        sum(rate(tessera_fast_start_ratio_bucket{eligible="true",le="1"}[3d]))
+        /
+        clamp_min(sum(rate(tessera_fast_start_ratio_count{eligible="true"}[3d])), 1e-12)
+      )
+  - record: slo:fast_start:error_ratio_rate30d
+    expr: |
+      1 - (
+        sum(rate(tessera_fast_start_ratio_bucket{eligible="true",le="1"}[30d]))
+        /
+        clamp_min(sum(rate(tessera_fast_start_ratio_count{eligible="true"}[30d])), 1e-12)
+      )
+  - record: slo:fast_start:objective
+    expr: vector(0.95)
+  - record: slo:objective
+    expr: vector(0.95)
+    labels:
+      slo: fast_start
+  - record: slo:sli:ratio_rate30d
+    expr: 1 - slo:fast_start:error_ratio_rate30d
+    labels:
+      slo: fast_start
+  - record: slo:error_budget_remaining:ratio_rate30d
+    expr: 1 - slo:fast_start:error_ratio_rate30d / (1 - slo:fast_start:objective)
+    labels:
+      slo: fast_start
+  - record: slo:burn_rate1h
+    expr: slo:fast_start:error_ratio_rate1h / (1 - slo:fast_start:objective)
+    labels:
+      slo: fast_start
+- name: tessera-slo-full-ladder
+  interval: 30s
+  rules:
+  - record: slo:full_ladder:error_ratio_rate5m
+    expr: |
+      1 - (
+        sum(rate(tessera_full_ladder_ratio_bucket{eligible="true",le="2"}[5m]))
+        /
+        clamp_min(sum(rate(tessera_full_ladder_ratio_count{eligible="true"}[5m])), 1e-12)
+      )
+  - record: slo:full_ladder:error_ratio_rate30m
+    expr: |
+      1 - (
+        sum(rate(tessera_full_ladder_ratio_bucket{eligible="true",le="2"}[30m]))
+        /
+        clamp_min(sum(rate(tessera_full_ladder_ratio_count{eligible="true"}[30m])), 1e-12)
+      )
+  - record: slo:full_ladder:error_ratio_rate1h
+    expr: |
+      1 - (
+        sum(rate(tessera_full_ladder_ratio_bucket{eligible="true",le="2"}[1h]))
+        /
+        clamp_min(sum(rate(tessera_full_ladder_ratio_count{eligible="true"}[1h])), 1e-12)
+      )
+  - record: slo:full_ladder:error_ratio_rate2h
+    expr: |
+      1 - (
+        sum(rate(tessera_full_ladder_ratio_bucket{eligible="true",le="2"}[2h]))
+        /
+        clamp_min(sum(rate(tessera_full_ladder_ratio_count{eligible="true"}[2h])), 1e-12)
+      )
+  - record: slo:full_ladder:error_ratio_rate6h
+    expr: |
+      1 - (
+        sum(rate(tessera_full_ladder_ratio_bucket{eligible="true",le="2"}[6h]))
+        /
+        clamp_min(sum(rate(tessera_full_ladder_ratio_count{eligible="true"}[6h])), 1e-12)
+      )
+  - record: slo:full_ladder:error_ratio_rate1d
+    expr: |
+      1 - (
+        sum(rate(tessera_full_ladder_ratio_bucket{eligible="true",le="2"}[1d]))
+        /
+        clamp_min(sum(rate(tessera_full_ladder_ratio_count{eligible="true"}[1d])), 1e-12)
+      )
+  - record: slo:full_ladder:error_ratio_rate3d
+    expr: |
+      1 - (
+        sum(rate(tessera_full_ladder_ratio_bucket{eligible="true",le="2"}[3d]))
+        /
+        clamp_min(sum(rate(tessera_full_ladder_ratio_count{eligible="true"}[3d])), 1e-12)
+      )
+  - record: slo:full_ladder:error_ratio_rate30d
+    expr: |
+      1 - (
+        sum(rate(tessera_full_ladder_ratio_bucket{eligible="true",le="2"}[30d]))
+        /
+        clamp_min(sum(rate(tessera_full_ladder_ratio_count{eligible="true"}[30d])), 1e-12)
+      )
+  - record: slo:full_ladder:objective
+    expr: vector(0.95)
+  - record: slo:objective
+    expr: vector(0.95)
+    labels:
+      slo: full_ladder
+  - record: slo:sli:ratio_rate30d
+    expr: 1 - slo:full_ladder:error_ratio_rate30d
+    labels:
+      slo: full_ladder
+  - record: slo:error_budget_remaining:ratio_rate30d
+    expr: 1 - slo:full_ladder:error_ratio_rate30d / (1 - slo:full_ladder:objective)
+    labels:
+      slo: full_ladder
+  - record: slo:burn_rate1h
+    expr: slo:full_ladder:error_ratio_rate1h / (1 - slo:full_ladder:objective)
+    labels:
+      slo: full_ladder
+- name: tessera-slo-video-startup
+  interval: 30s
+  rules:
+  - record: slo:video_startup:error_ratio_rate5m
+    expr: |
+      1 - (
+        sum(rate(tessera_video_startup_seconds_bucket{le="1.5"}[5m]))
+        /
+        clamp_min(sum(rate(tessera_video_startup_seconds_count[5m])), 1e-12)
+      )
+  - record: slo:video_startup:error_ratio_rate30m
+    expr: |
+      1 - (
+        sum(rate(tessera_video_startup_seconds_bucket{le="1.5"}[30m]))
+        /
+        clamp_min(sum(rate(tessera_video_startup_seconds_count[30m])), 1e-12)
+      )
+  - record: slo:video_startup:error_ratio_rate1h
+    expr: |
+      1 - (
+        sum(rate(tessera_video_startup_seconds_bucket{le="1.5"}[1h]))
+        /
+        clamp_min(sum(rate(tessera_video_startup_seconds_count[1h])), 1e-12)
+      )
+  - record: slo:video_startup:error_ratio_rate2h
+    expr: |
+      1 - (
+        sum(rate(tessera_video_startup_seconds_bucket{le="1.5"}[2h]))
+        /
+        clamp_min(sum(rate(tessera_video_startup_seconds_count[2h])), 1e-12)
+      )
+  - record: slo:video_startup:error_ratio_rate6h
+    expr: |
+      1 - (
+        sum(rate(tessera_video_startup_seconds_bucket{le="1.5"}[6h]))
+        /
+        clamp_min(sum(rate(tessera_video_startup_seconds_count[6h])), 1e-12)
+      )
+  - record: slo:video_startup:error_ratio_rate1d
+    expr: |
+      1 - (
+        sum(rate(tessera_video_startup_seconds_bucket{le="1.5"}[1d]))
+        /
+        clamp_min(sum(rate(tessera_video_startup_seconds_count[1d])), 1e-12)
+      )
+  - record: slo:video_startup:error_ratio_rate3d
+    expr: |
+      1 - (
+        sum(rate(tessera_video_startup_seconds_bucket{le="1.5"}[3d]))
+        /
+        clamp_min(sum(rate(tessera_video_startup_seconds_count[3d])), 1e-12)
+      )
+  - record: slo:video_startup:error_ratio_rate30d
+    expr: |
+      1 - (
+        sum(rate(tessera_video_startup_seconds_bucket{le="1.5"}[30d]))
+        /
+        clamp_min(sum(rate(tessera_video_startup_seconds_count[30d])), 1e-12)
+      )
+  - record: slo:video_startup:objective
+    expr: vector(0.75)
+  - record: slo:objective
+    expr: vector(0.75)
+    labels:
+      slo: video_startup
+  - record: slo:sli:ratio_rate30d
+    expr: 1 - slo:video_startup:error_ratio_rate30d
+    labels:
+      slo: video_startup
+  - record: slo:error_budget_remaining:ratio_rate30d
+    expr: 1 - slo:video_startup:error_ratio_rate30d / (1 - slo:video_startup:objective)
+    labels:
+      slo: video_startup
+  - record: slo:burn_rate1h
+    expr: slo:video_startup:error_ratio_rate1h / (1 - slo:video_startup:objective)
+    labels:
+      slo: video_startup
+- name: tessera-slo-webhook-delivery
+  interval: 30s
+  rules:
+  - record: slo:webhook_delivery:error_ratio_rate5m
+    expr: |
+      1 - (
+        sum(rate(tessera_webhook_delivery_latency_seconds_bucket{le="60"}[5m]))
+        /
+        clamp_min(sum(rate(tessera_webhook_delivery_latency_seconds_count[5m])), 1e-12)
+      )
+  - record: slo:webhook_delivery:error_ratio_rate30m
+    expr: |
+      1 - (
+        sum(rate(tessera_webhook_delivery_latency_seconds_bucket{le="60"}[30m]))
+        /
+        clamp_min(sum(rate(tessera_webhook_delivery_latency_seconds_count[30m])), 1e-12)
+      )
+  - record: slo:webhook_delivery:error_ratio_rate1h
+    expr: |
+      1 - (
+        sum(rate(tessera_webhook_delivery_latency_seconds_bucket{le="60"}[1h]))
+        /
+        clamp_min(sum(rate(tessera_webhook_delivery_latency_seconds_count[1h])), 1e-12)
+      )
+  - record: slo:webhook_delivery:error_ratio_rate2h
+    expr: |
+      1 - (
+        sum(rate(tessera_webhook_delivery_latency_seconds_bucket{le="60"}[2h]))
+        /
+        clamp_min(sum(rate(tessera_webhook_delivery_latency_seconds_count[2h])), 1e-12)
+      )
+  - record: slo:webhook_delivery:error_ratio_rate6h
+    expr: |
+      1 - (
+        sum(rate(tessera_webhook_delivery_latency_seconds_bucket{le="60"}[6h]))
+        /
+        clamp_min(sum(rate(tessera_webhook_delivery_latency_seconds_count[6h])), 1e-12)
+      )
+  - record: slo:webhook_delivery:error_ratio_rate1d
+    expr: |
+      1 - (
+        sum(rate(tessera_webhook_delivery_latency_seconds_bucket{le="60"}[1d]))
+        /
+        clamp_min(sum(rate(tessera_webhook_delivery_latency_seconds_count[1d])), 1e-12)
+      )
+  - record: slo:webhook_delivery:error_ratio_rate3d
+    expr: |
+      1 - (
+        sum(rate(tessera_webhook_delivery_latency_seconds_bucket{le="60"}[3d]))
+        /
+        clamp_min(sum(rate(tessera_webhook_delivery_latency_seconds_count[3d])), 1e-12)
+      )
+  - record: slo:webhook_delivery:error_ratio_rate30d
+    expr: |
+      1 - (
+        sum(rate(tessera_webhook_delivery_latency_seconds_bucket{le="60"}[30d]))
+        /
+        clamp_min(sum(rate(tessera_webhook_delivery_latency_seconds_count[30d])), 1e-12)
+      )
+  - record: slo:webhook_delivery:objective
+    expr: vector(0.99)
+  - record: slo:objective
+    expr: vector(0.99)
+    labels:
+      slo: webhook_delivery
+  - record: slo:sli:ratio_rate30d
+    expr: 1 - slo:webhook_delivery:error_ratio_rate30d
+    labels:
+      slo: webhook_delivery
+  - record: slo:error_budget_remaining:ratio_rate30d
+    expr: 1 - slo:webhook_delivery:error_ratio_rate30d / (1 - slo:webhook_delivery:objective)
+    labels:
+      slo: webhook_delivery
+  - record: slo:burn_rate1h
+    expr: slo:webhook_delivery:error_ratio_rate1h / (1 - slo:webhook_delivery:objective)
+    labels:
+      slo: webhook_delivery

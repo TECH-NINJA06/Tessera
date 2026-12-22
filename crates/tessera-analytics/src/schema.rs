@@ -1,17 +1,4 @@
-//! ClickHouse schema and retention (spec: "Stored in ClickHouse; 13 months raw for
-//! paid plans, then aggregates").
-//!
-//! | Table | What | Kept |
-//! |---|---|---|
-//! | `beacons` | every player beacon | `retention_days` per row: 90 (free), 395 (paid) |
-//! | `sessions` | one row per playback session (fed by a materialized view on `beacons`) | as `beacons` |
-//! | `cmcd_requests` | segment/manifest requests that carried CMCD (edge and shield) | 90 |
-//! | `daily` | per day, asset, device, country and CDN (rolled up from `sessions`) | while the tenant exists |
-//!
-//! Retention is a row TTL on `retention_days`, set at insert from the tenant's plan,
-//! so a plan change applies to new data and old rows age out on their own schedule.
-//! Migrations are append-only: a version is applied once and recorded in
-//! `schema_migrations`.
+//! ClickHouse schema and retention (spec: "Stored in ClickHouse; 13 months raw for paid plans, then aggregates").
 
 use crate::client::{ClickHouse, Error};
 

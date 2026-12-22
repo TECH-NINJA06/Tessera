@@ -1,13 +1,5 @@
-//! Regions and region pinning (Phase 3 week 30: "Second region; region pinning;
-//! shield placement by bucket region"; spec Compliance: "Region pinning: a tenant
-//! can restrict workers, shields and D3 to chosen regions; jobs never leave them").
-//!
-//! - A connection's home region is the region serving its bucket's region (the
-//!   connection's `region` option), or `home_region` when the bucket says nothing
-//!   (drives, agents, fs), else this API's region.
-//! - `PATCH /v1/settings {"regions_allowed": [...]}` pins the tenant. A pinned
-//!   tenant cannot add a connection homed elsewhere, and its jobs are refused
-//!   ([`place_problem`]) if the pin changes later.
+//! Regions and region pinning (Phase 3 week 30: "Second region; region pinning; shield placement by bucket region";
+//! spec Compliance: "Region pinning: a tenant can restrict workers, shields and D3 to chosen regions;
 
 use axum::Json;
 use axum::extract::State;

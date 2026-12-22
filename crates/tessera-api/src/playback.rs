@@ -1,10 +1,5 @@
-//! `/v1/playback-ids` and `/v1/signing-keys` (spec: "POST /v1/playback-ids: create
-//! a public or signed playback ID"; "Playback: Ed25519 JWS tokens ... public and
-//! signed playback IDs").
-//!
-//! Signing keys: Tessera generates the key pair, keeps only the public key and
-//! returns the private key once. The customer's server signs viewer tokens with it
-//! (`tessera_tokens::sign` shows the format).
+//! `/v1/playback-ids` and `/v1/signing-keys` (spec: "POST /v1/playback-ids: create a public or signed playback ID";
+//! "Playback: Ed25519 JWS tokens ... public and signed playback IDs").
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -96,6 +91,7 @@ pub async fn create(
     )
     .await?;
     tx.commit().await?;
+    save_record(&state, auth.tenant_id, req.asset_id).await;
     Ok((StatusCode::CREATED, Json(playback_view(&state, &row))))
 }
 
@@ -123,7 +119,16 @@ pub async fn disable(
         .ok_or_else(|| Problem::not_found("playback ID"))?;
     tx.commit().await?;
     state.edge_cache.invalidate();
+    save_record(&state, auth.tenant_id, row.asset_id).await;
     Ok(Json(playback_view(&state, &row)))
+}
+
+/// Keep the asset record in the customer's bucket current, so a D0 rebuilt from storage serves the same playback URLs
+/// (week 34). D0 stays authoritative: a failed write is logged and the next change rewrites the whole record.
+async fn save_record(state: &AppState, tenant: Uuid, asset: Uuid) {
+    if let Err(e) = tessera_workflow::recovery::save_asset_record(&state.db, &state.keys, tenant, asset).await {
+        tracing::warn!(%asset, error = %e, "asset record not written to storage");
+    }
 }
 
 fn key_view(k: &SigningKeyRow) -> Value {

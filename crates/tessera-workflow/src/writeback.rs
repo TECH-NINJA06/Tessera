@@ -1,26 +1,10 @@
-//! Write-back of Tier C outputs (Phase 3 week 28; spec: "Local agent (Tier C) ...
-//! write-back of outputs; offline handling backed by D3"; Tier C rendition writes:
-//! "Written back by the agent, same layout as Tier B").
-//!
-//! Outputs are committed in the customer's streaming bucket (D3) first, so delivery never depends on the agent. Then
-//! every file of the revision is copied to the customer's folder through the agent,
-//! at `<connection root>/<asset>/<revision>/<path>` (the first segment of the root
-//! names a writable exported root on the agent), `tessera.json` last: the customer's
-//! storage ends up with the canonical copy, exactly like a Tier A bucket.
-//!
-//! - Each file is written resumably and checksummed by the agent and renamed into
-//!   place only when whole ([`AgentClient::write_file`]); files already there with
-//!   the same MD5 are skipped, so a retried copy does not resend them.
-//! - Queue in D0 (`writebacks`): an offline agent re-queues the copy (30 s), a
-//!   missing writable root waits 10 minutes for the operator; newer commit
-//!   generations re-queue it. Idle D3 eviction of a Tier C revision waits for its
-//!   write-back to be confirmed.
+//! Write-back of Tier C outputs (Phase 3 week 28; spec: "Local agent (Tier C) ... write-back of outputs; offline
+//! handling backed by D3"; Tier C rendition writes: "Written back by the agent, same layout as Tier B").
 
 use serde::Serialize;
 use serde_json::json;
 use tessera_connector::agent::{AGENT_OFFLINE, AgentClient};
 use tessera_connector::commit::COMMIT_FILE;
-use tessera_core::vault::KeyWrapper;
 use tessera_db::Db;
 use uuid::Uuid;
 
@@ -50,7 +34,7 @@ enum Failure {
 }
 
 /// Run due write-backs (only `revision` when given).
-pub async fn run(db: &Db, keys: &KeyWrapper, revision: Option<Uuid>) -> anyhow::Result<WritebackReport> {
+pub async fn run(db: &Db, creds: &crate::grants::CredentialSource, revision: Option<Uuid>) -> anyhow::Result<WritebackReport> {
     let mut report = WritebackReport::default();
     // One claim at a time: a lease covers only the copy being made.
     while report.claimed < MAX_PER_RUN {
@@ -59,7 +43,7 @@ pub async fn run(db: &Db, keys: &KeyWrapper, revision: Option<Uuid>) -> anyhow::
         drop(c);
         let Some((tenant, rev, asset, connection, generation)) = claim else { break };
         report.claimed += 1;
-        let outcome = copy(db, keys, tenant, asset, rev, connection).await;
+        let outcome = copy(db, creds, tenant, asset, rev, connection).await;
         let mut tx = db.tenant_tx(tenant).await?;
         match outcome {
             Ok((files, skipped, bytes)) => {
@@ -94,17 +78,14 @@ pub async fn run(db: &Db, keys: &KeyWrapper, revision: Option<Uuid>) -> anyhow::
 }
 
 /// Copy one revision; (files written, files already there, bytes sent).
-async fn copy(db: &Db, keys: &KeyWrapper, tenant: Uuid, asset: Uuid, rev: Uuid, connection: Uuid) -> Result<(usize, usize, u64), Failure> {
+async fn copy(db: &Db, creds: &crate::grants::CredentialSource, tenant: Uuid, asset: Uuid, rev: Uuid, connection: Uuid) -> Result<(usize, usize, u64), Failure> {
     let other = |e: &dyn std::fmt::Display| Failure::Other(e.to_string());
     let mut tx = db.tenant_tx(tenant).await.map_err(|e| other(&e))?;
     let row = tessera_db::connections::get(&mut tx, tenant, connection).await.map_err(|e| other(&e))?;
     let Some(row) = row.filter(|r| r.provider == "agent" && r.state == tessera_core::ConnectionState::Active.as_str()) else {
         return Err(Failure::Gone("connection.not_active", "the agent connection is gone or not active".into()));
     };
-    let t = tessera_db::tenants::get(&mut tx, tenant).await.map_err(|e| other(&e))?.ok_or_else(|| other(&"tenant row missing"))?;
-    let dek = keys.unwrap(&t.dek_wrapper, tenant, &t.wrapped_dek).await.map_err(|e| other(&e))?;
-    let d3 = crate::d3::store(&mut tx, &dek, &row).await.map_err(|e| other(&e))?.map_err(|why| Failure::Config("connection.streaming_required", why))?;
-    drop(dek);
+    let d3 = crate::d3::store(&mut tx, creds, rev, &row).await.map_err(|e| other(&e))?.map_err(|why| Failure::Config("connection.streaming_required", why))?;
     tx.commit().await.map_err(|e| other(&e))?;
     let agent = AgentClient::from_env(connection)
         .ok_or_else(|| Failure::Config("agent.no_relay", "no relay configured (TESSERA_RELAY_URL, TESSERA_RELAY_KEY)".into()))?;

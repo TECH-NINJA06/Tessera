@@ -1,22 +1,5 @@
-//! Watch folders (Phase 2 week 21; spec: "POST /v1/watch-folders: watch a path; new
-//! files become assets"; done when "a file dropped in a watched folder becomes a
-//! playable asset without an API call").
-//!
-//! Change feeds, normalized into one stream of `(source key, version, size)`
-//! observations:
-//! - **Drive** (`drive_changes`): Drive's own change feed (`changes.list` from a page
-//!   token), filtered to the folder. It is polled; `changes.watch` push needs a public
-//!   HTTPS endpoint and only shortens the delay. Needs a connection that can see the
-//!   folder: `drive.readonly` or `drive` scope (a customer-owned OAuth client).
-//! - **Object stores and fs** (`listing`): a listing diff under the prefix. S3 event
-//!   notifications and GCS Pub/Sub can feed the same observations later; they need
-//!   queue permissions this deployment does not have yet.
-//!
-//! A file becomes an asset once its version and size have not changed for the
-//! folder's `settle_seconds` (an upload in progress is not ingested); a registered
-//! file that changes gets a new revision. Tessera's own folder is never watched, and
-//! only video files are. Files already there when the folder is created are a
-//! baseline, ingested only with `include_existing`.
+//! Watch folders (Phase 2 week 21; spec: "POST /v1/watch-folders: watch a path; new files become assets"; done when
+//! "a file dropped in a watched folder becomes a playable asset without an API call").
 
 use std::time::Duration;
 

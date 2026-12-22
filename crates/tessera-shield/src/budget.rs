@@ -1,7 +1,5 @@
-//! Per-origin request budget (spec: "per-connection origin budgets, serve-stale on
-//! budget exhaustion"): a token bucket. Viewer-driven fetches may wait a bounded time
-//! for a token; prefetches only take a token that is free right now, so read-ahead
-//! never competes with viewers for a scarce budget.
+//! Per-origin request budget (spec: "per-connection origin budgets, serve-stale on budget exhaustion"): a token
+//! bucket. Viewer-driven fetches may wait a bounded time for a token;
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};

@@ -1,11 +1,5 @@
-//! Two-tier slice cache: RAM (LRU by bytes) over an optional disk tier (the spec's
-//! NVMe tier). A slice evicted from RAM moves to disk; a RAM miss checks disk before
-//! the origin and promotes what it finds. Keys include the tenant (the request path
-//! starts with it), so entries never cross tenants.
-//!
-//! Each entry records when it was fetched: immutable media are fresh forever, while
-//! mutable objects (playlists, manifests) are fresh for a TTL and may then be served
-//! stale when the origin cannot be reached or its budget is exhausted.
+//! Two-tier slice cache: RAM (LRU by bytes) over an optional disk tier (the spec's NVMe tier). A slice evicted from
+//! RAM moves to disk; a RAM miss checks disk before the origin and promotes what it finds.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -177,6 +171,26 @@ impl SliceCache {
                 }
             });
         }
+    }
+
+    /// Forget every slice whose path starts with `prefix`, in every tier (a tenant's
+    /// D2 copy on account deletion: `/t/<tenant>/`). Returns how many.
+    pub fn purge_prefix(&self, prefix: &str) -> usize {
+        let keys: Vec<SliceKey> = {
+            let ram = self.ram.lock().unwrap();
+            let mut k: Vec<SliceKey> = ram.map.keys().filter(|(p, _)| p.starts_with(prefix)).cloned().collect();
+            if let Some(d) = &self.disk {
+                let i = d.index.lock().unwrap();
+                k.extend(i.0.keys().filter(|(p, _)| p.starts_with(prefix)).cloned());
+            }
+            k.sort();
+            k.dedup();
+            k
+        };
+        for k in &keys {
+            self.invalidate(k);
+        }
+        keys.len()
     }
 
     /// Forget a key in every tier (an object that changed at the origin).

@@ -1,8 +1,4 @@
-//! Region pinning at the shield (Phase 3 week 30; spec Compliance: "a tenant can
-//! restrict workers, shields and D3 to chosen regions"): a shield node in region
-//! `r` refuses (403, before its cache or origin is touched) every request for a
-//! tenant whose `regions_allowed` excludes `r`, so such a tenant's media is never
-//! read or cached outside its regions. Decisions are cached for a few seconds.
+//! Region pinning at the shield (Phase 3 week 30;
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -48,7 +44,7 @@ impl RegionGate {
         {
             return Ok(*ok);
         }
-        let err = |e: tessera_db::sqlx::Error| FetchError::Origin(format!("database: {e}"));
+        let err = |e: tessera_db::sqlx::Error| FetchError::Internal(format!("database: {e}"));
         let db = self.db.get_or_try_init(|| Db::connect(&self.database_url, 4)).await.map_err(err)?;
         let mut tx = db.replica_read_tx(tenant).await.map_err(err)?;
         let allowed = tenants::get(&mut tx, tenant).await.map_err(err)?.map(|t| t.regions_allowed).unwrap_or_default();

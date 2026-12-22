@@ -1,12 +1,4 @@
 //! The job graph on Temporal: one workflow per revision, one activity per step.
-//!
-//! Workflow code only sequences activities and decides on failure handling; all
-//! I/O happens in activities, which call [`crate::steps`].
-//!
-//! Rung jobs fan out: one activity per 60 s chunk on `<task queue>-chunks`, which
-//! every worker polls with as many slots as it runs encodes at once
-//! (`chunk_parallelism`), so N workers encode N chunks in parallel (E2: "16 parallel
-//! chunks"). A worker that dies loses at most its chunk, which another retries.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -89,9 +81,8 @@ fn to_activity_error(e: StepError) -> ActivityError {
     }
 }
 
-/// Run a step while heartbeating every 10 s, so a worker that dies is noticed
-/// within the heartbeat timeout (not the hours-long start-to-close timeout) and the
-/// step is retried on another worker.
+/// Run a step while heartbeating every 10 s, so a worker that dies is noticed within the heartbeat timeout (not the
+/// hours-long start-to-close timeout) and the step is retried on another worker.
 async fn heartbeating<T>(ctx: &ActivityContext, step: impl std::future::Future<Output = T>) -> T {
     let hb = ctx.clone();
     let task = tokio::spawn(async move {
@@ -233,9 +224,8 @@ macro_rules! step {
     }};
 }
 
-/// Which worker of this process polls a task queue: (region, worker id).
-/// (Several workers of one process on one queue, as in tests, share the region; the id
-/// is then one of theirs.)
+/// Which worker of this process polls a task queue: (region, worker id). (Several workers of one process on one
+/// queue, as in tests, share the region; the id is then one of theirs.)
 static POLLED: std::sync::Mutex<Option<std::collections::HashMap<String, (String, String)>>> = std::sync::Mutex::new(None);
 
 /// The workflow's own span in the job's trace, tagged with the region of the worker
@@ -288,9 +278,8 @@ impl AssetWorkflow {
                 outcome.rejection.map(|r| r.code).unwrap_or_default()
             ));
         }
-        // Encodes run up to several times real time: generous start-to-close. Tier B:
-        // on the worker holding the D1 copy, falling back to any worker of the job's
-        // region (the workflow's own queue: never another region).
+        // Encodes run up to several times real time: generous start-to-close. Tier B: on the worker holding the D1
+        // copy, falling back to any worker of the job's region (the workflow's own queue: never another region).
         let pinned = |timeout: Duration| {
             let mut o = step_options(timeout);
             if let Some(q) = &outcome.worker_queue {

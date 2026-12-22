@@ -1,6 +1,5 @@
-//! The CBOR (RFC 8949) subset Common Access Tokens use: integers, byte and text
-//! strings, arrays, maps, tags, booleans and null. Definite lengths only; floats,
-//! indefinite lengths and nesting deeper than [`MAX_DEPTH`] are rejected.
+//! The CBOR (RFC 8949) subset Common Access Tokens use: integers, byte and text strings, arrays, maps, tags, booleans
+//! and null. Definite lengths only; floats, indefinite lengths and nesting deeper than [`MAX_DEPTH`] are rejected.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {

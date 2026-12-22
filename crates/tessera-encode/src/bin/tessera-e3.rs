@@ -1,24 +1,4 @@
 //! `tessera-e3`: Phase 0 experiment E3, "Real encode throughput and cost".
-//!
-//! Spec method: default ladder, x264 presets, 8 and 16 vCPU, spot and on-demand.
-//! Pass: cost at or under $0.004 per media minute.
-//!
-//! For each CPU count, preset and concurrency, encode one full middle chunk (60 s,
-//! with the amended 1.5 s warm-up and 2 s warm-down) of each test clip into all five
-//! default rungs. The production command builder does it, with one decode per chunk.
-//! The process is pinned to N logical processors, as a cloud machine with N vCPUs
-//! would be.
-//!
-//! - **Speed:** media seconds delivered ÷ wall seconds (warm-up/down frames count as
-//!   cost, not as output).
-//! - **Cost per media minute:** hourly price ÷ (60 × speed).
-//! - **Break-even speed:** hourly price ÷ (60 × budget), the speed a machine at that
-//!   price must reach to meet the budget. This holds whatever the hardware is, which
-//!   matters because the dev machine's cores are faster than cloud vCPUs.
-//!
-//! ```text
-//! cargo run --release -p tessera-encode --bin tessera-e3 -- run
-//! ```
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -108,10 +88,7 @@ async fn run_cmd(bin: &str, args: &[String]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Pin this process (and the ffmpeg processes it starts, which inherit the mask) to
-/// the first `n` logical processors. On the i7-13700HX dev box, LPs 0–15 are the 8
-/// hyperthreaded P-cores, so 8 = 4 cores × 2 threads and 16 = 8 × 2, like
-/// c7i.2xlarge and c7i.4xlarge vCPUs.
+/// Pin this process (and the ffmpeg processes it starts, which inherit the mask) to the first `n` logical processors.
 fn pin_to(n: usize) -> anyhow::Result<()> {
     #[cfg(windows)]
     {

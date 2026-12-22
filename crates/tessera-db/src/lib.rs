@@ -1,11 +1,4 @@
 //! Tessera control metadata (D0) in Postgres.
-//!
-//! Every tenant-owned query runs inside a [`Db::tenant_tx`] transaction, which sets
-//! `tessera.tenant_id` for row-level security, and also filters by `tenant_id`
-//! itself: the policy is the backstop, not the only guard (spec: "Isolation").
-//!
-//! Queries are checked at run time (`sqlx::query_as`), so building needs no database.
-//! Migrations are embedded and reversible (`*.up.sql` / `*.down.sql`).
 
 use std::time::Duration;
 
@@ -22,17 +15,23 @@ pub mod cdns;
 pub mod connections;
 pub mod d3;
 pub mod demand;
+pub mod features;
 pub mod idempotency;
+pub mod keys;
 pub mod jobs;
 pub mod playback;
 pub mod qoe;
+pub mod recovery;
 pub mod revisions;
+pub mod status;
 pub mod tenants;
 pub mod uploads;
 pub mod usage;
 pub mod watch;
 pub mod webhooks;
+pub mod workers;
 pub mod writebacks;
+pub mod deletion;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -76,9 +75,8 @@ impl Db {
         Db { pool, replica: None, replica_reads: Default::default() }
     }
 
-    /// Send read-heavy paths ([`Db::replica_read_tx`]) to a read replica (spec:
-    /// "Postgres with a synchronous standby; read replicas per continent"; Phase 3
-    /// week 30). Unset, they read the primary.
+    /// Send read-heavy paths ([`Db::replica_read_tx`]) to a read replica (spec: "Postgres with a synchronous standby;
+    /// read replicas per continent"; Phase 3 week 30). Unset, they read the primary.
     pub fn with_replica(mut self, replica: PgPool) -> Db {
         self.replica = Some(replica);
         self
@@ -118,9 +116,8 @@ impl Db {
         Ok(tx)
     }
 
-    /// A read-only snapshot transaction for views that read several tables: every
-    /// statement sees the same committed state (no read skew between, say, a
-    /// revision and its jobs while a worker commits).
+    /// A read-only snapshot transaction for views that read several tables: every statement sees the same committed
+    /// state (no read skew between, say, a revision and its jobs while a worker commits).
     pub async fn tenant_read_tx(&self, tenant: Uuid) -> Result<Tx, sqlx::Error> {
         let mut tx = self
             .pool
@@ -133,10 +130,8 @@ impl Db {
         Ok(tx)
     }
 
-    /// Like [`Db::tenant_read_tx`], on the read replica when one is configured. For
-    /// read-heavy paths that tolerate replication lag of a second or so (edge
-    /// resolution, analytics); a view right after a write uses the primary. An
-    /// unreachable replica falls back to the primary.
+    /// Like [`Db::tenant_read_tx`], on the read replica when one is configured. For read-heavy paths that tolerate
+    /// replication lag of a second or so (edge resolution, analytics); a view right after a write uses the primary.
     pub async fn replica_read_tx(&self, tenant: Uuid) -> Result<Tx, sqlx::Error> {
         let Some(pool) = &self.replica else {
             return self.tenant_read_tx(tenant).await;

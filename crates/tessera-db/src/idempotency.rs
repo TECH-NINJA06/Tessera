@@ -1,10 +1,4 @@
 //! Idempotency keys (spec: "Every mutating call accepts an Idempotency-Key header").
-//!
-//! The first request with a key claims it (`in_progress`), runs, and stores its
-//! response. A retry with the same key and the same request gets the stored
-//! response; the same key on a different request is refused. Keys expire after
-//! [`TTL_HOURS`]. A claim left `in_progress` for [`STALE_CLAIM_MINUTES`] (the process
-//! died mid-request) can be taken over.
 
 use serde_json::Value;
 use sqlx::types::Json;
@@ -19,6 +13,9 @@ pub struct StoredResponse {
     pub response_status: i32,
     pub response_headers: Json<Value>,
     pub response_body: Vec<u8>,
+    /// The body is sealed with the tenant's data key (week 33: responses can carry
+    /// one-time secrets).
+    pub sealed: bool,
 }
 
 #[derive(Debug)]
@@ -41,6 +38,7 @@ struct Existing {
     response_status: Option<i32>,
     response_headers: Option<Json<Value>>,
     response_body: Option<Vec<u8>>,
+    sealed: bool,
 }
 
 pub async fn claim(
@@ -77,7 +75,7 @@ pub async fn claim(
     let Some(row): Option<Existing> = sqlx::query_as(
         "SELECT fingerprint, state,
                 created_at < now() - make_interval(mins => $3) AS stale,
-                response_status, response_headers, response_body
+                response_status, response_headers, response_body, sealed
          FROM idempotency_keys WHERE tenant_id = $1 AND key = $2 FOR UPDATE",
     )
     .bind(tenant)
@@ -99,6 +97,7 @@ pub async fn claim(
             response_status: row.response_status.unwrap_or(500),
             response_headers: row.response_headers.unwrap_or(Json(Value::Null)),
             response_body: row.response_body.unwrap_or_default(),
+            sealed: row.sealed,
         })),
         _ if row.stale => {
             sqlx::query(
@@ -122,10 +121,11 @@ pub async fn complete(
     status: u16,
     headers: &Value,
     body: &[u8],
+    sealed: bool,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE idempotency_keys
-         SET state = 'completed', response_status = $3, response_headers = $4, response_body = $5
+         SET state = 'completed', response_status = $3, response_headers = $4, response_body = $5, sealed = $6
          WHERE tenant_id = $1 AND key = $2",
     )
     .bind(tenant)
@@ -133,6 +133,7 @@ pub async fn complete(
     .bind(status as i32)
     .bind(Json(headers))
     .bind(body)
+    .bind(sealed)
     .execute(conn)
     .await
     .map(|_| ())
@@ -143,6 +144,27 @@ pub async fn release(conn: &mut PgConnection, tenant: Uuid, key: &str) -> Result
     sqlx::query("DELETE FROM idempotency_keys WHERE tenant_id = $1 AND key = $2")
         .bind(tenant)
         .bind(key)
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Sealed stored responses of a tenant (data-key rotation): (key, body).
+pub async fn sealed_bodies(conn: &mut PgConnection, tenant: Uuid) -> Result<Vec<(String, Vec<u8>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT key, response_body FROM idempotency_keys
+         WHERE tenant_id = $1 AND sealed AND response_body IS NOT NULL FOR UPDATE",
+    )
+    .bind(tenant)
+    .fetch_all(conn)
+    .await
+}
+
+pub async fn set_body(conn: &mut PgConnection, tenant: Uuid, key: &str, body: &[u8]) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE idempotency_keys SET response_body = $3 WHERE tenant_id = $1 AND key = $2")
+        .bind(tenant)
+        .bind(key)
+        .bind(body)
         .execute(conn)
         .await
         .map(|_| ())

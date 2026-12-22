@@ -1,23 +1,5 @@
-//! OpenTelemetry traces (spec: "System telemetry: OpenTelemetry traces across API,
-//! workflow, worker and shield; one trace per job and a sampled trace per playback
-//! session"; Phase 3 week 30: "Pinned tenant's jobs and cache never leave its region
-//! (verified by trace)").
-//!
-//! Spans are `tracing` spans exported through `tracing-opentelemetry`. Every
-//! exported span carries `tenant`, `region` and `node`, and job spans `job`:
-//!
-//! - **One trace per job:** the trace id *is* the job id (the revision id for a
-//!   revision graph, the job row id for a rung job). The API, the workflow engine and
-//!   every worker activity derive the same parent from it, so all of a job's spans
-//!   join one trace on any node, with nothing to carry through Temporal.
-//! - **Playback:** the edge derives a trace from the playback session (its derived
-//!   token, issued with the entry manifest) and samples it ([`session_context`]); the shield joins it through the W3C
-//!   `traceparent` header the edge sends ([`traceparent`], [`parse_traceparent`]).
-//!
-//! Only spans made here are exported, and only within a job or sampled session
-//! (parent-based sampling, roots off). Export: OTLP/HTTP with the `otlp` feature and
-//! `OTEL_EXPORTER_OTLP_ENDPOINT` set; nothing otherwise. Tests collect in memory
-//! (`testing` feature).
+//! OpenTelemetry traces (spec: "System telemetry: OpenTelemetry traces across API, workflow, worker and shield; one
+//! trace per job and a sampled trace per playback session";
 
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState, TracerProvider as _};
 use opentelemetry::{Context, KeyValue};
@@ -132,9 +114,8 @@ fn otel_layer<S>(p: &SdkTracerProvider) -> impl Layer<S> + use<S>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    // "Sometimes", never "always": an always-on callsite skips the per-layer filter
-    // and inherits the decision a disabled `enabled!` probe (sqlx makes one per query)
-    // left on the thread, which silently drops the span.
+    // "Sometimes", never "always": an always-on callsite skips the per-layer filter and inherits the decision a
+    // disabled `enabled!` probe (sqlx makes one per query) left on the thread, which silently drops the span.
     let ours = |m: &tracing::Metadata<'_>| m.target() == TARGET;
     let filter = dynamic_filter_fn(move |m, _| ours(m))
         .with_callsite_filter(move |m| if ours(m) { Interest::sometimes() } else { Interest::never() })

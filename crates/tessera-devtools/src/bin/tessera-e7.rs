@@ -1,25 +1,4 @@
 //! `tessera-e7`: Phase 0 experiment E7, "Where does Drive lock a file?"
-//!
-//! Spec method: 16 parallel range readers plus 50 non-contiguous reads on one 10 GB
-//! file, authenticated API. Pass: the threshold is recorded and the read-once rule is
-//! confirmed or relaxed.
-//!
-//! Each **round** = 16 readers that each stream their own 1/16 of the file in
-//! `--range-mib` requests (together, one full read of the file), then
-//! `--random-reads` single reads at random offsets. Rounds repeat until Drive locks
-//! the file, or `--max-rounds` / `--max-gib` / `--max-minutes` is reached.
-//!
-//! Every request is logged (JSON lines, appended as it happens) with status, latency,
-//! bytes, and Google's error `reason`. A per-file lock (`downloadQuotaExceeded`,
-//! `cannotDownloadFile`) stops the run; rate limiting (`rateLimitExceeded`,
-//! `userRateLimitExceeded`, HTTP 429) backs off and retries the same range, and is
-//! counted.
-//!
-//! ```text
-//! tessera-e7 plan                    # size, request count, time estimate; no reads
-//! tessera-e7 run --max-rounds 1      # one full pass
-//! tessera-e7 probe                   # one tiny read: is the file locked right now?
-//! ```
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -182,9 +161,8 @@ impl Shared {
                 .header("Range", format!("bytes={offset}-{}", offset + len - 1))
                 .send()
                 .await;
-            // A 2xx whose body stalls or ends short is a transient failure, not a
-            // success: round 1 had 4 reads whose headers arrived and whose data then
-            // stopped until the client timeout (no Drive error at all).
+            // A 2xx whose body stalls or ends short is a transient failure, not a success: round 1 had 4 reads whose
+            // headers arrived and whose data then stopped until the client timeout (no Drive error at all).
             let mut body_err: Option<String> = None;
             let (status, bytes, body) = match resp {
                 Ok(r) => {

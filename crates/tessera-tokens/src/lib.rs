@@ -1,19 +1,5 @@
-//! Playback tokens (spec: "Tokens are compact JWS signed with EdDSA (Ed25519),
-//! carrying playback ID, expiry, ..."; "manifest rewriting with derived segment
-//! tokens").
-//!
-//! - **Viewer tokens**: the customer's server signs a compact JWS with a signing
-//!   key it created through the API (Tessera stores only the public half). Header
-//!   `{"alg":"EdDSA","typ":"JWT","kid":"sk_..."}`, claims `{"sub": <playback id>,
-//!   "aud": "v" | "t", "exp": <unix seconds>}` (`v` video, `t` thumbnails).
-//! - **Derived tokens**: the edge checks the viewer token once, on the master
-//!   playlist, then rewrites every URI in the playlists with
-//!   `<revision>.<exp>.<mac>`, an HMAC under the edge key over the playback id,
-//!   revision and expiry. Segment requests cost one HMAC, not one Ed25519
-//!   verification, and stay pinned to the revision the session started on.
-//!
-//! [`rewrite_playlist`] does the rewriting.
-//! - **Common Access Tokens** ([`cat`]): CTA-5007 tokens for CDNs (week 31).
+//! Playback tokens (spec: "Tokens are compact JWS signed with EdDSA (Ed25519), carrying playback ID, expiry, ...";
+//! "manifest rewriting with derived segment tokens").
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -232,9 +218,8 @@ fn cdn_mac(key: &[u8], prefix: &str, exp: i64) -> String {
     B64.encode(m.finalize().into_bytes())
 }
 
-/// A CDN token for every object under one revision folder: `<exp>.<mac>`. The
-/// CloudFront viewer-request function (`deploy/cdn/token-function.js`) checks it
-/// with the same key; it is not part of the cache key.
+/// A CDN token for every object under one revision folder: `<exp>.<mac>`. The CloudFront viewer-request function
+/// (`deploy/cdn/token-function.js`) checks it with the same key; it is not part of the cache key.
 pub fn cdn_token(key: &[u8], revision_prefix: &str, exp: i64) -> String {
     format!("{exp}.{}", cdn_mac(key, revision_prefix, exp))
 }
@@ -295,8 +280,9 @@ pub fn resolve(base: &str, rel: &str) -> Option<String> {
     if rel.contains("://") || rel.starts_with('/') || rel.contains('?') || rel.contains('#') {
         return None;
     }
-    let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
-    for seg in rel.split('/') {
+    let mut parts: Vec<&str> = vec![];
+    // The base is normalized too: a `..` in it must not survive into the result.
+    for seg in base.split('/').chain(rel.split('/')) {
         match seg {
             "" | "." => {}
             ".." => {
@@ -308,9 +294,8 @@ pub fn resolve(base: &str, rel: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Rewrite an HLS playlist at `playlist_path` (inside the revision folder) so every
-/// URI becomes `<url_prefix>/<path>?t=<token>`. URIs that leave the revision
-/// folder are dropped (they cannot be served anyway).
+/// Rewrite an HLS playlist at `playlist_path` (inside the revision folder) so every URI becomes
+/// `<url_prefix>/<path>?t=<token>`. URIs that leave the revision folder are dropped (they cannot be served anyway).
 pub fn rewrite_playlist(text: &str, playlist_path: &str, url_prefix: &str, token: &str) -> String {
     let base = playlist_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let url = |rel: &str| {

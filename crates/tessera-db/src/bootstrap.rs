@@ -1,9 +1,5 @@
-//! Database bootstrap for development and single-node installs: roles, database,
-//! migrations. Managed deployments create the roles with infrastructure code
-//! (Terraform) and run only [`migrate`].
-//!
-//! Roles are created without passwords: this is meant for a local cluster with
-//! `trust` authentication on 127.0.0.1. Elsewhere, set passwords out of band.
+//! Database bootstrap for development and single-node installs: roles, database, migrations. Managed deployments
+//! create the roles with infrastructure code (Terraform) and run only [`migrate`].
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};

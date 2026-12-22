@@ -4,6 +4,9 @@ name: ci
 on:
   push:
   pull_request:
+  # Weekly: the heavier chaos runs (Phase 3 week 34).
+  schedule:
+    - cron: "0 4 * * 1"
 
 jobs:
   test:
@@ -35,10 +38,13 @@ jobs:
       TESSERA_CLICKHOUSE_URL: http://127.0.0.1:8123
       TESSERA_CLICKHOUSE_USER: tessera
       TESSERA_CLICKHOUSE_PASSWORD: ci-only
+      # The D0 point-in-time restore drill runs throwaway clusters with these.
+      TESSERA_PG_BIN: /usr/lib/postgresql/16/bin
+      TESSERA_REQUIRE_PG_TOOLS: "1"
     steps:
       - uses: actions/checkout@v4
       - name: Media tools and protoc
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg protobuf-compiler
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg protobuf-compiler postgresql-16
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # The SDK tests run the TypeScript (Node 22+), Python and Go SDKs against a live API.
@@ -48,6 +54,10 @@ jobs:
         with: { go-version: "1.22" }
       - name: SDK toolchains
         run: python3 -m pip install --quiet cryptography && node player/test.mjs
+      # Security (Phase 3 week 33): any RustSec advisory not accepted in .cargo/audit.toml
+      # fails the build; the secret scanner and fuzz tests run with the tests below.
+      - name: Dependency audit (cargo-audit)
+        run: cargo install cargo-audit --locked && cargo audit
       - name: Tests (includes the log scanner, the media corpus, SDKs and every endpoint's example)
         run: cargo test --workspace
       - name: Temporal dev server
@@ -72,3 +82,6 @@ jobs:
           cargo run --release -p tessera-conformance --bin tessera-e6 -- \
             --connections ci-connections.toml --conn local-fs \
             run --jobs 300 --out "$RUNNER_TEMP/e6-results" --cleanup
+      - name: Weekly chaos (random worker kills, heavier)
+        if: github.event_name == 'schedule'
+        run: cargo test -p tessera-api --test api -- --ignored chaos_weekly

@@ -1,6 +1,5 @@
-//! Viewer context for breakdowns, derived at the edge and never stored raw: the
-//! User-Agent becomes device/OS/browser classes, the CDN's geo header becomes a
-//! country code. No IP address or full User-Agent is kept.
+//! Viewer context for breakdowns, derived at the edge and never stored raw: the User-Agent becomes device/OS/browser
+//! classes, the CDN's geo header becomes a country code. No IP address or full User-Agent is kept.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientInfo {

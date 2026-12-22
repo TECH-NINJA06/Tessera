@@ -1,9 +1,5 @@
-//! RFC 9457 problem details with stable type codes (spec: "Errors follow RFC 9457
-//! (problem details) with stable type codes such as connection.quota_exhausted").
-//!
-//! Wire format:
-//! `{"type": "urn:tessera:problem:<code>", "code": "<code>", "title", "status", "detail", ...}`
-//! with `Content-Type: application/problem+json`. Clients switch on `code`.
+//! RFC 9457 problem details with stable type codes (spec: "Errors follow RFC 9457 (problem details) with stable type
+//! codes such as connection.quota_exhausted").
 
 use std::borrow::Cow;
 
@@ -119,9 +115,15 @@ impl IntoResponse for Problem {
         for (k, v) in self.headers {
             resp.headers_mut().insert(k, v);
         }
+        // For the request metrics: who caused a 5xx (crate::metrics).
+        resp.extensions_mut().insert(ProblemCode(self.code));
         resp
     }
 }
+
+/// The problem code of an error response (a response extension).
+#[derive(Debug, Clone)]
+pub struct ProblemCode(pub Cow<'static, str>);
 
 impl From<tessera_db::sqlx::Error> for Problem {
     fn from(e: tessera_db::sqlx::Error) -> Self {

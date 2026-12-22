@@ -1,18 +1,5 @@
-//! CTA-5007 Common Access Tokens (spec: "For multi-CDN setups, Tessera also issues
-//! CTA-5007 Common Access Tokens, which several CDNs validate at the edge
-//! natively"; Phase 3 week 31).
-//!
-//! A CAT is a CWT (RFC 8392): a CBOR claims map in a COSE_Mac0 (RFC 9052) under
-//! HMAC 256/256 with a per-CDN key, named by `kid` in the unprotected header, tagged
-//! `61(17([...]))` and sent base64url (no padding) in the `CTA-Common-Access-Token`
-//! header or the `cat` query parameter.
-//!
-//! Claims Tessera issues: `iss`, `sub` (playback id), `iat`, `nbf`, `exp`, `catv`
-//! (1), `catu` (path prefix of one playback id under the CDN), `catreplay` 0
-//! (segments are fetched many times). Validators also enforce `catnip` (client IP
-//! prefixes), `catreplay` 1 (with a [`ReplayGuard`]) and offer `catr` renewal
-//! ([`renew`]). Claims that restrict a request in ways this validator cannot check
-//! (methods, headers, geography, TLS...) fail closed: `token.unsupported_claim`.
+//! CTA-5007 Common Access Tokens (spec: "For multi-CDN setups, Tessera also issues CTA-5007 Common Access Tokens,
+//! which several CDNs validate at the edge natively"; Phase 3 week 31).
 
 use std::net::IpAddr;
 
@@ -525,10 +512,8 @@ pub fn validate(token: &str, key: &[u8], req: &Request<'_>, now: i64, replay: Op
     Ok(c)
 }
 
-/// `catr`: a renewed token when the validated `claims` ask for one and it is due
-/// (within `deadline` seconds of expiry): same claims, new `iat`/`nbf`, `exp` =
-/// now + `expadd`. Returns (header name, token) for header renewal; cookie and
-/// redirect renewal are the CDN's to implement.
+/// `catr`: a renewed token when the validated `claims` ask for one and it is due (within `deadline` seconds of
+/// expiry): same claims, new `iat`/`nbf`, `exp` = now + `expadd`. Returns (header name, token) for header renewal;
 pub fn renew(claims: &Claims, kid: &str, key: &[u8], now: i64) -> Option<(String, String)> {
     let r = claims.renewal.as_ref()?;
     if !matches!(r.kind, RenewalKind::Header | RenewalKind::Automatic) || r.expadd <= 0 {
@@ -544,9 +529,8 @@ pub fn renew(claims: &Claims, kid: &str, key: &[u8], now: i64) -> Option<(String
     Some((r.header_name.clone().unwrap_or_else(|| HEADER.into()), issue(&next, kid, key)))
 }
 
-/// Every token a request carries: the header first, then each `cat` query
-/// parameter (a DASH template carries one per CDN; each CDN picks its own by
-/// `kid`). Tokens are base64url, so the raw query needs no decoding.
+/// Every token a request carries: the header first, then each `cat` query parameter (a DASH template carries one per
+/// CDN; each CDN picks its own by `kid`). Tokens are base64url, so the raw query needs no decoding.
 pub fn from_request<'a>(query: Option<&'a str>, header: Option<&'a str>) -> Vec<&'a str> {
     let q = query.unwrap_or("").split('&').filter_map(|kv| kv.strip_prefix("cat=")).filter(|t| !t.is_empty());
     header.into_iter().map(str::trim).chain(q).collect()

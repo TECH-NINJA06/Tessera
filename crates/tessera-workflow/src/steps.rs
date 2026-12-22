@@ -1,29 +1,14 @@
 //! The steps of a revision's job graph, as plain async functions.
-//!
-//! Each step is idempotent and records its own outcome in D0 (revision state, job
-//! row, asset metadata), so the same function runs as a Temporal activity or under
-//! the in-process runner, and a retried step converges on one result.
-//!
-//! Errors split in two:
-//! - [`StepError::Retryable`]: infrastructure (database, provider, ffprobe did not
-//!   start). The engine retries; when retries run out it calls [`fail_revision`].
-//! - [`StepError::Fatal`]: retrying cannot help (source deleted, connection not
-//!   active). The step has already marked the revision failed.
-//!
-//! A source Tessera cannot process is not an error: the probe returns
-//! `accepted: false` with the rejection code, and the revision is failed with it.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tessera_connector::provider::{self, SealedConnection};
 use tessera_connector::{Connection, ConnectorError};
-use tessera_core::vault::KeyWrapper;
 use tessera_core::{ConnectionState, JobKind, JobState, RevisionState};
 use tessera_db::revisions::Transition;
-use tessera_db::{Db, Tx, assets, connections, jobs, revisions, tenants};
+use tessera_db::{Db, assets, connections, jobs, revisions, tenants};
 use tessera_encode::probe::{MediaInfo, MediaKind, ProbeCommand, Rejection, analyze, run_ffprobe};
 use tessera_rangeproxy::{ProxyConfig, RangeProxy};
 use uuid::Uuid;
@@ -31,7 +16,9 @@ use uuid::Uuid;
 /// What every step needs. One per worker process.
 pub struct Deps {
     pub db: Db,
-    pub keys: KeyWrapper,
+    /// The master key (control plane) or job-scoped credential grants (remote
+    /// workers: [`crate::grants`]).
+    pub creds: crate::grants::CredentialSource,
     pub probe: ProbeCommand,
     pub proxy: ProxyConfig,
     /// Recorded on job rows.
@@ -72,9 +59,8 @@ pub async fn traced<T>(
     r
 }
 
-/// Region pinning (spec: "a tenant can restrict workers, shields and D3 to chosen
-/// regions; jobs never leave them"): a worker outside the tenant's allowed regions
-/// never works on its media, whatever routed the task here. The revision fails.
+/// Region pinning (spec: "a tenant can restrict workers, shields and D3 to chosen regions; jobs never leave them"): a
+/// worker outside the tenant's allowed regions never works on its media, whatever routed the task here.
 pub async fn in_region(deps: &Deps, job: &AssetJob) -> Result<(), StepError> {
     let t = job.tenant_id;
     let mut tx = deps.db.tenant_read_tx(t).await.map_err(retry)?;
@@ -107,6 +93,9 @@ pub struct Loaded {
     pub root: String,
     /// Tier B: every object written also goes to the streaming bucket.
     pub mirror: Option<Mirror>,
+    /// The asset's connection tier and provider, recorded in commit records.
+    pub tier: String,
+    pub provider: String,
 }
 
 impl Loaded {
@@ -140,44 +129,36 @@ pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> 
         drop(tx);
         return Err(fatal(deps, job, "connection.not_active", "the asset's connection is not active".into()).await);
     };
-    let dek = tenant_dek(deps, &mut tx, t).await?;
     // Drives and agents stream from the customer's own bucket.
     let store = match tessera_core::model::read_once(&conn_row.provider, &conn_row.tier) {
-        true => Some(crate::d3::store(&mut tx, &dek, &conn_row).await.map_err(retry)?),
+        true => Some(crate::d3::store(&mut tx, &deps.creds, job.revision_id, &conn_row).await.map_err(retry)?),
         false => None,
     };
+    let opened = deps.creds.open(&mut tx, job.revision_id, &conn_row).await;
     tx.commit().await.map_err(retry)?;
-    let opened = provider::open_sealed(
-        &SealedConnection {
-            id: conn_row.id,
-            tenant_id: t,
-            provider: &conn_row.provider,
-            options: &conn_row.options.0,
-            credentials: conn_row.credentials.as_deref(),
-            capabilities: conn_row.capabilities.as_ref().map(|c| &c.0),
-        },
-        &dek,
-        false,
-    );
-    drop(dek);
+    let opened = match opened {
+        Ok(c) => Ok((c, ())),
+        Err(crate::grants::OpenFailure::Retry(e)) => return Err(StepError::Retryable(e)),
+        Err(crate::grants::OpenFailure::Refused(e)) => return Err(fatal(deps, job, "grant.refused", e).await),
+        Err(crate::grants::OpenFailure::Invalid(e)) => Err(e),
+    };
     let store = match store {
         Some(Err(why)) => return Err(fatal(deps, job, "connection.streaming_required", why).await),
         Some(Ok(s)) => Some(s),
         None => None,
     };
+    let (tier, provider) = (conn_row.tier.clone(), conn_row.provider.clone());
     match (opened, store) {
-        // Tier C through the agent: sources come through the agent and every output
-        // goes to the streaming bucket first, so delivery never needs the agent; after
-        // each commit the revision is written back to the customer's folder through it
-        // (crate::writeback).
+        // Tier C through the agent: sources come through the agent and every output goes to the streaming bucket
+        // first, so delivery never needs the agent;
         (Ok((c, _)), Some(d3)) if c.agent().is_some() => {
-            Ok(Loaded { conn: Arc::new(c.with_output_store(&d3.conn)), root: d3.root, rev, asset, mirror: None })
+            Ok(Loaded { conn: Arc::new(c.with_output_store(&d3.conn)), root: d3.root, rev, asset, mirror: None, tier, provider })
         }
         (Ok((c, _)), store) => {
             let mirror = store.map(|d3| Mirror { prefix: d3.revision_prefix(asset.id, rev.id), conn: d3.conn });
-            Ok(Loaded { rev, asset, conn: Arc::new(c), root: conn_row.root, mirror })
+            Ok(Loaded { rev, asset, conn: Arc::new(c), root: conn_row.root, mirror, tier, provider })
         }
-        (Err(e), _) => Err(fatal(deps, job, "connection.invalid", e.to_string()).await),
+        (Err(e), _) => Err(fatal(deps, job, "connection.invalid", e).await),
     }
 }
 
@@ -244,10 +225,7 @@ pub enum StepError {
     Retryable(String),
     #[error("{code}: {detail}")]
     Fatal { code: String, detail: String },
-    /// Not a failure: the provider asked Tessera to wait (quota exhausted, a per-file
-    /// download lockout). The engine runs the step again after `retry_after`
-    /// without counting an attempt (spec: "quota-budget exhaustion pauses jobs
-    /// instead of failing them").
+    /// Not a failure: the provider asked Tessera to wait (quota exhausted, a per-file download lockout).
     #[error("paused for {retry_after:?}: {code}: {detail}")]
     Paused { code: String, detail: String, retry_after: std::time::Duration },
 }
@@ -275,6 +253,7 @@ pub async fn fail_revision(
         .map_err(retry)?
     {
         Transition::Applied => {
+            crate::slo::failed("revision");
             tessera_db::webhooks::emit(
                 &mut tx,
                 t,
@@ -299,15 +278,66 @@ pub async fn fail_revision(
         }
     }
     tx.commit().await.map_err(retry)?;
+    record_origin(deps, t, Some(job.asset_id), job.revision_id, code, detail).await;
     Ok(())
 }
 
-/// Record (or, with `None` or a non-pause, clear) a revision's pause marker, shown
-/// by the API while a job waits for its source (spec EC-S10: "job paused, not
-/// failed"). Best effort: the pause itself does not depend on it.
+/// A failure of the customer's storage (spec: "Customer-origin outages are reported separately, with the provider's
+/// error"): open or extend the outage of the asset's connection. Best effort.
+pub async fn record_origin(deps: &Deps, tenant: Uuid, asset: Option<Uuid>, revision: Uuid, code: &str, detail: &str) {
+    if !tessera_connector::origin::is_outage(code) {
+        return;
+    }
+    origin_outage(deps, tenant, asset, revision, Some((code, detail))).await;
+}
+
+/// Open or extend (`failure`), or resolve (`None`: the storage answered again), the
+/// outage of the connection a revision's asset reads from. Best effort.
+async fn origin_outage(deps: &Deps, tenant: Uuid, asset: Option<Uuid>, revision: Uuid, failure: Option<(&str, &str)>) {
+    let r = async {
+        let mut tx = deps.db.tenant_tx(tenant).await?;
+        let asset = match asset {
+            Some(a) => Some(a),
+            None => revisions::get(&mut tx, tenant, revision).await?.map(|r| r.asset_id),
+        };
+        let conn = match asset {
+            Some(a) => match assets::get(&mut tx, tenant, a).await? {
+                Some(a) => connections::get(&mut tx, tenant, a.connection_id).await?,
+                None => None,
+            },
+            None => None,
+        };
+        match (conn, failure) {
+            (Some(c), Some((code, detail))) => {
+                let msg = tessera_connector::origin::redact_message(detail);
+                tessera_db::status::record_origin_error(&mut tx, tenant, c.id, &c.provider, code, &msg, 1).await?;
+            }
+            (Some(c), None) => {
+                tessera_db::status::resolve_origin(&mut tx, tenant, c.id).await?;
+            }
+            (None, _) => {}
+        }
+        tx.commit().await
+    }
+    .await;
+    if let Err(e) = r {
+        tracing::debug!(%revision, error = %e, "origin outage not recorded");
+    }
+}
+
+/// Record (or, with `None` or a non-pause, clear) a revision's pause marker, shown by the API while a job waits for
+/// its source (spec EC-S10: "job paused, not failed"). Best effort: the pause itself does not depend on it.
 pub async fn note_pause(deps: &Deps, tenant: Uuid, revision: Uuid, e: Option<&StepError>) {
     let marker = match e {
-        Some(StepError::Paused { code, detail, retry_after }) => Some(json!({"code": code, "detail": detail, "retry_after_s": retry_after.as_secs()})),
+        Some(StepError::Paused { code, detail, retry_after }) => {
+            record_origin(deps, tenant, None, revision, code, detail).await;
+            Some(json!({"code": code, "detail": detail, "retry_after_s": retry_after.as_secs()}))
+        }
+        // The source answered again: the customer's storage outage (if any) is over.
+        None => {
+            origin_outage(deps, tenant, None, revision, None).await;
+            None
+        }
         _ => None,
     };
     let r = async {
@@ -331,21 +361,6 @@ pub async fn fatal(deps: &Deps, job: &AssetJob, code: &str, detail: String) -> S
         code: code.into(),
         detail,
     }
-}
-
-async fn tenant_dek(
-    deps: &Deps,
-    tx: &mut Tx,
-    tenant: Uuid,
-) -> Result<tessera_core::vault::DataKey, StepError> {
-    let row = tenants::get(tx, tenant)
-        .await
-        .map_err(retry)?
-        .ok_or_else(|| retry("tenant row missing"))?;
-    deps.keys
-        .unwrap(&row.dek_wrapper, tenant, &row.wrapped_dek)
-        .await
-        .map_err(retry)
 }
 
 /// Step 1: probe the source through the range proxy and store its metadata.
@@ -397,25 +412,13 @@ pub async fn probe(
     let job_row = jobs::start(&mut tx, t, rev.id, JobKind::Probe, 0, &deps.worker_id, workflow_id)
         .await
         .map_err(retry)?;
-    let dek = tenant_dek(deps, &mut tx, t).await?;
+    let opened = deps.creds.open(&mut tx, rev.id, &conn_row).await;
     tx.commit().await.map_err(retry)?;
-
-    let opened = provider::open_sealed(
-        &SealedConnection {
-            id: conn_row.id,
-            tenant_id: t,
-            provider: &conn_row.provider,
-            options: &conn_row.options.0,
-            credentials: conn_row.credentials.as_deref(),
-            capabilities: conn_row.capabilities.as_ref().map(|c| &c.0),
-        },
-        &dek,
-        false,
-    );
-    drop(dek);
     let conn = match opened {
-        Ok((c, _creds)) => Arc::new(c),
-        Err(e) => return Err(fatal(deps, job, "connection.invalid", e.to_string()).await),
+        Ok(c) => Arc::new(c),
+        Err(crate::grants::OpenFailure::Retry(e)) => return Err(StepError::Retryable(e)),
+        Err(crate::grants::OpenFailure::Refused(e)) => return Err(fatal(deps, job, "grant.refused", e).await),
+        Err(crate::grants::OpenFailure::Invalid(e)) => return Err(fatal(deps, job, "connection.invalid", e).await),
     };
 
     let started = Instant::now();
@@ -575,9 +578,8 @@ fn stored_outcome(rev: &revisions::RevisionRow, asset: Option<&assets::AssetRow>
     }
 }
 
-/// Version token of the source (spec: "Source change detection"), with its
-/// strength from the connection's verified capabilities. Weak tokens (mtime and
-/// size only) also get a sample hash for the "checksum probe before reprocessing".
+/// Version token of the source (spec: "Source change detection"), with its strength from the connection's verified capabilities. Weak tokens
+/// (mtime and size only) also get a sample hash for the "checksum probe before reprocessing".
 async fn source_version(
     conn: &Connection,
     path: &str,

@@ -58,6 +58,26 @@ impl ConnectorError {
         }
     }
 
+    /// Whether the customer's storage caused this error (spec: "Customer-origin outages are reported separately, with
+    /// the provider's error, so the customer can see whether their storage or Tessera caused a failure").
+    pub fn is_customer_origin(&self) -> bool {
+        !matches!(
+            self,
+            ConnectorError::QuotaExhausted(_) | ConnectorError::Unsupported(_) | ConnectorError::NotFound(_) | ConnectorError::ConditionFailed(_)
+        )
+    }
+
+    /// The `result` label of `tessera_connector_requests_total`.
+    pub fn result_class(&self) -> &'static str {
+        match self {
+            ConnectorError::NotFound(_) => "not_found",
+            ConnectorError::ConditionFailed(_) => "conflict",
+            ConnectorError::Throttled(_) => "throttled",
+            ConnectorError::QuotaExhausted(_) | ConnectorError::Unsupported(_) => "tessera_error",
+            _ => "origin_error",
+        }
+    }
+
     pub fn opendal(&self) -> Option<&opendal::Error> {
         match self {
             ConnectorError::QuotaExhausted(_) => None,
@@ -73,9 +93,8 @@ impl ConnectorError {
     }
 }
 
-/// Is this error the provider telling us to slow down? 429 maps to RateLimited;
-/// Google returns rate limits as 403 with a reason string, which OpenDAL surfaces as
-/// PermissionDenied, so the message is checked too.
+/// Is this error the provider telling us to slow down? 429 maps to RateLimited; Google returns rate limits as 403
+/// with a reason string, which OpenDAL surfaces as PermissionDenied, so the message is checked too.
 fn is_throttle(e: &opendal::Error) -> bool {
     if e.kind() == ErrorKind::RateLimited {
         return true;
@@ -121,12 +140,8 @@ fn classify(e: opendal::Error) -> ConnectorError {
     }
 }
 
-/// Retry policy for errors a provider marks temporary (5xx, timeouts; B2 answers
-/// uploads with 503 "no tomes available" by design and expects a retry) and for
-/// throttling. Bounded, exponential backoff with jitter, and every attempt spends
-/// budget again, so retries can never become a storm. Only idempotent calls are
-/// retried: create-only writes are not, because a retry after an ambiguous failure
-/// could report "already exists" for our own write.
+/// Retry policy for errors a provider marks temporary (5xx, timeouts; B2 answers uploads with 503 "no tomes
+/// available" by design and expects a retry) and for throttling.
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy {
     pub max_attempts: u32,
@@ -213,6 +228,8 @@ pub struct Connection {
     /// `agent` (Tier C): sources addressed `agent:<root>/<path>` are read through
     /// the relay and the local agent's tunnel.
     agent: Option<Arc<crate::agent::AgentClient>>,
+    /// Chaos tests only ([`crate::faults`]).
+    faults: Option<Arc<crate::faults::FaultPlan>>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -225,9 +242,11 @@ impl std::fmt::Debug for Connection {
 }
 
 impl Connection {
-    /// Open a connection. Does no I/O; call the conformance kit to verify capabilities.
+    /// Open a connection. Does no I/O; call the conformance kit to verify capabilities. With
+    /// [`crate::egress::guard_storage`] on, HTTP-based services connect to public addresses only.
     pub fn open(name: impl Into<String>, config: ConnectionConfig) -> Result<Self, ConnectorError> {
         let op = Operator::via_iter(&config.scheme, config.options.clone()).map_err(classify)?;
+        let op = if crate::egress::storage_guarded() && !matches!(config.scheme.as_str(), "fs" | "memory") { crate::egress::guarded(op) } else { op };
         Ok(Self::from_operator(name, config, op))
     }
 
@@ -240,6 +259,7 @@ impl Connection {
             .unwrap_or_else(|| QuotaConfig::default_for(&config.scheme));
         Connection {
             name: name.into(),
+            faults: crate::faults::for_options(&config.options),
             caps: RwLock::new(caps),
             budgets: BudgetSet::from_config(&quota),
             stats: Arc::new(IoStats::default()),
@@ -284,9 +304,8 @@ impl Connection {
         Some((self.agent.as_deref()?, crate::agent::source_path(path)?))
     }
 
-    /// Is the source read once into D1, with renditions in the one-file-per-chunk
-    /// layout? Tier B drives and Tier C through the agent (see
-    /// [`tessera_core::model::read_once`]).
+    /// Is the source read once into D1, with renditions in the one-file-per-chunk layout? Tier B drives and Tier C
+    /// through the agent (see [`tessera_core::model::read_once`]).
     pub fn read_once(&self) -> bool {
         self.tier() == Tier::B || self.agent.is_some()
     }
@@ -390,7 +409,35 @@ impl Connection {
 
     /// Run one provider call under the budget, retrying per [`RetryPolicy`] when
     /// `idempotent`. Every attempt spends `spend` again.
-    pub(crate) async fn attempt<T, F, Fut>(
+    #[cfg(test)]
+    pub(crate) async fn attempt<T, F, Fut>(&self, spend: Spend, idempotent: bool, call: F) -> Result<T, ConnectorError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = opendal::Result<T>>,
+    {
+        self.attempt_as("call", spend, idempotent, call).await
+    }
+
+    /// [`Self::attempt`], counted and timed as operation `op` (spec: "connector
+    /// latency and error rate per provider").
+    pub(crate) async fn attempt_as<T, F, Fut>(&self, op: &'static str, spend: Spend, idempotent: bool, call: F) -> Result<T, ConnectorError>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = opendal::Result<T>>,
+    {
+        let started = std::time::Instant::now();
+        let r = self.attempt_inner(spend, idempotent, call).await;
+        let provider = self.scheme();
+        let result = match &r {
+            Ok(_) => "ok",
+            Err(e) => e.result_class(),
+        };
+        tessera_metrics::counter(&tessera_metrics::catalog::CONNECTOR_REQUESTS, &[provider, op, result]).inc();
+        tessera_metrics::histogram(&tessera_metrics::catalog::CONNECTOR_DURATION, &[provider, op]).observe(started.elapsed().as_secs_f64());
+        r
+    }
+
+    async fn attempt_inner<T, F, Fut>(
         &self,
         spend: Spend,
         idempotent: bool,
@@ -409,7 +456,14 @@ impl Connection {
         loop {
             n += 1;
             self.spend(spend).await?;
-            match call().await {
+            let outcome = match &self.faults {
+                Some(f) => match f.before().await {
+                    Some(injected) => Err(injected),
+                    None => call().await,
+                },
+                None => call().await,
+            };
+            match outcome {
                 Err(e) if n < max && is_retryable(&e) => {
                     self.stats.retries.fetch_add(1, Ordering::Relaxed);
                     if is_throttle(&e) {
@@ -434,12 +488,12 @@ impl Connection {
         self.stats.stats.fetch_add(1, Ordering::Relaxed);
         let spend = Spend::request().with_quota_units(self.read_quota_units());
         if let Some((drive, id)) = self.drive_source(path) {
-            return self.attempt(spend, true, || drive.stat(id)).await;
+            return self.attempt_as("stat", spend, true, || drive.stat(id)).await;
         }
         if let Some((agent, p)) = self.agent_source(path) {
-            return self.attempt(spend, true, || agent.stat(p)).await;
+            return self.attempt_as("stat", spend, true, || agent.stat(p)).await;
         }
-        self.attempt(spend, true, || {
+        self.attempt_as("stat", spend, true, || {
             self.op.stat_options(path, StatOptions::default())
         })
         .await
@@ -456,19 +510,19 @@ impl Connection {
             .with_bytes(len)
             .with_quota_units(self.read_quota_units());
         if let Some((drive, id)) = self.drive_source(path) {
-            let bytes = self.attempt(spend, true, || drive.read_range(id, offset, len)).await?;
+            let bytes = self.attempt_as("read", spend, true, || drive.read_range(id, offset, len)).await?;
             self.stats.reads.fetch_add(1, Ordering::Relaxed);
             self.stats.read_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             return Ok(bytes);
         }
         if let Some((agent, p)) = self.agent_source(path) {
-            let bytes = self.attempt(spend, true, || agent.read_range(p, offset, len)).await?;
+            let bytes = self.attempt_as("read", spend, true, || agent.read_range(p, offset, len)).await?;
             self.stats.reads.fetch_add(1, Ordering::Relaxed);
             self.stats.read_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
             return Ok(bytes);
         }
         let buf = self
-            .attempt(spend, true, || {
+            .attempt_as("read", spend, true, || {
                 let opts = ReadOptions {
                     range: BytesRange::new(offset, Some(len)),
                     ..Default::default()
@@ -491,7 +545,7 @@ impl Connection {
         }
         let spend = Spend::request().with_quota_units(self.read_quota_units());
         let bytes = self
-            .attempt(spend, true, || self.op.read(path))
+            .attempt_as("read", spend, true, || self.op.read(path))
             .await?
             .to_bytes();
         self.stats.reads.fetch_add(1, Ordering::Relaxed);
@@ -541,7 +595,7 @@ impl Connection {
             && opts.if_version_match.is_none()
             && !opts.append;
         let meta = self
-            .attempt(spend, idempotent, || {
+            .attempt_as("write", spend, idempotent, || {
                 self.op.write_options(path, data.clone(), opts.clone())
             })
             .await?;
@@ -552,13 +606,12 @@ impl Connection {
 
     pub async fn delete(&self, path: &str) -> Result<(), ConnectorError> {
         self.writable()?;
-        self.attempt(Spend::request(), true, || self.op.delete(path))
+        self.attempt_as("delete", Spend::request(), true, || self.op.delete(path))
             .await
     }
 
-    /// An `agent` connection's outputs go to D3 ([`Connection::with_output_store`]);
-    /// they reach the customer's folder by write-back after the commit
-    /// ([`crate::agent::AgentClient::write_file`]), never through this path.
+    /// An `agent` connection's outputs go to D3 ([`Connection::with_output_store`]); they reach the customer's folder
+    /// by write-back after the commit ([`crate::agent::AgentClient::write_file`]), never through this path.
     fn writable(&self) -> Result<(), ConnectorError> {
         if self.scheme() == "agent" {
             return Err(ConnectorError::Unsupported(opendal::Error::new(

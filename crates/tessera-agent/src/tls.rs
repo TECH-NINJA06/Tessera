@@ -1,7 +1,5 @@
-//! TLS for the tunnel. The agent trusts the relay in one of three ways, strongest
-//! first: a pinned certificate (SHA-256 of its DER), a private CA, or the public web
-//! PKI. The relay never sees a client certificate: the agent proves itself with its
-//! enrollment token inside the tunnel.
+//! TLS for the tunnel. The agent trusts the relay in one of three ways, strongest first: a pinned certificate
+//! (SHA-256 of its DER), a private CA, or the public web PKI.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -15,10 +13,8 @@ use sha2::{Digest, Sha256};
 
 use crate::proto::ALPN;
 
-/// The crypto provider every Tessera QUIC endpoint uses (explicit: the workspace
-/// links both ring and aws-lc-rs, so there is no process default). ring builds on
-/// every agent target without a C toolchain; rustls deprecates it only for lacking
-/// post-quantum key exchange.
+/// The crypto provider every Tessera QUIC endpoint uses (explicit: the workspace links both ring and aws-lc-rs, so
+/// there is no process default). ring builds on every agent target without a C toolchain;
 #[allow(deprecated)]
 pub fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())

@@ -1,13 +1,4 @@
-//! Tenant API keys (spec: "authenticated with tenant API keys (key ID plus secret,
-//! HMAC or bearer)").
-//!
-//! A key is an id (`ak_` + 20 hex) and a 256-bit secret. Clients send either
-//! - `Authorization: Basic base64(<key id>:<secret>)`, or
-//! - `Authorization: Bearer <key id>.<secret>`.
-//!
-//! Unknown ids, wrong secrets and revoked keys all get the same 401, so the
-//! response is no oracle for which key ids exist. HMAC request signing is not
-//! implemented yet.
+//! Tenant API keys (spec: "authenticated with tenant API keys (key ID plus secret, HMAC or bearer)").
 
 use std::time::{Duration, Instant};
 
@@ -78,7 +69,7 @@ fn is_key_id(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 

@@ -104,7 +104,7 @@ impl Env {
         let keys = KeyWrapper::Local(MasterKey::from_base64(&keys_b64).unwrap());
         let deps = Arc::new(Deps {
             db: t.db.clone(),
-            keys: keys.clone(),
+            creds: keys.clone().into(),
             probe: ProbeCommand::default(),
             proxy: ProxyConfig::default(),
             worker_id: "test".into(),
@@ -771,9 +771,8 @@ async fn http_text(url: &str) -> (u16, String) {
     (status, r.text().await.unwrap())
 }
 
-/// Phase 2 week 18: a lazy asset writes only the 360p and 720p anchors; a session
-/// that plays 720p gets 1080p built, three sessions get the rest. New rungs appear
-/// only in sessions that start after them.
+/// Phase 2 week 18: a lazy asset writes only the 360p and 720p anchors; a session that plays 720p gets 1080p built,
+/// three sessions get the rest. New rungs appear only in sessions that start after them.
 #[tokio::test]
 async fn lazy_policy_builds_rungs_on_demand() {
     let Some(env) = Env::new(true).await else { return };
@@ -1090,10 +1089,8 @@ async fn full_pipeline_commits_a_playable_revision() {
 }
 
 
-/// Week 10: a worker dies in the middle of the ladder. Readers keep seeing the
-/// intact fast-start generation; the revision is found in flight, resumed, and
-/// commits a playable generation 2. Then D0 loses the rows and is rebuilt from the
-/// bucket.
+/// Week 10: a worker dies in the middle of the ladder. Readers keep seeing the intact fast-start generation; the
+/// revision is found in flight, resumed, and commits a playable generation 2.
 #[tokio::test]
 async fn crash_mid_ladder_recovers_and_d0_rebuilds() {
     use tessera_workflow::{media, recovery, steps};
@@ -1170,16 +1167,16 @@ async fn crash_mid_ladder_recovers_and_d0_rebuilds() {
     }
     let (s, _, _) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{asset}"), None, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    let dry = recovery::rebuild_d0(&deps.db, &deps.keys, tenant, conn_id, false).await.unwrap();
+    let dry = recovery::rebuild_d0(&deps.db, deps.creds.keys().unwrap(), tenant, conn_id, false).await.unwrap();
     assert_eq!((dry.commits_found, dry.rebuilt), (1, 1));
-    let applied = recovery::rebuild_d0(&deps.db, &deps.keys, tenant, conn_id, true).await.unwrap();
+    let applied = recovery::rebuild_d0(&deps.db, deps.creds.keys().unwrap(), tenant, conn_id, true).await.unwrap();
     assert_eq!(applied.rebuilt, 1);
     let (s, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{asset}"), None, None).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["state"], "committed", "{v:#}");
     assert_eq!(v["path"], "in/crash.mp4");
     assert_eq!(v["revisions"][0]["rungs_materialized"], json!(["240p", "360p", "480p"]));
-    let again = recovery::rebuild_d0(&deps.db, &deps.keys, tenant, conn_id, true).await.unwrap();
+    let again = recovery::rebuild_d0(&deps.db, deps.creds.keys().unwrap(), tenant, conn_id, true).await.unwrap();
     assert_eq!((again.already_in_d0, again.rebuilt), (1, 0));
     env.t.cleanup().await;
 }
@@ -1579,9 +1576,8 @@ async fn usage_delete_and_retention() {
 }
 
 
-/// Week 6 ("workflow engine in place"): the job graph on a real Temporal server.
-/// Needs `--features temporal` and `temporal server start-dev` on
-/// TESSERA_TEST_TEMPORAL_URL (default 127.0.0.1:7233); skipped otherwise.
+/// Week 6 ("workflow engine in place"): the job graph on a real Temporal server. Needs `--features temporal` and
+/// `temporal server start-dev` on TESSERA_TEST_TEMPORAL_URL (default 127.0.0.1:7233); skipped otherwise.
 #[cfg(feature = "temporal")]
 #[tokio::test]
 async fn temporal_engine_runs_the_job_graph() {
@@ -1639,9 +1635,8 @@ async fn temporal_engine_runs_the_job_graph() {
     env.t.cleanup().await;
 }
 
-/// Phase 2 week 18 on Temporal: a materialization fans its chunks out over every
-/// worker (E2's "16 parallel chunks"). Two workers with one encode slot each share
-/// a three-chunk 1080p rung; the commit reads their results from storage.
+/// Phase 2 week 18 on Temporal: a materialization fans its chunks out over every worker (E2's "16 parallel chunks").
+/// Two workers with one encode slot each share a three-chunk 1080p rung; the commit reads their results from storage.
 #[cfg(feature = "temporal")]
 #[tokio::test]
 async fn temporal_rung_chunks_fan_out_across_workers() {
@@ -1664,7 +1659,7 @@ async fn temporal_rung_chunks_fan_out_across_workers() {
         media.chunk_parallelism = 1;
         let d = Arc::new(Deps {
             db: deps.db.clone(),
-            keys: deps.keys.clone(),
+            creds: deps.creds.clone(),
             probe: ProbeCommand::default(),
             proxy: ProxyConfig::default(),
             worker_id: name.into(),
@@ -1709,9 +1704,8 @@ async fn temporal_rung_chunks_fan_out_across_workers() {
     env.t.cleanup().await;
 }
 
-/// Week 19 on Temporal: a Tier B revision's steps run on the worker that holds its D1
-/// copy. Two workers with separate scratch disks; if fast-start or the ladder ran
-/// on the other one, it would copy the source again (a second ingest attempt).
+/// Week 19 on Temporal: a Tier B revision's steps run on the worker that holds its D1 copy. Two workers with separate
+/// scratch disks;
 #[cfg(feature = "temporal")]
 #[tokio::test]
 async fn temporal_tier_b_steps_stay_with_the_d1_copy() {
@@ -1735,7 +1729,7 @@ async fn temporal_tier_b_steps_stay_with_the_d1_copy() {
         media.scratch_dir = scratch.path().join(name);
         let d = Arc::new(Deps {
             db: deps.db.clone(),
-            keys: deps.keys.clone(),
+            creds: deps.creds.clone(),
             probe: ProbeCommand::default(),
             proxy: ProxyConfig::default(),
             worker_id: name.into(),
@@ -1935,9 +1929,8 @@ async fn expired_uploads_are_aborted() {
     env.t.cleanup().await;
 }
 
-/// Phase 1 acceptance (scaled down): "varied files (codecs, containers, rotations,
-/// VFR, broken files) process with no worker crash; every rejection has a reason
-/// code".
+/// Phase 1 acceptance (scaled down): "varied files (codecs, containers, rotations, VFR, broken files) process with no
+/// worker crash; every rejection has a reason code".
 #[tokio::test]
 async fn media_corpus() {
     let Some(env) = Env::new(true).await else { return };
@@ -2105,16 +2098,8 @@ fn dir_bytes(p: &std::path::Path) -> u64 {
         .sum()
 }
 
-/// E2 (spec: "How long does on-demand rung materialization take? 1 h source, 1080p
-/// rung, 16 parallel chunks; rung committed within 5 min") and the lazy policy's
-/// write-back ("about 1.8 GB per source hour"). Real pipeline, production chunking.
-/// Run pinned to 8 logical processors (one c7i.2xlarge, per E3):
-///
-/// ```text
-/// set TESSERA_E2_SOURCE=D:\tessera-media\e1\src\tears_of_steel_1080p.mov
-/// set TESSERA_E2_WORK=D:\tessera-media\e2
-/// start /affinity FF /wait /b <api test exe> e2_lazy_materialization --ignored --nocapture
-/// ```
+/// E2 (spec: "How long does on-demand rung materialization take? 1 h source, 1080p rung, 16 parallel chunks; rung
+/// committed within 5 min") and the lazy policy's write-back ("about 1.8 GB per source hour").
 struct E2Setup {
     work: std::path::PathBuf,
     name: String,
@@ -2154,9 +2139,8 @@ async fn e2_lazy_materialization() {
     env.t.cleanup().await;
 }
 
-/// E2 with chunk fan-out: `TESSERA_E2_WORKERS` lists CPU affinity masks (hex), one
-/// `tessera-worker` process per mask, each with one encode slot (`--features temporal`,
-/// a Temporal dev server, and a release `tessera-worker` built).
+/// E2 with chunk fan-out: `TESSERA_E2_WORKERS` lists CPU affinity masks (hex), one `tessera-worker` process per mask,
+/// each with one encode slot (`--features temporal`, a Temporal dev server, and a release `tessera-worker` built).
 #[cfg(feature = "temporal")]
 #[tokio::test]
 #[ignore = "experiment: needs TESSERA_E2_SOURCE, TESSERA_E2_WORKERS and Temporal"]
@@ -2315,9 +2299,8 @@ async fn e2_measure(env: &Env, setup: &E2Setup, workers: usize, mode: &str) {
     eprintln!("{}", serde_json::to_string_pretty(&report).unwrap());
 }
 
-/// Phase 2 week 19 through drive emulation (a dev `fs` connection that behaves as
-/// Tier B): the source is read once into D1, every step reads that copy, outputs are
-/// one file per chunk with byte-range playlists, and the edge serves ranges.
+/// Phase 2 week 19 through drive emulation (a dev `fs` connection that behaves as Tier B): the source is read once into D1, every step reads that
+/// copy, outputs are one file per chunk with byte-range playlists, and the edge serves…
 #[tokio::test]
 async fn drive_emulation_reads_once_and_writes_chunk_files() {
     let Some((env, _, deps)) = Env::build(true, Mode::Inline).await else { return };
@@ -2422,13 +2405,8 @@ async fn drive_emulation_reads_once_and_writes_chunk_files() {
     env.t.cleanup().await;
 }
 
-/// Week 19 acceptance on real Google Drive: "A 10 GB Drive file processes with
-/// exactly one full read, verified in provider logs". Needs `GDRIVE_*` in
-/// secrets.local.env (a dedicated test account) and the file's id:
-///
-/// ```text
-/// TESSERA_DRIVE_FILE_ID=<id> cargo test --release -p tessera-api --test api drive_real_read_once -- --ignored --nocapture
-/// ```
+/// Week 19 acceptance on real Google Drive: "A 10 GB Drive file processes with exactly one full read, verified in
+/// provider logs". Needs `GDRIVE_*` in secrets.local.env (a dedicated test account) and the file's id:
 #[tokio::test]
 #[ignore = "acceptance: real Google Drive, ~1-2 h for 10 GB"]
 async fn drive_real_read_once() {
@@ -2642,10 +2620,8 @@ async fn google_connect_flow_and_token_health() {
     env.t.cleanup().await;
 }
 
-/// Week 20 acceptance through drive emulation: "A Tier B asset plays with the source
-/// drive disconnected". Every object is pinned in D3 as it is written; the edge
-/// serves Tier B from D3 only, so deleting the drive's folder and destroying the
-/// connection's credentials changes nothing for viewers.
+/// Week 20 acceptance through drive emulation: "A Tier B asset plays with the source drive disconnected". Every
+/// object is pinned in D3 as it is written;
 #[tokio::test]
 async fn tier_b_plays_from_d3_with_the_drive_disconnected() {
     let d3_dir = tempfile::tempdir().unwrap();
@@ -2708,9 +2684,8 @@ async fn tier_b_plays_from_d3_with_the_drive_disconnected() {
 }
 
 
-/// Week 20: customer-owned OAuth client mode. The customer's client and a broader
-/// scope go into the consent URL and the code exchange; the connection records it;
-/// Tessera's own client stays at drive.file; the Picker is for Tessera's client only.
+/// Week 20: customer-owned OAuth client mode. The customer's client and a broader scope go into the consent URL and
+/// the code exchange; the connection records it; Tessera's own client stays at drive.file;
 #[tokio::test]
 async fn google_customer_owned_client_mode() {
     let g = Arc::new(FakeGoogle::default());
@@ -2771,14 +2746,8 @@ async fn google_customer_owned_client_mode() {
     env.t.cleanup().await;
 }
 
-/// Week 20 acceptance on real Google Drive: "A Tier B asset plays with the source
-/// drive disconnected". A Drive file is processed with D3 configured; then the
-/// connection's credentials are destroyed in D0 (what a revoke or a DELETE leaves)
-/// and the asset plays through the edge from D3 alone.
-///
-/// ```text
-/// TESSERA_DRIVE_FILE_ID=<id> cargo test --release -p tessera-api --test api drive_real_plays_from_d3 -- --ignored --nocapture
-/// ```
+/// Week 20 acceptance on real Google Drive: "A Tier B asset plays with the source drive disconnected". A Drive file
+/// is processed with D3 configured;
 #[tokio::test]
 #[ignore = "acceptance: real Google Drive"]
 async fn drive_real_plays_from_d3_disconnected() {
@@ -2913,13 +2882,7 @@ async fn watch_folder_turns_dropped_files_into_assets() {
     env.t.cleanup().await;
 }
 
-/// Week 21 on real Google Drive: a watch folder fed by Drive's change feed. The test
-/// makes an empty folder, starts watching it, uploads a clip into it, and waits for
-/// the watcher to produce a committed asset (no POST /v1/assets), then plays it.
-///
-/// ```text
-/// TESSERA_DRIVE_CLIP=D:/tessera-media/e20/tos_30s.mp4 cargo test -p tessera-api --test api drive_real_watch_folder -- --ignored --nocapture
-/// ```
+/// Week 21 on real Google Drive: a watch folder fed by Drive's change feed.
 #[tokio::test]
 #[ignore = "acceptance: real Google Drive"]
 async fn drive_real_watch_folder() {
@@ -3056,9 +3019,8 @@ async fn receive(
     }
 }
 
-/// Week 22: webhooks are signed per Standard Webhooks (verified with the official
-/// `standardwebhooks` library), emitted with the state changes, retried with
-/// backoff, dead-lettered after 72 h, and replayable.
+/// Week 22: webhooks are signed per Standard Webhooks (verified with the official `standardwebhooks` library),
+/// emitted with the state changes, retried with backoff, dead-lettered after 72 h, and replayable.
 #[tokio::test]
 async fn webhooks_are_signed_retried_and_dead_lettered() {
     let Some(env) = Env::new(true).await else { return };
@@ -3165,9 +3127,8 @@ async fn webhooks_are_signed_retried_and_dead_lettered() {
     env.t.cleanup().await;
 }
 
-/// Week 22: the TypeScript, Python and Go SDKs against a live API and edge: each
-/// registers a source, waits for it, signs a viewer token that the edge accepts,
-/// and verifies a webhook signed by the server. A missing toolchain skips that SDK.
+/// Week 22: the TypeScript, Python and Go SDKs against a live API and edge: each registers a source, waits for it,
+/// signs a viewer token that the edge accepts, and verifies a webhook signed by the server.
 #[tokio::test]
 async fn sdks_work_against_a_live_api() {
     let Some(env) = Env::new(true).await else { return };
@@ -3366,9 +3327,8 @@ async fn call_as(env: &Env, auth: Option<&str>, method: Method, path: &str, body
     (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
 }
 
-/// Week 23 acceptance, the path a stranger takes in the dashboard: sign up, verify
-/// the email, connect storage, register a video, play it. Plus sign-in and out,
-/// the free tier's limits, and nothing done without verification.
+/// Week 23 acceptance, the path a stranger takes in the dashboard: sign up, verify the email, connect storage,
+/// register a video, play it. Plus sign-in and out, the free tier's limits, and nothing done without verification.
 #[tokio::test]
 async fn stranger_signs_up_connects_storage_and_plays() {
     let Some(env) = Env::new(true).await else { return };
@@ -3606,13 +3566,8 @@ async fn stripe_test_mode_billing() {
     t.cleanup().await;
 }
 
-/// Week 23 acceptance on real storage: a stranger signs up, connects Backblaze B2
-/// through its S3 API (R2 is the spec's example; same protocol, R2 account
-/// pending), registers a video in the bucket and plays it. Needs B2_* secrets.
-///
-/// ```text
-/// TESSERA_STRANGER_CLIP=D:/tessera-media/e20/tos_30s.mp4 cargo test -p tessera-api --test api stranger_on_b2 -- --ignored --nocapture
-/// ```
+/// Week 23 acceptance on real storage: a stranger signs up, connects Backblaze B2 through its S3 API (R2 is the spec's example; same protocol, R2
+/// account pending), registers a video in the bucket and plays it. Needs B2_* secrets.
 #[tokio::test]
 #[ignore = "acceptance: real Backblaze B2"]
 async fn stranger_on_b2() {
@@ -3710,10 +3665,7 @@ async fn stranger_on_b2() {
     env.t.cleanup().await;
 }
 
-/// Week 24 acceptance: "every endpoint has an example request and response tested in
-/// CI". Every operation in the OpenAPI document has an example
-/// (`tessera_api::examples`), and running them in order against a live API returns
-/// each example's status with every field of its example response.
+/// Week 24 acceptance: "every endpoint has an example request and response tested in CI".
 #[tokio::test]
 async fn every_endpoint_has_a_tested_example() {
     use tessera_api::examples::{examples, fill_json, fill_path};
@@ -3752,7 +3704,7 @@ async fn every_endpoint_has_a_tested_example() {
     let keys = KeyWrapper::Local(MasterKey::from_base64(&MasterKey::generate_base64()).unwrap());
     let deps = Arc::new(Deps {
         db: t.db.clone(),
-        keys: keys.clone(),
+        creds: keys.clone().into(),
         probe: ProbeCommand::default(),
         proxy: ProxyConfig::default(),
         worker_id: "examples".into(),
@@ -3913,10 +3865,6 @@ fn test_clickhouse() -> Option<tessera_analytics::ClickHouse> {
 }
 
 /// Phase 3 week 25: "Beacons from 1,000 simulated sessions queryable within 60 s".
-/// Each simulated player loads the master and a media playlist, fetches a segment
-/// (all with CMCD, as hls.js sends it) and sends start, heartbeat and end beacons
-/// through the real edge; the views API must count every session within 60 s of
-/// the last beacon, and every CMCD request must be in the request log.
 #[tokio::test]
 async fn qoe_thousand_sessions_on_clickhouse() {
     let Some(ch) = test_clickhouse() else {
@@ -4114,11 +4062,8 @@ async fn get_raw(env: &Env, t: &Tenant, path: &str) -> (StatusCode, axum::http::
     (status, headers, to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec())
 }
 
-/// Phase 3 week 26 acceptance: "Startup time and rebuffer ratio visible per asset".
-/// Sessions with varied devices, countries and CDNs go through the real edge; the
-/// views API answers per asset, per breakdown, filtered, as gap-filled time series
-/// and from the daily rollup; exports stream in all three formats; another tenant
-/// sees none of it.
+/// Phase 3 week 26 acceptance: "Startup time and rebuffer ratio visible per asset". Sessions with varied devices,
+/// countries and CDNs go through the real edge;
 #[tokio::test]
 async fn qoe_breakdowns_and_exports_on_clickhouse() {
     let Some(ch) = test_clickhouse() else {
@@ -4298,9 +4243,8 @@ async fn qoe_breakdowns_and_exports_on_clickhouse() {
     env.t.cleanup().await;
 }
 
-/// Without ClickHouse: totals from Postgres, a clear 503 for breakdowns and
-/// exports. The dashboard carries the analytics tab, the per-asset QoE panel and
-/// accessible charts.
+/// Without ClickHouse: totals from Postgres, a clear 503 for breakdowns and exports. The dashboard carries the
+/// analytics tab, the per-asset QoE panel and accessible charts.
 #[tokio::test]
 async fn analytics_without_clickhouse_and_dashboard() {
     let Some(env) = Env::new(true).await else { return };
@@ -4397,18 +4341,6 @@ impl Env {
 }
 
 /// Phase 3 week 27, "NAS file behind NAT ingests with no inbound ports opened".
-///
-/// Relay, API (inline jobs, D3 in a temporary folder) and agent run in this process
-/// over real QUIC on loopback. The agent only dials out; its tunnel is cut at 40% of
-/// the source read, and the D1 copy resumes from the bytes it holds instead of
-/// starting over. The asset commits with its renditions pinned in D3 and plays
-/// through the edge.
-///
-/// "No inbound ports": the agent creates sockets in one place (a client-only QUIC
-/// endpoint per dial) and records each; the test checks that record, then proves the
-/// live socket refuses an inbound QUIC handshake and that nothing listens on TCP at
-/// its port. (An OS-level per-process socket table is not used: in one test process
-/// the API, relay and edge listen too.)
 #[tokio::test]
 async fn nas_file_behind_nat_ingests_through_the_agent() {
     let _relay = AGENT_TESTS.lock().await;
@@ -4516,10 +4448,8 @@ async fn nas_file_behind_nat_ingests_through_the_agent() {
 
 // ---- Phase 3 week 29 ----
 
-/// Insert CEA-608 captions (ATSC A/53 user data SEI, field 1) for `text` before
-/// every frame of an Annex B H.264 stream with one slice per frame and no
-/// B-frames: the caption pops on at frame 10; other frames carry null pairs, as
-/// broadcast streams do.
+/// Insert CEA-608 captions (ATSC A/53 user data SEI, field 1) for `text` before every frame of an Annex B H.264
+/// stream with one slice per frame and no B-frames: the caption pops on at frame 10;
 fn insert_cea608(raw: &[u8], text: &str) -> Vec<u8> {
     let parity = |b: u8| if b.count_ones().is_multiple_of(2) { b | 0x80 } else { b };
     // Resume caption loading, erase non-displayed memory, row 15 preamble, text,
@@ -4610,9 +4540,8 @@ fn av1_frames(input: &str) -> usize {
     String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.starts_with("0,")).count()
 }
 
-/// The variant a client picks from a master playlist: the first one whose every
-/// CODECS entry it can decode (what Safari does natively, and hls.js after
-/// filtering levels with `MediaSource.isTypeSupported`).
+/// The variant a client picks from a master playlist: the first one whose every CODECS entry it can decode (what
+/// Safari does natively, and hls.js after filtering levels with `MediaSource.isTypeSupported`).
 fn pick_variant(master: &str, decodes: impl Fn(&str) -> bool) -> Option<(String, String)> {
     let lines: Vec<&str> = master.lines().collect();
     lines.iter().enumerate().find_map(|(i, l)| {
@@ -4623,12 +4552,7 @@ fn pick_variant(master: &str, decodes: impl Fn(&str) -> bool) -> Option<(String,
     })
 }
 
-/// Week 29 done-when: "AV1 plays on supported devices and falls back cleanly
-/// elsewhere". One source with H.264 + CEA-608 captions, two audio languages and a
-/// mov_text track, registered with `codecs: [h264, av1]` and `auto_captions`:
-/// AV1 and H.264 ladders on one segment grid, audio renditions per language,
-/// subtitle tracks from the stream, the SEI captions and the (fake) ASR, all
-/// committed and served through the edge.
+/// Week 29 done-when: "AV1 plays on supported devices and falls back cleanly elsewhere".
 #[tokio::test]
 async fn av1_ladder_multi_audio_and_captions_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -4753,9 +4677,8 @@ async fn av1_ladder_multi_audio_and_captions_end_to_end() {
     env.t.cleanup().await;
 }
 
-/// EC-M08 beyond MP4: SRT and ASS subtitle streams in Matroska, and a QuickTime
-/// `c608` closed-caption track, become WebVTT tracks. Without `auto_captions` no
-/// ASR runs even where one is configured.
+/// EC-M08 beyond MP4: SRT and ASS subtitle streams in Matroska, and a QuickTime `c608` closed-caption track, become
+/// WebVTT tracks. Without `auto_captions` no ASR runs even where one is configured.
 #[tokio::test]
 async fn mkv_and_c608_subtitle_tracks_become_webvtt() {
     let dir = tempfile::tempdir().unwrap();
@@ -4925,12 +4848,6 @@ async fn play_everything(master: &str) -> (usize, usize, u64) {
 }
 
 /// Phase 3 week 28, "Tier C asset keeps playing with the agent switched off".
-///
-/// The outputs of an agent asset are written back to the agent's folder, byte for
-/// byte. Then the agent is switched off: the whole asset (every playlist and object)
-/// plays through the edge without one request to the agent; a new ingest pauses, a
-/// queued write-back waits, and the connection turns unhealthy. The agent comes back:
-/// the ingest completes by itself, the write-back runs and resends nothing.
 #[tokio::test]
 async fn tier_c_asset_keeps_playing_with_the_agent_switched_off() {
     let _relay = AGENT_TESTS.lock().await;
@@ -5027,9 +4944,8 @@ async fn tier_c_asset_keeps_playing_with_the_agent_switched_off() {
     env.t.cleanup().await;
 }
 
-/// Idle eviction (opt-in) of a Tier C copy
-/// (only when the customer's folder holds all of it), its metrics and metering, and
-/// re-materialization through the agent on the next play.
+/// Idle eviction (opt-in) of a Tier C copy (only when the customer's folder holds all of it), its metrics and
+/// metering, and re-materialization through the agent on the next play.
 #[tokio::test]
 async fn idle_eviction_and_restore_through_the_agent() {
     let _relay = AGENT_TESTS.lock().await;
@@ -5157,9 +5073,8 @@ const CDN_503: u8 = 1;
 /// Accepts connections and never answers.
 const CDN_HANG: u8 = 2;
 
-/// A simulated CDN: a caching reverse proxy in front of the edge that validates its
-/// own token (CAT, or HMAC `ct`) with its own keys and shares nothing with Tessera
-/// but the key it was given.
+/// A simulated CDN: a caching reverse proxy in front of the edge that validates its own token (CAT, or HMAC `ct`)
+/// with its own keys and shares nothing with Tessera but the key it was given.
 #[derive(Default)]
 struct SimCdn {
     origin: String,
@@ -5320,12 +5235,8 @@ async fn fetch(http: &reqwest::Client, url: &str, timeout_ms: u64) -> Result<byt
     r.bytes().await.map_err(why)
 }
 
-/// A client that follows HLS content steering as hls.js does: start on the
-/// `PATHWAY-ID` of `EXT-X-CONTENT-STEERING`, poll the steering server every `TTL`
-/// (sending `_HLS_pathway` and `_HLS_throughput`), move to the first pathway of
-/// `PATHWAY-PRIORITY` that is not penalized, and on a segment error retry once, then
-/// penalize the pathway and fetch the same segment from the next one. The playhead
-/// runs at `SPEED`; running out of buffer is a stall. `Err` is a playback failure.
+/// A client that follows HLS content steering as hls.js does: start on the `PATHWAY-ID` of `EXT-X-CONTENT-STEERING`,
+/// poll the steering server every `TTL` (sending `_HLS_pathway` and `_HLS_throughput`), move to the first pathway…
 async fn steered_playback(master_url: String, log: Arc<PlayLog>) -> Result<(), String> {
     use sha2::Digest;
     let http = reqwest::Client::new();
@@ -5453,11 +5364,8 @@ async fn steered_playback(master_url: String, log: Arc<PlayLog>) -> Result<(), S
     }
 }
 
-/// Phase 3 week 31: "Disabling the primary CDN shifts traffic with no playback
-/// failure". Two caching proxies in front of the edge, each with its own CAT key; a
-/// client that follows the steering protocol plays the whole asset while the primary
-/// (1) starts answering 503, (2) is switched off through the API while perfectly
-/// healthy, (3) stops answering at all.
+/// Phase 3 week 31: "Disabling the primary CDN shifts traffic with no playback failure". Two caching proxies in front
+/// of the edge, each with its own CAT key;
 #[tokio::test]
 async fn disabling_the_primary_cdn_shifts_traffic_without_a_playback_failure() {
     const TTL_S: u32 = 1;
@@ -5580,9 +5488,8 @@ async fn disabling_the_primary_cdn_shifts_traffic_without_a_playback_failure() {
     env.t.cleanup().await;
 }
 
-/// CATs are required and checked at the CDN and at the edge; keys rotate without
-/// breaking sessions; DASH lists every CDN as a service location with tokens each of
-/// them accepts, HMAC-type CDNs included; tenants cannot see each other's CDNs.
+/// CATs are required and checked at the CDN and at the edge; keys rotate without breaking sessions; DASH lists every
+/// CDN as a service location with tokens each of them accepts, HMAC-type CDNs included;
 #[tokio::test]
 async fn cdn_tokens_rotation_dash_locations_and_api() {
     use tessera_tokens::cat;
@@ -5849,7 +5756,7 @@ impl TwoRegions {
         media.scratch_dir = self.d3[region].path().join("scratch").join(id);
         Arc::new(Deps {
             db: env.t.db.clone(),
-            keys: env.state.keys.clone(),
+            creds: env.state.keys.clone().into(),
             probe: ProbeCommand::default(),
             proxy: ProxyConfig::default(),
             worker_id: id.into(),
@@ -6052,9 +5959,8 @@ async fn pinned_tenant_stays_in_its_region_inline() {
     env.t.cleanup().await;
 }
 
-/// Week 30 acceptance ("Pinned tenant's jobs and cache never leave its region
-/// (verified by trace)") on Temporal: two workers in `ap-south`, one in `us-east`,
-/// two shield clusters, two D3 stores.
+/// Week 30 acceptance ("Pinned tenant's jobs and cache never leave its region (verified by trace)") on Temporal: two
+/// workers in `ap-south`, one in `us-east`, two shield clusters, two D3 stores.
 #[cfg(feature = "temporal")]
 #[tokio::test(flavor = "multi_thread")]
 async fn temporal_pinned_tenant_never_leaves_its_region() {
@@ -6139,5 +6045,1830 @@ async fn temporal_pinned_tenant_never_leaves_its_region() {
     assert!(tessera_workflow::steps::tasks_started()[&us_east] >= 3);
     // The pinned tenant's media is still nowhere in us-east.
     assert_eq!(w.d3_files("us-east", t.id), 0);
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 33 ----
+
+impl Env {
+    /// Another API process on the same D0 with its own keys and settings.
+    fn sibling(&self, keys: KeyWrapper, config: ApiConfig) -> (AppState, Router) {
+        let state = AppState::new(self.t.db.clone(), keys, config, None);
+        (state.clone(), router(state))
+    }
+
+    async fn dek_ok(state: &AppState, tenant: uuid::Uuid) -> bool {
+        let mut tx = state.db.tenant_read_tx(tenant).await.unwrap();
+        let ok = state.tenant_dek(&mut tx, tenant).await.is_ok();
+        tx.commit().await.unwrap();
+        ok
+    }
+}
+
+/// Week 33: master key rotation with no downtime. A keyring with the new key active still reads data keys wrapped by
+/// the old one; `rewrap-deks` moves every tenant to the new key;
+#[tokio::test]
+async fn w33_master_key_rotation_rewraps_every_tenant() {
+    let Some(env) = Env::with_engine(true, false).await else { return };
+    let (a, b) = (env.tenant("a").await, env.tenant("b").await);
+    let dir = tempfile::tempdir().unwrap();
+    let conn = env.active_fs_connection(&a, dir.path()).await;
+    let old = KeyWrapper::Local(MasterKey::from_base64(&env.keys_b64).unwrap());
+    let new_b64 = MasterKey::generate_base64();
+    let ring = |with_old: bool| {
+        let o = with_old.then_some(env.keys_b64.as_str());
+        KeyWrapper::Keyring(tessera_core::vault::Keyring::parse(o, Some(&format!("k2={new_b64}")), Some("k2")).unwrap())
+    };
+    // Rolled out: the new key is active, the old one still unwraps.
+    let (rotating, rotating_app) = env.sibling(ring(true), ApiConfig { dev_mode: true, ..Default::default() });
+    for t in [&a, &b] {
+        assert!(Env::dek_ok(&rotating, t.id).await);
+    }
+    let health = |app: Router| {
+        let token = a.token.clone();
+        let path = format!("/v1/connections/{conn}/health");
+        async move {
+            let r = app.oneshot(Request::get(path).header("authorization", token).body(Body::empty()).unwrap()).await.unwrap();
+            r.status()
+        }
+    };
+    assert_eq!(health(rotating_app.clone()).await, StatusCode::OK);
+    // New tenants get the new key at once.
+    let c = admin::create_tenant(&env.t.owner, &ring(true), "c").await.unwrap();
+    let wrapper: String = tessera_db::sqlx::query_scalar("SELECT dek_wrapper FROM tenants WHERE id = $1").bind(c.tenant_id).fetch_one(&env.t.owner).await.unwrap();
+    assert_eq!(wrapper, "local:k2");
+
+    let report = tessera_api::rotation::rewrap_deks(&env.t.owner, &ring(true)).await.unwrap();
+    assert_eq!((report.tenants_rewrapped, report.tenants_current, report.unreadable.len()), (2, 1, 0), "{report:?}");
+    let again = tessera_api::rotation::rewrap_deks(&env.t.owner, &ring(true)).await.unwrap();
+    assert_eq!(again.tenants_rewrapped, 0, "idempotent");
+    // The old key retired: everything still reads.
+    let (retired, retired_app) = env.sibling(ring(false), ApiConfig { dev_mode: true, ..Default::default() });
+    for t in [a.id, b.id, c.tenant_id] {
+        assert!(Env::dek_ok(&retired, t).await);
+    }
+    assert_eq!(health(retired_app).await, StatusCode::OK);
+    // A process left on the old key alone reads nothing now.
+    let (stale, _) = env.sibling(old, ApiConfig { dev_mode: true, ..Default::default() });
+    assert!(!Env::dek_ok(&stale, a.id).await);
+    env.t.cleanup().await;
+}
+
+/// Week 33: a tenant's data key rotates; every sealed value is re-sealed in the same
+/// transaction, and everything keeps working with the new key.
+#[tokio::test]
+async fn w33_tenant_data_key_rotation_reseals_everything() {
+    let Some(env) = Env::with_engine(true, false).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let rx = Arc::new(Receiver::default());
+    let app = axum::Router::new().fallback(receive).with_state(rx.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook = format!("http://{}/ok", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let (_, _, ep) = env.call(Some(&t), Method::POST, "/v1/webhook-endpoints", Some(json!({"url": hook})), None).await;
+    let (_, _, rot) = env.call(Some(&t), Method::POST, &format!("/v1/webhook-endpoints/{}/rotate-secret", ep["id"].as_str().unwrap()), Some(json!({"overlap_s": 600})), None).await;
+    let (s, _, cdn) = env.call(Some(&t), Method::POST, "/v1/cdns", Some(json!({"name": "cdn-a", "base_url": "http://127.0.0.1:9"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{cdn}");
+    let (s, _, _) = env.call(Some(&t), Method::POST, "/v1/api-keys", Some(json!({"name": "ci"})), Some("idem-1")).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let mut tx = env.state.db.tenant_read_tx(t.id).await.unwrap();
+    let old_dek = env.state.tenant_dek(&mut tx, t.id).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/account/rotate-data-key", None, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["resealed"], json!({"connections": 1, "webhook_secrets": 1, "cdn_keys": 1, "idempotent_responses": 1}));
+    // The old data key opens nothing any more; the new one opens everything.
+    let mut tx = env.state.db.tenant_read_tx(t.id).await.unwrap();
+    let row = tessera_db::connections::get(&mut tx, t.id, conn.parse().unwrap()).await.unwrap().unwrap();
+    let new_dek = env.state.tenant_dek(&mut tx, t.id).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(tessera_api::verify::open_row(&row, &old_dek, false).is_err());
+    assert!(tessera_api::verify::open_row(&row, &new_dek, false).is_ok());
+    let (s, _, h) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{conn}/health"), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{h}");
+    // Webhooks still sign with both secrets of the rotation.
+    env.call(Some(&t), Method::POST, &format!("/v1/webhook-endpoints/{}/test", ep["id"].as_str().unwrap()), None, None).await;
+    tessera_api::webhooks::dispatch_once(&env.state).await.unwrap();
+    let got = rx.got.lock().unwrap().clone();
+    let (_, headers, body) = got.last().expect("delivered");
+    for secret in [ep["secret"].as_str().unwrap(), rot["secret"].as_str().unwrap()] {
+        standardwebhooks::Webhook::new(secret).unwrap().verify(body, headers).unwrap();
+    }
+    // The CDN key still signs CDN tokens; idempotent replays still answer.
+    let (s, _, c) = env.call(Some(&t), Method::GET, &format!("/v1/cdns/{}", cdn["id"].as_str().unwrap()), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    let (s, h, _) = env.call(Some(&t), Method::POST, "/v1/api-keys", Some(json!({"name": "ci"})), Some("idem-1")).await;
+    assert_eq!((s, h.get("idempotent-replayed").is_some()), (StatusCode::CREATED, true));
+    env.t.cleanup().await;
+}
+
+/// Week 33: edge HMAC key rotation. Tokens and upload URLs made under the old key
+/// keep working while it is a previous key, and stop when it is removed.
+#[tokio::test]
+async fn w33_edge_key_rotation_overlap() {
+    use tessera_tokens::{TokenError, derive};
+    let old = b"edge-key-old-0123456789abcdef0123".to_vec();
+    let new = b"edge-key-new-0123456789abcdef0123".to_vec();
+    let before = ApiConfig { edge_key: old.clone(), ..Default::default() };
+    let during = ApiConfig { edge_key: new.clone(), edge_keys_previous: vec![old.clone()], ..Default::default() };
+    let after = ApiConfig { edge_key: new.clone(), ..Default::default() };
+    let rev = uuid::Uuid::now_v7();
+    let now = 1_900_000_000;
+    let old_token = derive(&old, "pid", rev, now + 600);
+    let new_token = derive(&new, "pid", rev, now + 600);
+    assert_eq!(before.check_derived("pid", &old_token, now), Ok((rev, now + 600)));
+    assert_eq!(during.check_derived("pid", &old_token, now), Ok((rev, now + 600)));
+    assert_eq!(during.check_derived("pid", &new_token, now), Ok((rev, now + 600)));
+    assert_eq!(after.check_derived("pid", &old_token, now), Err(TokenError::BadSignature));
+    assert_eq!(after.check_derived("pid", &new_token, now), Ok((rev, now + 600)));
+    assert_eq!(during.check_derived("pid", &derive(&old, "pid", rev, now - 1), now), Err(TokenError::Expired));
+    assert_eq!(during.check_derived("other", &old_token, now), Err(TokenError::BadSignature));
+
+    // A resumable upload URL handed out before the switch.
+    let Some(env) = Env::build_config(true, Mode::None, test_media(), ApiConfig { edge_key: old.clone(), ..Default::default() }).await.map(|(e, ..)| e) else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (s, _, up) = env.call(Some(&t), Method::POST, "/v1/uploads", Some(json!({"connection_id": conn, "filename": "x.mp4", "size": 1000})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{up}");
+    let url = up["url"].as_str().unwrap().to_string();
+    let head = |app: Router| {
+        let url = url.clone();
+        async move { app.oneshot(Request::head(url).header("tus-resumable", "1.0.0").body(Body::empty()).unwrap()).await.unwrap().status() }
+    };
+    let keys = KeyWrapper::Local(MasterKey::from_base64(&env.keys_b64).unwrap());
+    let (_, during_app) = env.sibling(keys.clone(), ApiConfig { dev_mode: true, ..during });
+    let (_, after_app) = env.sibling(keys, ApiConfig { dev_mode: true, ..after });
+    assert_eq!(head(env.app.clone()).await, StatusCode::OK);
+    assert_eq!(head(during_app).await, StatusCode::OK);
+    assert_eq!(head(after_app).await, StatusCode::NOT_FOUND);
+    env.t.cleanup().await;
+}
+
+/// Week 33: webhook secret rotation. During the overlap every delivery verifies with
+/// either secret; after it, only with the new one.
+#[tokio::test]
+async fn w33_webhook_secret_rotation_overlap() {
+    let Some(env) = Env::with_engine(true, false).await else { return };
+    let t = env.tenant("a").await;
+    let rx = Arc::new(Receiver::default());
+    let app = axum::Router::new().fallback(receive).with_state(rx.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook = format!("http://{}/ok", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let (_, _, ep) = env.call(Some(&t), Method::POST, "/v1/webhook-endpoints", Some(json!({"url": hook})), None).await;
+    let id = ep["id"].as_str().unwrap().to_string();
+    let s1 = ep["secret"].as_str().unwrap().to_string();
+    let deliver = || async {
+        let (s, _, _) = env.call(Some(&t), Method::POST, &format!("/v1/webhook-endpoints/{id}/test"), None, None).await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        assert_eq!(tessera_api::webhooks::dispatch_once(&env.state).await.unwrap().delivered, 1);
+        rx.got.lock().unwrap().last().cloned().unwrap()
+    };
+    let verifies = |secret: &str, (_, h, b): &(String, axum::http::HeaderMap, bytes::Bytes)| standardwebhooks::Webhook::new(secret).unwrap().verify(b, h).is_ok();
+
+    let (s, _, r) = env.call(Some(&t), Method::POST, &format!("/v1/webhook-endpoints/{id}/rotate-secret"), Some(json!({"overlap_s": 3600})), None).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let s2 = r["secret"].as_str().unwrap().to_string();
+    assert_ne!(s1, s2);
+    assert!(r["previous_secret_expires_at"].is_string());
+    let d = deliver().await;
+    assert_eq!(d.1["webhook-signature"].to_str().unwrap().split(' ').count(), 2);
+    assert!(verifies(&s1, &d) && verifies(&s2, &d), "receivers on either secret accept it");
+    // Rotating again with no overlap ends the old secrets at once.
+    let (_, _, r) = env.call(Some(&t), Method::POST, &format!("/v1/webhook-endpoints/{id}/rotate-secret"), Some(json!({"overlap_s": 0})), None).await;
+    let s3 = r["secret"].as_str().unwrap().to_string();
+    let d = deliver().await;
+    assert!(verifies(&s3, &d));
+    assert!(!verifies(&s1, &d) && !verifies(&s2, &d), "an old secret still verifies");
+    let (s, _, v) = env.call(Some(&t), Method::POST, &format!("/v1/webhook-endpoints/{id}/rotate-secret"), Some(json!({"overlap_s": 10_000_000})), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("webhook_endpoint.invalid")));
+    env.t.cleanup().await;
+}
+
+/// A signed-up account (a user with a session) with an fs connection at `dir`.
+async fn signed_up(env: &Env, email: &str, dir: &std::path::Path) -> (Tenant, Tenant, String) {
+    let (s, _, v) = env.call(None, Method::POST, "/v1/signup", Some(json!({"email": email, "password": "correct horse battery"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id: uuid::Uuid = v["tenant_id"].as_str().unwrap().parse().unwrap();
+    let session = Tenant { token: format!("Bearer {}", v["session"]["token"].as_str().unwrap()), id };
+    let key = Tenant { token: format!("Bearer {}", v["api_key"]["secret"].as_str().unwrap()), id };
+    let conn = env.active_fs_connection(&session, dir).await;
+    (session, key, conn)
+}
+
+/// Tessera's folder for an asset, as the pipeline leaves it, plus the customer's own
+/// files (a source and an upload) that deletion must not touch.
+fn tessera_folder(dir: &std::path::Path) -> uuid::Uuid {
+    let asset = uuid::Uuid::now_v7();
+    std::fs::create_dir_all(dir.join(format!("tessera/{asset}/r1/cmaf"))).unwrap();
+    std::fs::write(dir.join(format!("tessera/{asset}/r1/tessera.json")), b"{}").unwrap();
+    std::fs::write(dir.join(format!("tessera/{asset}/r1/cmaf/seg.m4s")), b"media").unwrap();
+    std::fs::create_dir_all(dir.join("tessera/uploads/u1")).unwrap();
+    std::fs::write(dir.join("tessera/uploads/u1/keynote.mp4"), b"customer upload").unwrap();
+    std::fs::create_dir_all(dir.join("in")).unwrap();
+    std::fs::write(dir.join("in/source.mp4"), b"customer source").unwrap();
+    asset
+}
+
+async fn receipt_done(env: &Env, id: &str, token: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (s, _, v) = env.call(Some(&Tenant { token: format!("Bearer {token}"), id: Default::default() }), Method::GET, &format!("/deletion-receipts/{id}"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        if v["state"] != "running" {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "deletion did not finish: {v:#}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn step<'a>(receipt: &'a Value, name: &str) -> &'a Value {
+    receipt["steps"].as_array().unwrap().iter().find(|s| s["step"] == name).unwrap_or_else(|| panic!("no step {name}: {receipt:#}"))
+}
+
+/// Week 33 (spec: "deletion on request (D0, D2, D3, Tessera-created folders)"): two-step account deletion with a
+/// receipt that outlives the account;
+#[tokio::test]
+async fn w33_account_deletion_with_receipt() {
+    // A shield node of the region, holding slices of the account and of another one.
+    let shield = tessera_shield::Shield::new(tessera_shield::ShieldConfig::default(), Arc::new(tessera_shield::HttpOrigin::new("http://127.0.0.1:9"))).unwrap();
+    let node = tessera_shield::Node::new(shield.clone(), Arc::new(tessera_shield::Ring::single("s1", "http://127.0.0.1:1")), Some("cluster-key".into()));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shield_url = format!("http://{}", l.local_addr().unwrap());
+    let shield_app = tessera_shield::node::router(Arc::new(node));
+    tokio::spawn(async move { axum::serve(l, shield_app).await.unwrap() });
+    let mut shields = HashMap::new();
+    shields.insert("r1".to_string(), tessera_api::ShieldCluster { urls: vec![shield_url], key: Some("cluster-key".into()) });
+    let Some(env) = Env::build_config(true, Mode::None, test_media(), ApiConfig { shields, ..Default::default() }).await.map(|(e, ..)| e) else { return };
+    let rx = Arc::new(Receiver::default());
+    let app = axum::Router::new().fallback(receive).with_state(rx.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook = format!("http://{}/ok", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (session, key, conn) = signed_up(&env, "leaving@example.com", d1.path()).await;
+    let (stays, _, _) = signed_up(&env, "staying@example.com", d2.path()).await;
+    let asset = tessera_folder(d1.path());
+    tessera_db::sqlx::query("INSERT INTO assets (id, tenant_id, connection_id, source_path, storage_policy) VALUES ($1, $2, $3, 'in/source.mp4', 'eager')")
+        .bind(asset).bind(session.id).bind(conn.parse::<uuid::Uuid>().unwrap()).execute(&env.t.owner).await.unwrap();
+    tessera_db::sqlx::query("INSERT INTO qoe_beacons (tenant_id, asset_id, playback_id, session_id, event, data) VALUES ($1, $2, 'pid0000000000000', 'sess-0001', 'start', '{}')")
+        .bind(session.id).bind(asset).execute(&env.t.owner).await.unwrap();
+    let (s, _, _) = env.call(Some(&session), Method::POST, "/v1/webhook-endpoints", Some(json!({"url": hook})), None).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let put = |path: String| shield.cache.put((Arc::from(path.as_str()), 0), tessera_shield::cache::Slice { data: bytes::Bytes::from_static(b"x"), total: 1, fetched_at: Instant::now() });
+    put(format!("/t/{}/{conn}/tessera/{asset}/r1/cmaf/seg.m4s", session.id));
+    put(format!("/t/{}/other/seg.m4s", stays.id));
+
+    // Step 1 takes a user, not an API key.
+    let (s, _, v) = env.call(Some(&key), Method::POST, "/v1/account/delete", None, None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("account.session_required")));
+    let (s, _, req) = env.call(Some(&session), Method::POST, "/v1/account/delete", None, None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{req}");
+    let confirm = |code: &str, password: &str| json!({"deletion_id": req["deletion_id"], "confirmation": code, "password": password, "delete_storage_folders": true});
+    let code = req["confirmation"].as_str().unwrap();
+    // Wrong password, wrong code, another account's session: nothing happens.
+    for (who, body) in [(&session, confirm(code, "wrong password!")), (&session, confirm("nope", "correct horse battery")), (&stays, confirm(code, "correct horse battery"))] {
+        let (s, _, v) = env.call(Some(who), Method::POST, "/v1/account/delete/confirm", Some(body), None).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("account.confirmation_invalid")), "{v}");
+    }
+    let (s, _, started) = env.call(Some(&session), Method::POST, "/v1/account/delete/confirm", Some(confirm(code, "correct horse battery")), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{started}");
+    // A code works once.
+    let (s, _, _) = env.call(Some(&session), Method::POST, "/v1/account/delete/confirm", Some(confirm(code, "correct horse battery")), None).await;
+    assert!(s == StatusCode::FORBIDDEN || s == StatusCode::UNAUTHORIZED);
+
+    let r = receipt_done(&env, started["receipt_id"].as_str().unwrap(), started["receipt_token"].as_str().unwrap()).await;
+    assert_eq!(r["state"], "completed", "{r:#}");
+    assert!(r["completed_at"].is_string());
+    assert_eq!(step(&r, "webhooks_notified")["status"], "done");
+    let st = step(&r, "storage_folders");
+    assert_eq!((st["status"].as_str(), st["detail"]["connections"][0]["folders_deleted"].as_u64()), (Some("done"), Some(1)), "{st}");
+    let sh = step(&r, "shield_caches");
+    assert_eq!((sh["status"].as_str(), sh["detail"]["nodes"][0]["slices_purged"].as_u64()), (Some("done"), Some(1)), "{sh}");
+    assert_eq!(step(&r, "qoe_analytics")["status"], "done");
+    let d0 = step(&r, "d0");
+    assert_eq!(d0["status"], "done");
+    for (k, n) in [("api_keys", 1), ("sessions", 1), ("users", 1), ("connections", 1), ("assets", 1), ("webhook_endpoints", 1), ("qoe_beacons", 1)] {
+        assert_eq!(d0["detail"][k], n, "{k}: {d0}");
+    }
+    // Gone: D0, the key, the session, the Tessera folder, the D2 slices. Kept: the
+    // customer's source and upload, and the other account.
+    let left: i64 = tessera_db::sqlx::query_scalar("SELECT (SELECT count(*) FROM tenants WHERE id = $1) + (SELECT count(*) FROM connections WHERE tenant_id = $1) + (SELECT count(*) FROM api_keys WHERE tenant_id = $1) + (SELECT count(*) FROM qoe_beacons WHERE tenant_id = $1)")
+        .bind(session.id).fetch_one(&env.t.owner).await.unwrap();
+    assert_eq!(left, 0);
+    for who in [&session, &key] {
+        let (s, _, _) = env.call(Some(who), Method::GET, "/v1/me", None, None).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    assert!(!d1.path().join(format!("tessera/{asset}")).exists());
+    assert!(d1.path().join("in/source.mp4").exists() && d1.path().join("tessera/uploads/u1/keynote.mp4").exists());
+    assert_eq!(shield.cache.purge_prefix(&format!("/t/{}/", session.id)), 0);
+    assert_eq!(shield.cache.purge_prefix(&format!("/t/{}/", stays.id)), 1, "another account's slices stay");
+    let (s, _, _) = env.call(Some(&stays), Method::GET, "/v1/me", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    // The endpoint heard first; the mailer has its event.
+    let got = rx.got.lock().unwrap().clone();
+    assert!(got.iter().any(|(_, _, b)| serde_json::from_slice::<Value>(b).unwrap()["type"] == "account.deletion_started"));
+    let (email, event): (Option<String>, Option<tessera_db::sqlx::types::Json<Value>>) =
+        tessera_db::sqlx::query_as("SELECT notify_email, event FROM deletion_receipts").fetch_one(&env.t.owner).await.unwrap();
+    assert_eq!(email.as_deref(), Some("leaving@example.com"));
+    let event = event.unwrap().0;
+    assert_eq!((event["type"].as_str(), event["receipt_id"].as_str()), (Some("account.deleted"), started["receipt_id"].as_str()));
+    // The receipt needs its token.
+    let (s, _, _) = env.call(Some(&stays), Method::GET, &format!("/deletion-receipts/{}", started["receipt_id"].as_str().unwrap()), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    env.t.cleanup().await;
+}
+
+/// Week 33: by default deletion leaves the customer's storage alone, Tessera's folders
+/// included.
+#[tokio::test]
+async fn w33_account_deletion_keeps_storage_by_default() {
+    let Some(env) = Env::with_engine(true, false).await else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let (session, _, conn) = signed_up(&env, "keep@example.com", dir.path()).await;
+    let asset = tessera_folder(dir.path());
+    tessera_db::sqlx::query("INSERT INTO assets (id, tenant_id, connection_id, source_path, storage_policy) VALUES ($1, $2, $3, 'in/source.mp4', 'eager')")
+        .bind(asset).bind(session.id).bind(conn.parse::<uuid::Uuid>().unwrap()).execute(&env.t.owner).await.unwrap();
+    let (_, _, req) = env.call(Some(&session), Method::POST, "/v1/account/delete", None, None).await;
+    let (s, _, started) = env
+        .call(Some(&session), Method::POST, "/v1/account/delete/confirm", Some(json!({"deletion_id": req["deletion_id"], "confirmation": req["confirmation"], "password": "correct horse battery"})), None)
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{started}");
+    let r = receipt_done(&env, started["receipt_id"].as_str().unwrap(), started["receipt_token"].as_str().unwrap()).await;
+    assert_eq!(r["state"], "completed");
+    assert_eq!(step(&r, "storage_folders")["status"], "skipped");
+    assert!(dir.path().join(format!("tessera/{asset}/r1/tessera.json")).exists());
+    let n: i64 = tessera_db::sqlx::query_scalar("SELECT count(*) FROM tenants WHERE id = $1").bind(session.id).fetch_one(&env.t.owner).await.unwrap();
+    assert_eq!(n, 0);
+    env.t.cleanup().await;
+}
+
+/// Week 33 (spec: "QoE data keyed by pseudonymous viewer IDs"): one viewer's QoE
+/// data is deleted on request; other viewers' stays.
+#[tokio::test]
+async fn w33_viewer_qoe_deletion() {
+    let Some(ch) = test_clickhouse() else {
+        eprintln!("SKIPPED: TESSERA_CLICKHOUSE_URL not set");
+        return;
+    };
+    let analytics = Arc::new(tessera_analytics::Analytics::start(ch.clone(), Default::default()).await.unwrap());
+    let Some(env) = Env::build_config(true, Mode::None, test_media(), ApiConfig { analytics: Some(analytics.clone()), ..Default::default() }).await.map(|(e, ..)| e) else { return };
+    let t = env.tenant("qoe").await;
+    let pseudonym = |raw: &str| {
+        use sha2::Digest;
+        hex::encode(&sha2::Sha256::new().chain_update(t.id.as_bytes()).chain_update(raw.as_bytes()).finalize()[..16])
+    };
+    let asset = uuid::Uuid::now_v7();
+    for (sid, viewer) in [("s-0001-aaaa", "viewer-1"), ("s-0002-bbbb", "viewer-1"), ("s-0003-cccc", "viewer-2")] {
+        for event in ["start", "end"] {
+            analytics.beacons.push(&tessera_analytics::BeaconRow {
+                tenant_id: t.id,
+                asset_id: asset,
+                playback_id: "pid".into(),
+                session_id: sid.into(),
+                viewer_id: pseudonym(viewer),
+                event: event.into(),
+                received_at: tessera_analytics::ch_time(time::OffsetDateTime::now_utc()),
+                retention_days: 30,
+                ..Default::default()
+            });
+        }
+    }
+    analytics.flush().await.unwrap();
+    #[derive(serde::Deserialize)]
+    struct N {
+        n: u64,
+    }
+    let count = |table: &'static str, viewer: String| {
+        let ch = ch.clone();
+        async move {
+            let rows: Vec<N> = ch.query(&format!("SELECT count() AS n FROM {table} WHERE viewer_id = {{v:String}}"), &[("v", viewer)]).await.unwrap();
+            rows[0].n
+        }
+    };
+    assert_eq!(count("beacons", pseudonym("viewer-1")).await, 4);
+    let (s, _, v) = env.call(Some(&t), Method::DELETE, "/v1/analytics/viewers/viewer-1", None, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!((v["viewer_id"].as_str(), v["sessions_deleted"].as_u64()), (Some(pseudonym("viewer-1").as_str()), Some(2)));
+    for table in ["beacons", "sessions"] {
+        assert_eq!(count(table, pseudonym("viewer-1")).await, 0, "{table}");
+        assert!(count(table, pseudonym("viewer-2")).await >= 1, "{table}: other viewers stay");
+    }
+    let _ = ch.drop_database().await;
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 34 ----
+
+impl Env {
+    /// A second API on a new, empty D0 with the same master key (the KMS key outlives
+    /// D0): what an operator stands up after losing the database.
+    async fn fresh_d0(&self) -> Option<Env> {
+        let t = TestDb::create().await?;
+        let keys = KeyWrapper::Local(MasterKey::from_base64(&self.keys_b64).unwrap());
+        let deps = Arc::new(Deps {
+            db: t.db.clone(),
+            creds: keys.clone().into(),
+            probe: ProbeCommand::default(),
+            proxy: ProxyConfig::default(),
+            worker_id: "rebuilt".into(),
+            media: test_media(),
+            region: None,
+        });
+        let config = ApiConfig { dev_mode: true, verify_timeout: Duration::from_secs(300), max_concurrent_verifications: 4, ..Default::default() };
+        let state = AppState::new(t.db.clone(), keys, config, Some(Orchestrator::Inline(deps)));
+        Some(Env { edge: tessera_api::edge::router(state.clone()), app: router(state.clone()), state, t, keys_b64: self.keys_b64.clone() })
+    }
+
+    async fn patch_streaming(&self, t: &Tenant, source: &str, bucket: &str) {
+        let (s, _, c) = self.call(Some(t), Method::PATCH, &format!("/v1/connections/{source}"), Some(json!({"streaming_connection_id": bucket})), None).await;
+        assert_eq!(s, StatusCode::OK, "{c}");
+    }
+
+    async fn emulated_drive(&self, t: &Tenant, dir: &std::path::Path) -> String {
+        let mut body = fs_body("drive", dir);
+        body["emulate_drive"] = json!(true);
+        let (s, _, c) = self.call(Some(t), Method::POST, "/v1/connections", Some(body), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        let id = c["id"].as_str().unwrap().to_string();
+        assert_eq!(self.settled(t, &id).await["state"], "active");
+        id
+    }
+}
+
+/// What the API says about an asset that storage can restore (not jobs or times).
+fn asset_snapshot(v: &Value) -> Value {
+    let mut revs: Vec<Value> = v["revisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| json!({"id": r["id"], "state": r["state"], "generation": r["commit_generation"], "rungs": r["rungs_materialized"]}))
+        .collect();
+    revs.sort_by_key(|r| r["id"].as_str().unwrap().to_string());
+    json!({
+        "state": v["state"], "current": v["current_revision_id"], "path": v["path"], "policy": v["storage_policy"],
+        "rungs": v["rungs_materialized"], "pending": v["rungs_pending"], "duration_s": v["duration_s"], "revisions": revs,
+    })
+}
+
+async fn edge_status(url: &str) -> u16 {
+    reqwest::get(url).await.unwrap().status().as_u16()
+}
+
+/// Phase 3 week 34, "Restore drill: D0 deleted in staging and rebuilt from tessera.json files with every committed
+/// asset playable".
+#[tokio::test]
+async fn d0_deleted_and_rebuilt_from_storage_plays_every_asset() {
+    let _relay = AGENT_TESTS.lock().await;
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None).await else { return };
+    let (bucket, drive, nas) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    if !make_av_clip(&bucket.path().join("in/eager.mp4"), "640x360", 6).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    assert!(make_av_clip(&bucket.path().join("in/lazy.mp4"), "1280x720", 8).await);
+    assert!(make_test_clip(&bucket.path().join("in/show.mp4"), 6, 300).await);
+    assert!(make_av_clip(&drive.path().join("in/b.mp4"), "640x360", 6).await);
+    assert!(make_av_clip(&nas.path().join("media/c.mp4"), "640x360", 6).await);
+    let (relay, pin) = start_relay(&env).await;
+    let t = env.tenant("drill").await;
+    let a = env.active_fs_connection(&t, bucket.path()).await;
+    let b = env.emulated_drive(&t, drive.path()).await;
+    env.patch_streaming(&t, &b, &a).await;
+    let (c, token) = env.agent_connection(&t).await;
+    env.patch_streaming(&t, &c, &a).await;
+    let agent = start_writable_agent(&relay, &pin, &token, nas.path());
+    env.until_connection(&t, &c, "an online agent", |v| v["agent"]["online"] == true).await;
+
+    let mut ids = vec![];
+    for (conn, path, policy) in [(&a, "in/eager.mp4", "eager"), (&a, "in/lazy.mp4", "lazy"), (&a, "in/show.mp4", "eager"), (&b, "in/b.mp4", "eager"), (&c, "media/c.mp4", "eager")] {
+        let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": path, "storage_policy": policy})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{v:#}");
+        ids.push(v["id"].as_str().unwrap().to_string());
+    }
+    for id in &ids {
+        assert_eq!(env.until_state(&t, id, &["committed"], 300).await["state"], "committed");
+    }
+    // A second revision of `show`: the source changes.
+    let replacement = bucket.path().join("in/next.mp4");
+    assert!(make_test_clip(&replacement, 9, 500).await);
+    std::fs::rename(&replacement, bucket.path().join("in/show.mp4")).unwrap();
+    let (_, _, chk) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{}/check-source", ids[2]), None, None).await;
+    let second = chk["revision_id"].as_str().unwrap().to_string();
+    env.until_asset(&t, &ids[2], "its second revision", 300, |v| v["current_revision_id"] == second && v["state"] == "committed").await;
+    env.until_asset(&t, &ids[4], "its write-back", 60, written_back).await;
+
+    let mut pids = vec![];
+    for id in &ids {
+        pids.push(env.public_playback(&t, id).await);
+    }
+    let (s, _, o) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": ids[0], "policy": "public", "allowed_origins": ["https://example.com"]})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let with_origins = o["id"].as_str().unwrap().to_string();
+    let (_, _, d) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": ids[1], "policy": "public"})), None).await;
+    let disabled = d["id"].as_str().unwrap().to_string();
+    assert_eq!(env.call(Some(&t), Method::DELETE, &format!("/v1/playback-ids/{disabled}"), None, None).await.0, StatusCode::OK);
+
+    let mut before = vec![];
+    for id in &ids {
+        before.push(asset_snapshot(&env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}"), None, None).await.2));
+    }
+    let base = serve_edge(&env).await;
+    let mut played = vec![];
+    for pid in &pids {
+        let url = format!("{base}/{pid}.m3u8");
+        let u = url.clone();
+        let frames = tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap();
+        played.push((frames, play_everything(&url).await));
+    }
+    assert_eq!(played.iter().map(|p| p.0).collect::<Vec<_>>(), [150, 200, 225, 150, 150], "{played:?}");
+    let disabled_status = edge_status(&format!("{base}/{disabled}.m3u8")).await;
+    assert_ne!(disabled_status, 200);
+    let tenant = t.id;
+    let (b_files, c_files) = (walk(drive.path()).len(), walk(nas.path()).len());
+
+    // D0 is lost: the database is dropped. Storage, the master key and the
+    // customer's credentials survive.
+    agent.stop();
+    let env2 = env.fresh_d0().await.unwrap();
+    env.t.cleanup().await;
+    let started = Instant::now();
+    let keys = KeyWrapper::Local(MasterKey::from_base64(&env2.keys_b64).unwrap());
+    let k = admin::create_tenant_with_id(&env2.t.owner, &keys, tenant, "drill").await.unwrap();
+    let t2 = Tenant { token: format!("Bearer {}.{}", k.key_id, k.secret.expose()), id: tenant };
+    let a2 = env2.active_fs_connection(&t2, bucket.path()).await;
+    let b2 = env2.emulated_drive(&t2, drive.path()).await;
+    env2.patch_streaming(&t2, &b2, &a2).await;
+    let (relay2, pin2) = start_relay(&env2).await;
+    let (c2, token2) = env2.agent_connection(&t2).await;
+    env2.patch_streaming(&t2, &c2, &a2).await;
+    let agent = start_writable_agent(&relay2, &pin2, &token2, nas.path());
+    env2.until_connection(&t2, &c2, "an online agent", |v| v["agent"]["online"] == true).await;
+    let provision_s = started.elapsed().as_secs_f64();
+
+    let dry = tessera_workflow::recovery::rebuild_tenant(&env2.t.db, &keys, tenant, false).await.unwrap();
+    assert_eq!((dry.connections, dry.commits_found, dry.rebuilt, dry.assets_rebuilt), (3, 6, 6, 0), "{dry:#?}");
+    let (s, _, _) = env2.call(Some(&t2), Method::GET, &format!("/v1/assets/{}", ids[0]), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "a dry run writes nothing");
+    let r = tessera_workflow::recovery::rebuild_tenant(&env2.t.db, &keys, tenant, true).await.unwrap();
+    eprintln!("rebuild report: {}", serde_json::to_string(&r).unwrap());
+    assert_eq!((r.rebuilt, r.assets_rebuilt, r.superseded, r.torn), (6, 5, 1, 0), "{r:#?}");
+    assert_eq!((r.playback_ids, r.streaming_resident, r.streaming_absent, r.writebacks_queued, r.copies_skipped), (7, 2, 0, 1, 2), "{r:#?}");
+
+    // Every asset: the same API view, and the same playback under its old id.
+    let base2 = serve_edge(&env2).await;
+    let verify = Instant::now();
+    for (i, id) in ids.iter().enumerate() {
+        let (s, _, v) = env2.call(Some(&t2), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{v:#}");
+        assert_eq!(asset_snapshot(&v), before[i], "asset {i}");
+        let url = format!("{base2}/{}.m3u8", pids[i]);
+        let u = url.clone();
+        let frames = tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap();
+        assert_eq!((frames, play_everything(&url).await), played[i], "asset {i} plays the same");
+    }
+    let verify_s = verify.elapsed().as_secs_f64();
+    let (_, _, o) = env2.call(Some(&t2), Method::GET, &format!("/v1/playback-ids/{with_origins}"), None, None).await;
+    assert_eq!(o["allowed_origins"], json!(["https://example.com"]), "{o}");
+    assert_eq!(edge_status(&format!("{base2}/{disabled}.m3u8")).await, disabled_status, "a disabled id stays disabled");
+
+    // The Tier C folder converges without resending a file; the drive and the NAS
+    // were never written to by the rebuild.
+    let w = tessera_api::d3::run_writebacks(&env2.state).await.unwrap();
+    assert_eq!((w.done, w.files), (1, 0), "{w:?}");
+    assert!(w.files_skipped > 0);
+    assert_eq!((walk(drive.path()).len(), walk(nas.path()).len()), (b_files, c_files));
+    // A rebuilt lazy asset still builds its pending rungs (probe metadata and ladder
+    // came back from its record).
+    let (s, _, e) = env2.call(Some(&t2), Method::POST, &format!("/v1/assets/{}/rungs", ids[1]), Some(json!({"rungs": ["480p"]})), None).await;
+    assert!(s.is_success(), "{s} {e}");
+    env2.until_asset(&t2, &ids[1], "480p built", 300, |v| v["rungs_materialized"].as_array().is_some_and(|r| r.iter().any(|x| x == "480p"))).await;
+    // Rebuilding again finds everything in place.
+    let again = tessera_workflow::recovery::rebuild_tenant(&env2.t.db, &keys, tenant, true).await.unwrap();
+    assert_eq!((again.rebuilt, again.already_in_d0, again.playback_ids), (0, 6, 0), "{again:#?}");
+    eprintln!(
+        "D0 restore drill: {} assets / {} revisions / {} playback ids rebuilt; reconnect {provision_s:.2}s, dry run {:.2}s, rebuild {:.2}s, every asset played in {verify_s:.2}s ({} frames)",
+        r.assets_rebuilt, r.rebuilt, r.playback_ids, dry.elapsed_s, r.elapsed_s, played.iter().map(|p| p.0).sum::<u64>()
+    );
+    agent.stop();
+    env2.t.cleanup().await;
+}
+
+/// A reader's view of a revision folder: no record, a torn one (not committed), or a sealed record whose index
+/// matches and whose every listed object exists with its recorded size and SHA-256.
+fn reader_view(folder: &std::path::Path) -> Option<u64> {
+    let body = tessera_connector::commit::unseal(&std::fs::read(folder.join("tessera.json")).ok()?).ok()?;
+    let raw = std::fs::read(folder.join("index.json")).expect("a committed revision has its index");
+    assert_eq!(body["index"]["sha256"].as_str(), Some(tessera_packager::sha256_hex(&raw).as_str()), "index matches its record");
+    let index: tessera_packager::manifest::Index = serde_json::from_slice(&raw).unwrap();
+    for r in &index.renditions {
+        let init = std::fs::read(folder.join(&r.init.path)).unwrap_or_else(|_| panic!("{} missing", r.init.path));
+        assert_eq!(tessera_packager::sha256_hex(&init), r.init.sha256, "{}", r.init.path);
+        for seg in &r.segments {
+            let b = std::fs::read(folder.join(&seg.path)).unwrap_or_else(|_| panic!("{} missing", seg.path));
+            assert_eq!((b.len() as u64, tessera_packager::sha256_hex(&b)), (seg.size, seg.sha256.clone()), "{}", seg.path);
+        }
+    }
+    body["generation"].as_u64()
+}
+
+/// Crash and chaos: the whole job graph (probe, fast-start, ladder) is killed at random moments `kills` times and
+/// started again, as a worker pool losing processes would.
+async fn random_worker_kills(kills: usize, seconds: u32) {
+    let Some((env, mut jobs, deps)) = Env::with_queue().await else { return };
+    let t = env.tenant("chaos").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/kill.mp4"), "854x480", seconds).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/kill.mp4"})), None).await;
+    let asset = v["id"].as_str().unwrap().to_string();
+    let job = jobs.recv().await.unwrap();
+    let folder = dir.path().join("tessera").join(&asset).join(job.revision_id.to_string());
+    let seed: u64 = std::env::var("TESSERA_CHAOS_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or_else(rand::random);
+    eprintln!("chaos seed {seed} (TESSERA_CHAOS_SEED replays it)");
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(seed);
+    let (mut killed, mut runs, mut generations) = (0, 0, std::collections::BTreeSet::new());
+    let started = Instant::now();
+    loop {
+        runs += 1;
+        let run = tokio::spawn(tessera_workflow::run_inline(deps.clone(), job.clone()));
+        if killed < kills {
+            let after = rand::Rng::random_range(&mut rng, 20..1500u64);
+            tokio::time::sleep(Duration::from_millis(after)).await;
+            if !run.is_finished() {
+                run.abort();
+                killed += 1;
+            }
+        }
+        let _ = run.await;
+        generations.extend(reader_view(&folder));
+        let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{asset}"), None, None).await;
+        assert_ne!(v["state"], "failed", "a kill must never fail the revision: {v:#}");
+        // Kills land until the revision commits (afterwards a run has nothing to do).
+        if v["state"] == "committed" {
+            break;
+        }
+        assert!(runs < kills + 20, "never converged: {v:#}");
+    }
+    assert!(killed >= 1, "no kill landed before the commit");
+    assert_eq!(reader_view(&folder), Some(2));
+    assert!(tessera_workflow::recovery::in_flight(&deps.db).await.unwrap().is_empty());
+    for rung in ["240p", "360p", "480p"] {
+        let p = folder.join(format!("hls/{rung}/media.m3u8"));
+        assert_eq!(ffprobe_frames(p.to_str().unwrap()), u64::from(seconds) * 25, "{rung}");
+    }
+    eprintln!("chaos: {killed} kills over {runs} runs in {:.1}s; generations seen by readers {generations:?}", started.elapsed().as_secs_f64());
+    env.t.cleanup().await;
+}
+
+#[tokio::test]
+async fn chaos_random_worker_kills_never_expose_a_partial_revision() {
+    random_worker_kills(4, 16).await;
+}
+
+#[tokio::test]
+#[ignore = "weekly chaos run: up to 30 random kills on a 90 s source (several minutes)"]
+async fn chaos_weekly_random_worker_kills() {
+    random_worker_kills(30, 90).await;
+}
+
+/// Crash and chaos: Postgres drops the job's connections (every backend of this test's own database is terminated,
+/// several times, while the job graph runs). The steps retry, the pool reconnects, and the revision commits;
+#[tokio::test]
+async fn chaos_postgres_connection_drops_during_jobs() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("pgdrops").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/a.mp4"), "854x480", 12).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/a.mp4"})), None).await;
+    let asset = v["id"].as_str().unwrap().to_string();
+    // Only this test's database (`datname` is the throwaway one), from the
+    // cluster's admin role: the app and owner roles may not signal backends.
+    let admin_url = std::env::var("TESSERA_TEST_ADMIN_URL").unwrap_or_else(|_| tessera_db::testing::DEFAULT_ADMIN_URL.into());
+    let mut admin = <tessera_db::sqlx::PgConnection as tessera_db::sqlx::Connection>::connect(&admin_url).await.unwrap();
+    let name = env.t.name.clone();
+    let killer = tokio::spawn(async move {
+        let mut terminated = 0i64;
+        for _ in 0..6 {
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            let n: i64 = tessera_db::sqlx::query_scalar(
+                "SELECT count(*) FILTER (WHERE pg_terminate_backend(pid)) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+            )
+            .bind(&name)
+            .fetch_one(&mut admin)
+            .await
+            .unwrap();
+            terminated += n;
+        }
+        terminated
+    });
+    // The API keeps answering while its connections are cut.
+    let mut answered = 0;
+    while !killer.is_finished() {
+        let (s, _, _) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{asset}"), None, None).await;
+        answered += s.is_success() as usize;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let terminated = killer.await.unwrap();
+    assert!(terminated >= 6, "{terminated} backends terminated");
+    assert!(answered > 0);
+    let v = env.until_state(&t, &asset, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let rev = v["revisions"][0]["id"].as_str().unwrap();
+    let folder = dir.path().join("tessera").join(&asset).join(rev);
+    assert_eq!(reader_view(&folder), Some(2));
+    assert_eq!(ffprobe_frames(folder.join("hls/480p/media.m3u8").to_str().unwrap()), 300);
+    eprintln!("postgres chaos: {terminated} backends terminated mid-job; API answered {answered} times; revision committed");
+    env.t.cleanup().await;
+}
+
+/// Crash and chaos: ClickHouse is down from the start.
+#[tokio::test]
+async fn chaos_clickhouse_unavailable_keeps_the_api_healthy() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let ch = tessera_analytics::ClickHouse::new(&format!("http://127.0.0.1:{port}"), "tessera", "default", tessera_core::SecretString::new("")).unwrap();
+    let opts = tessera_analytics::SinkOptions { retry_for: Duration::from_millis(500), flush_every: Duration::from_millis(100), capacity: 100, ..Default::default() };
+    let started = Instant::now();
+    let analytics = Arc::new(tessera_analytics::Analytics::start_background(ch, opts, Duration::from_millis(200)));
+    assert!(started.elapsed() < Duration::from_secs(1), "start does not wait for ClickHouse");
+    let config = ApiConfig { analytics: Some(analytics.clone()), ..Default::default() };
+    let Some((env, _, _)) = Env::build_config(true, Mode::Inline, test_media(), config).await else { return };
+    let t = env.tenant("noclick").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/a.mp4"), "640x360", 4).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (id, _) = env.ingest(&t, &conn, "in/a.mp4").await;
+    let pid = env.public_playback(&t, &id).await;
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{pid}.m3u8");
+    let u = url.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 100, "playback never waits on analytics");
+    for i in 0..300 {
+        let r = reqwest::Client::new()
+            .post(format!("{base}/{pid}/beacon"))
+            .header("content-type", "text/plain")
+            .body(json!({"session_id": format!("sess-chaos-{i:04}"), "event": "heartbeat", "startup_ms": 500, "watch_ms": 1000, "rebuffer_count": 0, "rebuffer_ms": 0}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 204, "beacons are accepted (and queued or dropped)");
+    }
+    let asked = Instant::now();
+    let (s, _, e) = env.call(Some(&t), Method::GET, "/v1/analytics/views?group_by=asset", None, None).await;
+    assert!(s.is_server_error() && e["code"].is_string(), "{s} {e}");
+    assert!(asked.elapsed() < Duration::from_secs(10), "analytics fail fast: {:?}", asked.elapsed());
+    let (s, _, _) = env.call(Some(&t), Method::GET, "/v1/assets", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let _ = analytics.flush().await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while analytics.beacons.stats.snapshot().dropped == 0 {
+        assert!(Instant::now() < deadline, "rows were neither written nor dropped");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let snap = analytics.beacons.stats.snapshot();
+    assert!(snap.written == 0 && snap.accepted + snap.dropped >= 300, "{snap:?}");
+    eprintln!("clickhouse down: {snap:?}; analytics answered {s} in {:?}", asked.elapsed());
+    env.t.cleanup().await;
+}
+
+/// Provider fault injection (403, 429, slow reads, timeouts, truncated bodies) on the tenant's bucket. Transient
+/// faults during a job are retried within each call's bounded budget and the revision commits;
+#[tokio::test]
+async fn chaos_provider_faults_retry_and_degrade_gracefully() {
+    use tessera_connector::faults::{self, Fault};
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("faults").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/a.mp4"), "640x360", 8).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    assert!(make_av_clip(&dir.path().join("in/b.mp4"), "640x360", 4).await);
+    // Registered (empty) before the connection opens: the API keeps opened
+    // connections, and a plan applies to connections opened after it.
+    let scope = dir.path().to_string_lossy().to_string();
+    let plan = faults::register(&scope);
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    // Bursts spread over the job: each call's bounded retries absorb them.
+    plan.add(Fault::Throttled, 13, Some(6)).add(Fault::Timeout, 17, Some(5)).add(Fault::Truncated, 19, Some(5));
+    plan.add(Fault::Slow(Duration::from_millis(20)), 3, None);
+    let (id, _) = env.ingest(&t, &conn, "in/a.mp4").await;
+    let pid = env.public_playback(&t, &id).await;
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{pid}.m3u8");
+    let u = url.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 200);
+    let (playlists, objects, _) = play_everything(&url).await;
+    let transient = plan.injected();
+    eprintln!("transient faults: {transient} injected over {} provider calls; ingest committed; played {playlists} playlists, {objects} objects", plan.calls());
+    assert!(transient >= 10, "{transient}");
+
+    // A persistent 403: clean Problems, one provider call per request (no retries).
+    plan.clear();
+    plan.add(Fault::Forbidden, 1, None);
+    let (calls, injected) = (plan.calls(), plan.injected());
+    let master = http_text(&url).await;
+    let mut statuses = vec![master.0];
+    let variant = master.1.lines().find(|l| l.starts_with('/') && l.contains(".m3u8")).map(str::to_string);
+    if let Some(v) = &variant {
+        let (s, body) = http_text(&format!("{base}{v}")).await;
+        statuses.push(s);
+        if let Some(seg) = body.lines().find(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let seg_url = reqwest::Url::parse(&format!("{base}{v}")).unwrap().join(seg).unwrap();
+            let r = reqwest::get(seg_url).await.unwrap();
+            let st = r.status().as_u16();
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            statuses.push(st);
+            if st != 200 {
+                assert!(st == 502 || st == 503, "{st} {body}");
+                assert_eq!(body["code"], "connection.permission_denied", "{body}");
+            }
+        }
+    }
+    assert!(statuses.iter().all(|s| [200, 502, 503].contains(s)), "{statuses:?}");
+    assert!(plan.injected() > injected, "the fault was hit");
+    assert!(plan.calls() - calls <= statuses.len() as u64 * 2, "no retry storm: {} calls for {} requests", plan.calls() - calls, statuses.len());
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/b.mp4"})), None).await;
+    if s == StatusCode::CREATED {
+        let b = v["id"].as_str().unwrap().to_string();
+        let v = env.until_state(&t, &b, &["failed"], 120).await;
+        assert_eq!(v["state"], "failed", "{v:#}");
+        assert!(v["revisions"][0]["error"]["code"].is_string(), "{v:#}");
+        assert!(!dir.path().join("tessera").join(&b).exists() || walk(&dir.path().join("tessera").join(&b)).iter().all(|f| !f.ends_with("tessera.json")));
+    } else {
+        assert!(v["code"].is_string(), "{s} {v}");
+    }
+    eprintln!("persistent 403: edge {statuses:?}");
+
+    // Cleared: playback is whole again.
+    plan.clear();
+    let u = url.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 200);
+    faults::unregister(&scope);
+    env.t.cleanup().await;
+}
+
+/// A process that can die: a TCP front for a server in this process. `kill` closes
+/// the listener and cuts every open connection mid-stream, as a crashed node would.
+struct Killable {
+    accept: tokio::task::JoinHandle<()>,
+    conns: Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>,
+}
+
+impl Killable {
+    fn front(listener: std::net::TcpListener, backend: std::net::SocketAddr) -> Killable {
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let conns: Arc<std::sync::Mutex<tokio::task::JoinSet<()>>> = Arc::default();
+        let c = conns.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                c.lock().unwrap().spawn(async move {
+                    if let Ok(mut out) = tokio::net::TcpStream::connect(backend).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut out).await;
+                    }
+                });
+            }
+        });
+        Killable { accept, conns }
+    }
+
+    fn kill(&self) {
+        self.accept.abort();
+        self.conns.lock().unwrap().abort_all();
+    }
+}
+
+/// Crash and chaos, "shield node loss": a region's shield cluster loses a node in the middle of a playback session.
+// Several threads: the nodes, their fronts and the edge must not wait on each other
+// (a 500 ms connect timeout separates a dead node from a busy one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chaos_shield_node_loss_mid_playback() {
+    use tessera_shield::{ConnectorOrigin, Node, Peer, Ring, Shield, ShieldConfig};
+    let (mut w, config) = TwoRegions::new();
+    let Some((env, _, _)) = Env::build_config(true, Mode::None, test_media(), config).await else { return };
+    let worker = w.worker(&env, "ap-south", "chaos-as");
+    let state = AppState::new(env.t.db.clone(), env.state.keys.clone(), env.state.config.clone(), Some(Orchestrator::Inline(worker)));
+    let env = Env { app: router(state.clone()), edge: tessera_api::edge::router(state.clone()), state, ..env };
+    let t = env.tenant("shields").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/a.mp4"), "854x480", 20).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    // Every node behind a killable front at the URL the cluster knows. The fronts own
+    // the listeners, so a killed node's port really closes.
+    let mut fronts = HashMap::new();
+    let peers: HashMap<&str, Vec<(String, String)>> = ["ap-south", "us-east"].into_iter().map(|r| (r, w.peers(r))).collect();
+    for (region, id, _, l) in std::mem::take(&mut w.listeners) {
+        let origin = ConnectorOrigin::new("", env.state.keys.clone(), Duration::from_secs(5)).with_db(env.t.db.clone());
+        let shield = Shield::new(ShieldConfig { ram_bytes: 64 << 20, ..Default::default() }, Arc::new(origin)).unwrap();
+        let ring = Ring::new(id, peers[region].iter().map(|(i, u)| Peer::new(i, u)).collect());
+        let node = Arc::new(Node::new(shield, Arc::new(ring), Some(SHIELD_KEY.into())));
+        let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend = inner.local_addr().unwrap();
+        let app = tessera_shield::node::router(node);
+        tokio::spawn(async move { axum::serve(inner, app).await.unwrap() });
+        fronts.insert(id.to_string(), Killable::front(l, backend));
+    }
+    let conn = region_connection(&env, &w, &t, dir.path(), "ap-south", false).await;
+    let (asset, _) = region_ingest(&env, &t, &conn, "in/a.mp4").await;
+    let pid = env.public_playback(&t, &asset).await;
+    let base = serve_edge(&env).await;
+
+    // One session: the master, a variant, then its segments in order; a node dies
+    // a third of the way in, while a request may be in flight.
+    let http = reqwest::Client::new();
+    let (s, master) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert_eq!(s, 200, "{master}");
+    let variant = master.lines().find(|l| l.starts_with('/') && l.contains(".m3u8")).unwrap().to_string();
+    let vurl = reqwest::Url::parse(&format!("{base}{variant}")).unwrap();
+    let playlist = http.get(vurl.clone()).send().await.unwrap().text().await.unwrap();
+    let mut urls = vec![];
+    for line in playlist.lines() {
+        if let Some(u) = line.split("URI=\"").nth(1).and_then(|u| u.split('"').next()) {
+            urls.push(vurl.join(u).unwrap());
+        } else if !line.starts_with('#') && !line.trim().is_empty() {
+            urls.push(vurl.join(line.trim()).unwrap());
+        }
+    }
+    assert!(urls.len() >= 4, "{playlist}");
+    let kill_at = urls.len() / 3;
+    let mut bytes = 0;
+    for (i, u) in urls.iter().enumerate() {
+        if i == kill_at {
+            let req = tokio::spawn(http.get(u.clone()).send());
+            tokio::time::sleep(Duration::from_millis(3)).await;
+            fronts["as1"].kill();
+            let resp = req.await.unwrap().unwrap();
+            assert_eq!(resp.status(), 200, "{u} as the node died");
+            bytes += resp.bytes().await.unwrap().len();
+            continue;
+        }
+        let resp = http.get(u.clone()).send().await.unwrap();
+        let status = resp.status();
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(status, 200, "request {i} ({u}) after the node loss: {}", String::from_utf8_lossy(&body));
+        bytes += body.len();
+    }
+    // A new session decodes every frame through the surviving node.
+    let url = format!("{base}/{pid}.m3u8");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 500);
+    eprintln!("shield node loss: {} requests ({bytes} B) in one session, node as1 killed at request {kill_at}; none failed", urls.len());
+    for f in fronts.values() {
+        f.kill();
+    }
+    env.t.cleanup().await;
+}
+
+/// A UDP path between the agent and the relay that the test can break: `epoch` bumps make the path every existing
+/// socket uses vanish (a laptop moving to another network: its old address is gone, a new socket gets through);
+struct UdpPath {
+    front: std::net::SocketAddr,
+    down: Arc<std::sync::atomic::AtomicBool>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+}
+
+async fn udp_path(relay: std::net::SocketAddr) -> UdpPath {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tokio::net::UdpSocket;
+    let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr = front.local_addr().unwrap();
+    let path = UdpPath { front: addr, down: Arc::default(), epoch: Arc::default() };
+    let (down, epoch) = (path.down.clone(), path.epoch.clone());
+    tokio::spawn(async move {
+        let mut flows: HashMap<std::net::SocketAddr, (Arc<UdpSocket>, u64)> = HashMap::new();
+        let mut buf = vec![0u8; 65536];
+        while let Ok((n, client)) = front.recv_from(&mut buf).await {
+            let now = epoch.load(SeqCst);
+            if down.load(SeqCst) {
+                continue;
+            }
+            let back = match flows.get(&client) {
+                Some((s, e)) if *e == now => s.clone(),
+                Some(_) => continue,
+                None => {
+                    let s = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                    s.connect(relay).await.unwrap();
+                    flows.insert(client, (s.clone(), now));
+                    let (s2, f2, d2, e2) = (s.clone(), front.clone(), down.clone(), epoch.clone());
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 65536];
+                        while let Ok(n) = s2.recv(&mut buf).await {
+                            if !d2.load(SeqCst) && e2.load(SeqCst) == now {
+                                let _ = f2.send_to(&buf[..n], client).await;
+                            }
+                        }
+                    });
+                    s
+                }
+            };
+            let _ = back.send(&buf[..n]).await;
+        }
+    });
+    path
+}
+
+/// The agent's process on its own thread and runtime, like the customer's laptop.
+struct Laptop {
+    handle: tokio::runtime::Handle,
+}
+
+impl Laptop {
+    fn start(agent: Arc<tessera_agent::Agent>) -> Laptop {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            tx.send(rt.handle().clone()).unwrap();
+            rt.block_on(agent.run());
+        });
+        Laptop { handle: rx.recv().unwrap() }
+    }
+
+    /// The lid closes for `d`: every task of the process (timers, sockets, transfers)
+    /// stops, and on waking the clock has jumped by `d`.
+    fn sleep(&self, d: Duration) {
+        self.handle.spawn(async move { std::thread::sleep(d) });
+    }
+}
+
+/// Phase 3 week 34 acceptance, "Agent: survives laptop sleep, network change and a 24 h offline period without manual
+/// repair".
+#[tokio::test]
+async fn agent_survives_sleep_network_change_and_a_day_offline() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _relay = AGENT_TESTS.lock().await;
+    let d3_dir = tempfile::tempdir().unwrap();
+    let Some((env, _, _)) = Env::build_full(true, Mode::Inline, test_media(), None).await else { return };
+    let nas = tempfile::tempdir().unwrap();
+    for f in ["a", "b", "c", "d"] {
+        if !make_av_clip(&nas.path().join(format!("media/{f}.mp4")), "640x360", 4).await {
+            eprintln!("SKIPPED: ffmpeg not available");
+            return;
+        }
+    }
+    tessera_connector::agent::set_offline_wait(Duration::from_secs(1));
+    let (relay, pin) = start_relay(&env).await;
+    let t = env.tenant("laptop").await;
+    let (conn, token) = env.agent_connection(&t).await;
+    env.stream_from(&t, &conn, d3_dir.path()).await;
+    let path = udp_path(relay.quic_addr()).await;
+    let agent = {
+        use tessera_agent::tls::{Trust, client_config};
+        std::fs::create_dir_all(nas.path().join("tessera")).unwrap();
+        let root = |name: &str, read_only| tessera_agent::RootConfig { name: name.into(), path: nas.path().join(name), read_only };
+        let roots = tessera_agent::Roots::new(&[root("media", true), root("tessera", false)]).unwrap();
+        let mut o = tessera_agent::AgentOptions::new(
+            path.front.to_string(),
+            "localhost".into(),
+            tessera_core::SecretString::new(&token),
+            client_config(&Trust::Pin(pin.clone())).unwrap(),
+            roots,
+        );
+        (o.backoff_min, o.backoff_max) = (Duration::from_millis(50), Duration::from_millis(500));
+        (o.keep_alive, o.idle_timeout) = (Duration::from_millis(500), Duration::from_secs(3));
+        tessera_agent::Agent::new(o).unwrap()
+    };
+    let laptop = Laptop::start(agent.clone());
+    let online = |v: &Value| v["agent"]["online"] == true;
+    env.until_connection(&t, &conn, "an online agent", online).await;
+    let (a, _) = env.ingest(&t, &conn, "media/a.mp4").await;
+    env.until_asset(&t, &a, "its write-back", 60, written_back).await;
+    let post = async |p: &str| {
+        let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": p})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{v:#}");
+        v["id"].as_str().unwrap().to_string()
+    };
+    let done = |v: &Value| v["state"] == "committed" && written_back(v);
+
+    // 1. Laptop sleep.
+    let s0 = agent.sessions();
+    let slept = Instant::now();
+    laptop.sleep(Duration::from_secs(8));
+    env.until_connection(&t, &conn, "an offline agent (asleep)", |v| v["agent"]["online"] == false).await;
+    let b = post("media/b.mp4").await;
+    env.until_asset(&t, &b, "a pause", 20, |v| v["paused"]["code"] == "agent.offline").await;
+    env.until_connection(&t, &conn, "the agent back after waking", online).await;
+    let woke = slept.elapsed().as_secs_f64();
+    assert!(agent.sessions() > s0, "it redialed by itself");
+    env.until_asset(&t, &b, "its commit and write-back", 180, done).await;
+
+    // 2. Network change.
+    let (s1, old_port) = (agent.sessions(), agent.sockets().last().unwrap().local.port());
+    let changed = Instant::now();
+    path.epoch.fetch_add(1, SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(agent.sessions() > s1 && agent.connected()) {
+        assert!(Instant::now() < deadline, "no new tunnel after the network change: {:?}", agent.last_error());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let moved = changed.elapsed().as_secs_f64();
+    assert_ne!(agent.sockets().last().unwrap().local.port(), old_port, "a new socket on the new network");
+    let (c, _) = env.ingest(&t, &conn, "media/c.mp4").await;
+    env.until_asset(&t, &c, "its write-back", 60, written_back).await;
+
+    // 3. A day offline.
+    path.down.store(true, SeqCst);
+    env.until_connection(&t, &conn, "an offline agent (no network)", |v| v["agent"]["online"] == false).await;
+    let d = post("media/d.mp4").await;
+    env.until_asset(&t, &d, "a pause", 20, |v| v["paused"]["code"] == "agent.offline").await;
+    let (s, _, w) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{a}/writeback"), None, None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{w:#}");
+    let dials = agent.sockets().len();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let dials = agent.sockets().len() - dials;
+    assert!((1..=25).contains(&dials), "{dials} dials in 4 s: bounded by the backoff");
+    env.sql("UPDATE agents SET last_seen = last_seen - interval '24 hours'").await;
+    env.sql("UPDATE revisions SET paused = jsonb_set(paused, '{since}', to_jsonb((paused->>'since')::timestamptz - interval '24 hours')) WHERE paused IS NOT NULL").await;
+    env.sql("UPDATE writebacks SET created_at = created_at - interval '24 hours', updated_at = updated_at - interval '24 hours'").await;
+    let r = tessera_api::janitor::run_once(&env.state).await.unwrap();
+    assert_eq!((r.agents_flagged_offline, r.errors), (1, 0), "{r:?}");
+    let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{d}"), None, None).await;
+    assert!(v["state"] != "failed" && v["paused"]["code"] == "agent.offline", "a day later it still waits: {v:#}");
+    assert!(tessera_workflow::steps::MAX_PAUSE >= Duration::from_secs(25 * 3600), "a 24 h outage fits in a pause");
+
+    // Back: no manual repair.
+    let back = Instant::now();
+    path.down.store(false, SeqCst);
+    env.until_connection(&t, &conn, "the agent back online", online).await;
+    let reconnect = back.elapsed().as_secs_f64();
+    env.until_asset(&t, &d, "its commit and write-back", 180, done).await;
+    // The janitor's next write-back pass.
+    env.sql("UPDATE writebacks SET next_attempt_at = now()").await;
+    tessera_api::d3::run_writebacks(&env.state).await.unwrap();
+    env.until_asset(&t, &a, "its queued write-back", 30, written_back).await;
+    assert_eq!(tessera_api::janitor::run_once(&env.state).await.unwrap().agents_back_online, 1);
+    let (_, _, h) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{conn}/health"), None, None).await;
+    // Healthy again; the outage shows only as resolved history (week 35).
+    assert!(h["outage"].is_null() && h["last_error"].is_null(), "{h:#}");
+    assert!(h["recent_outages"].as_array().unwrap().iter().all(|o| !o["resolved_at"].is_null()), "{h:#}");
+    for id in [&a, &b, &c, &d] {
+        let pid = env.public_playback(&t, id).await;
+        let url = format!("{}/{pid}.m3u8", serve_edge(&env).await);
+        assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 100);
+    }
+    eprintln!(
+        "agent: woke and reconnected {woke:.1}s after an 8 s sleep; new tunnel {moved:.1}s after the network change; {dials} dials in 4 s offline; back {reconnect:.1}s after the network returned; {} sessions in all",
+        agent.sessions()
+    );
+    agent.stop();
+    drop(laptop);
+    tessera_connector::agent::set_offline_wait(tessera_connector::agent::OFFLINE_WAIT);
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 35 ---- SLO dashboards, on-call, runbooks, status page (done when "Every alert links to a
+// runbook").
+
+fn deploy_file(rel: &str) -> String {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy").join(rel);
+    std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+fn yaml(rel: &str) -> serde_yaml::Value {
+    serde_yaml::from_str(&deploy_file(rel)).unwrap_or_else(|e| panic!("{rel} is not valid YAML: {e}"))
+}
+
+/// Every rule of a Prometheus rules file.
+fn rules_of(rel: &str) -> Vec<serde_yaml::Value> {
+    let doc = yaml(rel);
+    let groups = doc["groups"].as_sequence().unwrap_or_else(|| panic!("{rel}: no groups"));
+    assert!(!groups.is_empty(), "{rel}: no groups");
+    groups.iter().flat_map(|g| g["rules"].as_sequence().cloned().unwrap_or_default()).collect()
+}
+
+fn ystr<'a>(v: &'a serde_yaml::Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(|x| x.as_str())
+}
+
+const RUNBOOK_PREFIX: &str = "{{ $externalLabels.tessera_url }}/docs/runbooks/";
+
+/// Week 35's done-when: every alert links to a runbook, and the runbook ships in the
+/// API (`/docs/runbooks/<id>`).
+#[test]
+fn every_alert_links_to_a_runbook() {
+    let alerts = rules_of("grafana/rules/tessera-alerts.yml");
+    assert!(alerts.len() >= 30, "{} alerts", alerts.len());
+    let mut names = std::collections::HashSet::new();
+    let mut slos = std::collections::HashSet::new();
+    for a in &alerts {
+        let name = ystr(a, "alert").expect("an alert rule without `alert`");
+        assert!(names.insert(name.to_string()), "{name} twice");
+        assert!(ystr(a, "expr").is_some_and(|e| !e.trim().is_empty()), "{name}: expr");
+        assert!(ystr(a, "for").is_some(), "{name}: for");
+        let labels = &a["labels"];
+        let severity = ystr(labels, "severity").unwrap_or_else(|| panic!("{name}: severity"));
+        assert!(["page", "ticket"].contains(&severity), "{name}: severity {severity}");
+        assert!(ystr(labels, "service").is_some(), "{name}: service");
+        if ystr(labels, "source") == Some("customer_origin") {
+            assert_eq!(severity, "ticket", "{name}: a customer's storage never pages Tessera's on-call");
+        }
+        if let Some(slo) = ystr(labels, "slo") {
+            slos.insert(slo.to_string());
+        }
+        let ann = &a["annotations"];
+        assert!(ystr(ann, "summary").is_some_and(|s| !s.is_empty()), "{name}: summary");
+        let url = ystr(ann, "runbook_url").unwrap_or_else(|| panic!("{name}: no runbook_url"));
+        let id = url.strip_prefix(RUNBOOK_PREFIX).unwrap_or_else(|| panic!("{name}: runbook_url {url} must start with {RUNBOOK_PREFIX}"));
+        let rb = tessera_api::runbooks::get(id).unwrap_or_else(|| panic!("{name}: runbook {id:?} is not served at /docs/runbooks"));
+        assert!(tessera_api::runbooks::alerts_for(rb.id).iter().any(|(a, s)| a == name && s == severity), "{name} not listed on {id}");
+    }
+    assert_eq!(slos.len(), 6, "{slos:?}");
+    for slo in &slos {
+        for w in ["fast", "slow"] {
+            assert!(
+                alerts.iter().any(|a| ystr(&a["labels"], "slo") == Some(slo) && ystr(&a["labels"], "window") == Some(w)),
+                "{slo}: no {w} burn alert"
+            );
+        }
+    }
+    assert_eq!(tessera_api::runbooks::ALERT_RULES, deploy_file("grafana/rules/tessera-alerts.yml"));
+    let prom = yaml("grafana/prometheus.yml");
+    assert!(ystr(&prom["global"]["external_labels"], "tessera_url").is_some_and(|u| u.starts_with("https://")));
+    let files: Vec<&str> = prom["rule_files"].as_sequence().unwrap().iter().filter_map(|f| f.as_str()).collect();
+    assert_eq!(files, ["rules/tessera-slo.yml", "rules/tessera-alerts.yml"]);
+    for job in ["tessera-api", "tessera-worker", "tessera-shield"] {
+        assert!(
+            prom["scrape_configs"].as_sequence().unwrap().iter().any(|s| ystr(s, "job_name") == Some(job) && ystr(s, "metrics_path") == Some("/_metrics")),
+            "scrape job {job}"
+        );
+    }
+}
+
+/// Identifiers that name series in a PromQL expression: `tessera_*`, `slo:*`, `up`
+/// (outside string literals).
+fn promql_names(expr: &str) -> Vec<String> {
+    let mut out = vec![];
+    let (mut in_str, mut cur) = (false, String::new());
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if cur.starts_with("tessera_") || cur.starts_with("slo:") || cur == "up" {
+            out.push(cur.clone());
+        }
+        cur.clear();
+    };
+    let mut prev = ' ';
+    for c in expr.chars() {
+        if c == '"' {
+            in_str = !in_str;
+            flush(&mut cur, &mut out);
+        } else if !in_str && (c.is_ascii_alphanumeric() || c == '_' || c == ':') && !(cur.is_empty() && (c.is_ascii_digit() || prev == '$' || prev == '.')) {
+            cur.push(c);
+        } else {
+            flush(&mut cur, &mut out);
+        }
+        prev = c;
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// `name{label op "value", ...}` selectors of `tessera_` series in an expression.
+fn selectors(expr: &str) -> Vec<(String, Vec<(String, String)>)> {
+    let mut out = vec![];
+    let mut rest = expr;
+    while let Some(i) = rest.find("tessera_") {
+        let tail = &rest[i..];
+        // A label value ("tessera_error") or part of a longer identifier.
+        if rest[..i].ends_with(|c: char| c == '"' || c.is_ascii_alphanumeric() || c == '_') {
+            rest = &tail["tessera_".len()..];
+            continue;
+        }
+        let end = tail.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(tail.len());
+        let name = tail[..end].to_string();
+        let mut matchers = vec![];
+        if tail[end..].starts_with('{') {
+            let close = tail[end..].find('}').unwrap();
+            for m in tail[end + 1..end + close].split(',').map(str::trim).filter(|m| !m.is_empty()) {
+                let op = m.find(['=', '!']).unwrap();
+                let value = m[op..].trim_start_matches(['=', '!', '~']).trim().trim_matches('"').to_string();
+                matchers.push((m[..op].trim().to_string(), value));
+            }
+        }
+        out.push((name, matchers));
+        rest = &tail[end..];
+    }
+    out
+}
+
+/// The shield's exported names, from a node's own `/_metrics`.
+async fn shield_metric_names() -> std::collections::HashSet<String> {
+    use tessera_shield::{ConnectorOrigin, Node, NodeRequest, Ring, Shield, ShieldConfig};
+    let keys = KeyWrapper::Local(MasterKey::from_base64(&MasterKey::generate_base64()).unwrap());
+    let origin = ConnectorOrigin::new("", keys, Duration::from_secs(1));
+    let node = Node::new(Shield::new(ShieldConfig::default(), Arc::new(origin)).unwrap(), Arc::new(Ring::single("s1", "http://127.0.0.1:1")), None);
+    let r = node
+        .handle(NodeRequest { method: "GET", path: "/_metrics", range: None, auth: None, forwarded_by: None, prefetch: false, cat: vec![], traceparent: None })
+        .await;
+    String::from_utf8(r.body.to_vec())
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("# TYPE "))
+        .map(|l| l.split(' ').nth(2).unwrap().to_string())
+        .collect()
+}
+
+/// Every series a rule or dashboard queries is one the code exports (API, workers: `tessera_metrics`; shield: its
+/// node) or a recording rule;
+#[tokio::test]
+async fn promql_in_rules_and_dashboards_matches_exported_metrics() {
+    let shield = shield_metric_names().await;
+    assert!(shield.contains("tessera_shield_failed_requests_total"), "{shield:?}");
+    let exported: std::collections::HashSet<String> = tessera_metrics::exported_names().into_iter().collect();
+    let recording = rules_of("grafana/rules/tessera-slo.yml");
+    let recorded: std::collections::HashSet<String> = recording.iter().filter_map(|r| ystr(r, "record").map(str::to_string)).collect();
+    assert!(recorded.contains("slo:error_budget_remaining:ratio_rate30d"));
+    for slo in ["availability", "segment_delivery", "fast_start", "full_ladder", "video_startup", "webhook_delivery"] {
+        for w in ["5m", "30m", "1h", "2h", "6h", "1d", "3d", "30d"] {
+            assert!(recorded.contains(&format!("slo:{slo}:error_ratio_rate{w}")), "{slo} {w}");
+        }
+    }
+    let mut exprs: Vec<(String, String)> = recording.iter().map(|r| (format!("record {}", ystr(r, "record").unwrap()), ystr(r, "expr").unwrap().to_string())).collect();
+    exprs.extend(rules_of("grafana/rules/tessera-alerts.yml").iter().map(|r| (format!("alert {}", ystr(r, "alert").unwrap()), ystr(r, "expr").unwrap().to_string())));
+    let mut uids = std::collections::HashSet::new();
+    for d in ["tessera-slo", "tessera-api", "tessera-jobs", "tessera-connectors", "tessera-webhooks", "tessera-shield"] {
+        let doc: Value = serde_json::from_str(&deploy_file(&format!("grafana/{d}.json"))).unwrap_or_else(|e| panic!("{d}.json: {e}"));
+        assert!(uids.insert(doc["uid"].as_str().unwrap().to_string()), "{d}: uid twice");
+        assert_eq!(doc["uid"], d);
+        let mut ids = std::collections::HashSet::new();
+        for p in doc["panels"].as_array().unwrap() {
+            assert!(ids.insert(p["id"].as_u64().unwrap()), "{d}: panel id twice");
+            for t in p["targets"].as_array().into_iter().flatten() {
+                let e = t["expr"].as_str().unwrap_or_else(|| panic!("{d}: {} without expr", p["title"]));
+                exprs.push((format!("{d}: {}", p["title"]), e.to_string()));
+            }
+        }
+        for v in doc["templating"]["list"].as_array().unwrap() {
+            if let Some(q) = v["definition"].as_str() {
+                exprs.push((format!("{d}: variable {}", v["name"]), q.to_string()));
+            }
+        }
+    }
+    let mut checked = 0;
+    for (what, e) in &exprs {
+        let names = promql_names(e);
+        assert!(!names.is_empty() || e.trim_start().starts_with("vector("), "{what}: queries nothing: {e}");
+        for n in names {
+            let known = exported.contains(&n) || shield.contains(&n) || recorded.contains(&n) || n == "up";
+            assert!(known, "{what}: {n} is neither exported nor recorded");
+            checked += 1;
+        }
+        for (name, matchers) in selectors(e) {
+            if name.starts_with("tessera_shield_") {
+                for (l, _) in &matchers {
+                    assert!(["node", "cause", "peer"].contains(&l.as_str()), "{what}: {name} has no label {l}");
+                }
+                continue;
+            }
+            let f = tessera_metrics::family(&name).unwrap_or_else(|| panic!("{what}: no family {name}"));
+            for (l, v) in &matchers {
+                if l == "le" {
+                    assert!(name.ends_with("_bucket"), "{what}: le on {name}");
+                    let le: f64 = v.parse().unwrap();
+                    assert!(f.buckets.contains(&le), "{what}: {name} has no bucket le={v} (buckets {:?})", f.buckets);
+                } else {
+                    assert!(f.labels.contains(&l.as_str()), "{what}: {name} has no label {l} ({:?})", f.labels);
+                }
+            }
+        }
+    }
+    eprintln!("{} expressions, {checked} series references checked", exprs.len());
+}
+
+/// On-call: Alertmanager routes pages and tickets to the receivers the rotation names, holds tickets in quiet hours,
+/// never pages for a customer's storage, and the rotation always has a distinct primary and secondary.
+#[test]
+fn alertmanager_routing_and_oncall_rotation() {
+    let am = yaml("alertmanager/alertmanager.yml");
+    let oncall = yaml("alertmanager/oncall.yml");
+    let receivers: std::collections::HashSet<&str> = am["receivers"].as_sequence().unwrap().iter().filter_map(|r| ystr(r, "name")).collect();
+    let intervals: std::collections::HashSet<&str> = am["time_intervals"].as_sequence().unwrap().iter().filter_map(|r| ystr(r, "name")).collect();
+    assert!(receivers.contains(ystr(&am["route"], "receiver").unwrap()), "default receiver");
+    let routes = am["route"]["routes"].as_sequence().unwrap();
+    let route_for = |m: &str| {
+        routes
+            .iter()
+            .find(|r| r["matchers"].as_sequence().unwrap().iter().any(|x| x.as_str() == Some(m)))
+            .unwrap_or_else(|| panic!("no route for {m}"))
+    };
+    for r in routes {
+        assert!(receivers.contains(ystr(r, "receiver").unwrap()), "route to an unknown receiver: {r:?}");
+        for m in r["mute_time_intervals"].as_sequence().into_iter().flatten() {
+            assert!(intervals.contains(m.as_str().unwrap()), "unknown time interval {m:?}");
+        }
+    }
+    let routing = &oncall["routing"];
+    let (page, ticket, customer, quiet) = (
+        ystr(routing, "page").unwrap(),
+        ystr(routing, "ticket").unwrap(),
+        ystr(routing, "customer_origin").unwrap(),
+        ystr(routing, "quiet_hours").unwrap(),
+    );
+    assert!(intervals.contains(quiet));
+    let p = route_for("severity=\"page\"");
+    assert_eq!(ystr(p, "receiver"), Some(page));
+    assert!(p.get("mute_time_intervals").is_none(), "pages are never held");
+    let t = route_for("severity=\"ticket\"");
+    assert_eq!(ystr(t, "receiver"), Some(ticket));
+    assert!(t["mute_time_intervals"].as_sequence().unwrap().iter().any(|m| m.as_str() == Some(quiet)));
+    let c = route_for("source=\"customer_origin\"");
+    assert_eq!(ystr(c, "receiver"), Some(customer));
+    let pos = |r: &serde_yaml::Value| routes.iter().position(|x| x == r).unwrap();
+    assert!(pos(c) < pos(t), "customer-origin alerts are matched before tickets");
+    let pager = am["receivers"].as_sequence().unwrap().iter().find(|r| ystr(r, "name") == Some(page)).unwrap();
+    let pager = serde_yaml::to_string(pager).unwrap();
+    assert!(pager.contains("runbook_url") && pager.contains("routing_key_file"), "runbook passed on, secrets from files");
+    for a in rules_of("grafana/rules/tessera-alerts.yml") {
+        route_for(&format!("severity=\"{}\"", ystr(&a["labels"], "severity").unwrap()));
+    }
+    for i in am["inhibit_rules"].as_sequence().unwrap() {
+        assert!(!i["source_matchers"].as_sequence().unwrap().is_empty() && !i["target_matchers"].as_sequence().unwrap().is_empty());
+    }
+    let s = &oncall["schedule"];
+    assert_eq!(ystr(s, "rotation"), Some("weekly"));
+    let members: Vec<&str> = s["members"].as_sequence().unwrap().iter().map(|m| ystr(m, "id").unwrap()).collect();
+    assert!(members.len() >= 2);
+    assert_eq!(members.iter().collect::<std::collections::HashSet<_>>().len(), members.len());
+    for week in 0..104 {
+        assert_ne!(members[week % members.len()], members[(week + 1) % members.len()]);
+    }
+    let steps: Vec<u64> = oncall["escalation"].as_sequence().unwrap().iter().map(|e| e["after_minutes"].as_u64().unwrap()).collect();
+    assert!(steps.windows(2).all(|w| w[0] < w[1]) && steps[0] == 0, "{steps:?}");
+    assert!(tessera_api::runbooks::get("incident-process").is_some());
+}
+
+async fn w35_get(app: &Router, p: String, auth: Option<&str>) -> (StatusCode, String) {
+    let mut req = Request::get(p);
+    if let Some(a) = auth {
+        req = req.header("authorization", a);
+    }
+    let r = app.clone().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+    let s = r.status();
+    (s, String::from_utf8(to_bytes(r.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap())
+}
+
+/// `/_metrics`: bearer key, off without one outside development; requests counted by
+/// route class and outcome; no tenant in any label.
+#[tokio::test]
+async fn metrics_endpoint_requires_its_key_and_counts_requests() {
+    let base = ApiConfig { metrics_key: Some(tessera_core::SecretString::new("m-key")), ..Default::default() };
+    let Some((env, _, _)) = Env::build_config(true, Mode::None, test_media(), base).await else { return };
+    let t = env.tenant("a").await;
+    let ok = || tessera_metrics::sum(&tessera_metrics::catalog::HTTP_REQUESTS, |l| l == ["api", "ok"]);
+    let before = ok();
+    let (s, _, _) = env.call(Some(&t), Method::GET, "/v1/connections", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(ok() > before);
+    assert_eq!(w35_get(&env.app, "/_metrics".into(), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(w35_get(&env.app, "/_metrics".into(), Some("Bearer wrong")).await.0, StatusCode::UNAUTHORIZED);
+    let (s, text) = w35_get(&env.app, "/_metrics".into(), Some("Bearer m-key")).await;
+    assert_eq!(s, StatusCode::OK);
+    for name in ["tessera_http_requests_total{class=\"api\",outcome=\"ok\"}", "# TYPE tessera_fast_start_ratio histogram", "tessera_build_info{service=\"api\""] {
+        assert!(text.contains(name), "{name} missing");
+    }
+    assert!(!text.contains(&t.id.to_string()));
+    let prod = AppState::new(env.t.db.clone(), env.state.keys.clone(), ApiConfig::default(), None);
+    assert_eq!(w35_get(&router(prod), "/_metrics".into(), None).await.0, StatusCode::NOT_FOUND);
+    env.t.cleanup().await;
+}
+
+/// Runbook pages ship with the API.
+#[tokio::test]
+async fn runbook_pages_are_served() {
+    let Some(env) = Env::with_engine(true, false).await else { return };
+    let (s, index) = w35_get(&env.app, "/docs/runbooks".into(), None).await;
+    assert_eq!(s, StatusCode::OK);
+    for r in tessera_api::runbooks::RUNBOOKS {
+        assert!(index.contains(&format!("/docs/runbooks/{}", r.id)), "{} not indexed", r.id);
+        let (s, page) = w35_get(&env.app, format!("/docs/runbooks/{}", r.id), None).await;
+        assert_eq!(s, StatusCode::OK, "{}", r.id);
+        assert!(page.contains("<html lang=\"en\"") && page.contains("<h2>Act</h2>"), "{}", r.id);
+    }
+    let (_, db) = w35_get(&env.app, "/docs/runbooks/db-down".into(), None).await;
+    assert!(db.contains("TesseraDatabaseDown") && db.contains("<h2>Alerts</h2>"));
+    assert_eq!(w35_get(&env.app, "/docs/runbooks/no-such-thing".into(), None).await.0, StatusCode::NOT_FOUND);
+    let (s, j) = w35_get(&env.app, "/docs/runbooks.json".into(), None).await;
+    let j: Value = serde_json::from_str(&j).unwrap();
+    assert_eq!((s, j["data"].as_array().unwrap().len()), (StatusCode::OK, tessera_api::runbooks::RUNBOOKS.len()));
+    env.t.cleanup().await;
+}
+
+async fn w35_ops(app: &Router, method: Method, path: String, body: Value, key: Option<&str>) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json");
+    if let Some(k) = key {
+        req = req.header("authorization", format!("Bearer {k}"));
+    }
+    let r = app.clone().oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+    let s = r.status();
+    (s, serde_json::from_slice::<Value>(&to_bytes(r.into_body(), usize::MAX).await.unwrap()).unwrap_or(Value::Null))
+}
+
+/// The status page: 30-day uptime from stored samples, Tessera's incidents (operator
+/// routes), SLO compliance over 30 days, and customer-origin outages as counts only.
+#[tokio::test]
+async fn status_page_uptime_incidents_slos_and_customer_storage() {
+    let base = ApiConfig { ops_key: Some(tessera_core::SecretString::new("ops-key")), ..Default::default() };
+    let Some((env, _, _)) = Env::build_config(true, Mode::Inline, test_media(), base).await else { return };
+    let t = env.tenant("a").await;
+    let comps = tessera_api::status::sample_once(&env.state).await.unwrap();
+    assert_eq!(comps.len(), 5);
+    tessera_db::sqlx::query(
+        "INSERT INTO status_samples (sampled_at, node, component, status)
+         SELECT now() - interval '2 days' + make_interval(mins => g), 'n1', 'database', CASE WHEN g < 30 THEN 'outage' ELSE 'operational' END
+           FROM generate_series(0, 119) g",
+    )
+    .execute(&env.t.owner)
+    .await
+    .unwrap();
+    // 2 Tessera failures in 1,000 requests misses 99.95%.
+    tessera_db::sqlx::query("INSERT INTO slo_samples (sampled_at, node, sli, good, total) VALUES (now() - interval '1 day', 'n1', 'availability', 998, 1000)")
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let status = || async { serde_json::from_str::<Value>(&w35_get(&env.app, "/status.json".into(), None).await.1).unwrap() };
+    let s = status().await;
+    assert_eq!(s["status"], "operational", "{s:#}");
+    let db = s["components"].as_array().unwrap().iter().find(|c| c["name"] == "database").unwrap();
+    let uptime = db["uptime_30d"].as_f64().unwrap();
+    assert!(uptime < 0.9 && uptime > 0.7, "30 of 121 samples in outage: {uptime}");
+    assert!(db["days"].as_array().unwrap().iter().any(|d| d["status"] == "outage"), "{db:#}");
+    let slos = s["slo"]["objectives"].as_array().unwrap();
+    let ids: Vec<&str> = slos.iter().map(|o| o["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["availability", "segment_delivery", "fast_start", "full_ladder", "video_startup", "webhook_delivery"]);
+    let avail = &slos[0];
+    // (Plus whatever this process counted before the first sample.)
+    assert!(avail["met"] == false && avail["total"].as_f64().unwrap() >= 1000.0, "{avail:#}");
+    assert!(avail["error_budget_remaining"].as_f64().unwrap() < 0.0);
+    assert_eq!(s["slo"]["all_met"], false);
+    for o in slos {
+        let rb = o["runbook"].as_str().unwrap();
+        assert!(tessera_api::runbooks::get(rb.strip_prefix("/docs/runbooks/").unwrap()).is_some(), "{rb}");
+    }
+
+    // Incidents: operators only.
+    let app = &env.app;
+    let new = json!({"title": "Slow <b>manifests</b>", "impact": "major", "components": ["api"], "message": "Investigating elevated manifest latency."});
+    assert_eq!(w35_ops(app, Method::POST, "/ops/incidents".into(), new.clone(), None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(w35_ops(app, Method::POST, "/ops/incidents".into(), new.clone(), Some("wrong")).await.0, StatusCode::UNAUTHORIZED);
+    let (st, v) = w35_ops(app, Method::POST, "/ops/incidents".into(), json!({"title": "x", "impact": "huge", "components": ["nope"], "message": ""}), Some("ops-key")).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["errors"].as_array().unwrap().len(), 3, "{v}");
+    let (st, inc) = w35_ops(app, Method::POST, "/ops/incidents".into(), new, Some("ops-key")).await;
+    assert_eq!(st, StatusCode::CREATED, "{inc}");
+    let id = inc["id"].as_str().unwrap().to_string();
+    let s = status().await;
+    assert_eq!(s["status"], "degraded", "a major incident degrades the page: {s:#}");
+    assert_eq!(s["incidents"]["active"][0]["title"], "Slow <b>manifests</b>");
+    let (st, v) = w35_ops(app, Method::PATCH, format!("/ops/incidents/{id}"), json!({"status": "identified", "message": "A slow replica."}), Some("ops-key")).await;
+    assert_eq!((st, v["updates"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)), "{v}");
+    let (st, v) = w35_ops(app, Method::PATCH, format!("/ops/incidents/{id}"), json!({"status": "resolved", "message": "Replica replaced."}), Some("ops-key")).await;
+    assert_eq!((st, v["status"].as_str()), (StatusCode::OK, Some("resolved")), "{v}");
+    assert!(v["resolved_at"].is_string());
+    let (st, _) = w35_ops(app, Method::PATCH, format!("/ops/incidents/{}", uuid::Uuid::nil()), json!({"status": "resolved", "message": "x"}), Some("ops-key")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    let (st, v) = w35_ops(app, Method::GET, "/ops/incidents".into(), Value::Null, Some("ops-key")).await;
+    assert_eq!((st, v["recent"].as_array().map(Vec::len)), (StatusCode::OK, Some(1)), "{v}");
+
+    // A customer's storage failing: theirs in detail, everyone else's as counts.
+    let dir = tempfile::tempdir().unwrap();
+    let conn: uuid::Uuid = env.active_fs_connection(&t, dir.path()).await.parse().unwrap();
+    tessera_api::origin::report(&env.state, t.id, conn, "s3", "connection.permission_denied", "AccessDenied at https://b.example/k?X-Amz-Signature=secret").await;
+    let raw = w35_get(app, "/status.json".into(), None).await.1;
+    assert!(!raw.contains(&t.id.to_string()) && !raw.contains(&conn.to_string()) && !raw.contains("AccessDenied"), "{raw}");
+    let s: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(s["status"], "operational", "a customer's storage is not a Tessera outage");
+    assert_eq!(s["customer_origin"]["open_outages"], 1);
+    assert_eq!(s["customer_origin"]["by_provider"], json!([{"provider": "s3", "open": 1}]));
+    assert_eq!(s["incidents"]["recent"][0]["status"], "resolved");
+    let (st, html) = w35_get(app, "/status".into(), None).await;
+    assert_eq!(st, StatusCode::OK);
+    for want in ["<html lang=\"en\"", "role=\"status\"", "<caption", "scope=\"col\"", "Customer storage", "Slow &lt;b&gt;manifests&lt;/b&gt;", "Not met", "s3: 1 connection"] {
+        assert!(html.contains(want), "{want} missing from the page");
+    }
+    assert!(!html.contains("<b>manifests"));
+    let (_, _, mine) = env.call(Some(&t), Method::GET, "/v1/origin-outages?state=open", None, None).await;
+    let o = &mine["data"][0];
+    assert_eq!((o["provider"].as_str(), o["source"].as_str(), o["state"].as_str()), (Some("s3"), Some("customer_storage"), Some("open")), "{mine:#}");
+    assert_eq!(o["provider_error"]["code"], "connection.permission_denied");
+    let msg = o["provider_error"]["message"].as_str().unwrap();
+    assert!(msg.contains("AccessDenied") && !msg.contains("secret"), "{msg}");
+    let other = env.tenant("b").await;
+    let (_, _, theirs) = env.call(Some(&other), Method::GET, "/v1/origin-outages", None, None).await;
+    assert_eq!(theirs["data"], json!([]), "never across tenants");
+    let (s, _, v) = env.call(Some(&t), Method::GET, "/v1/origin-outages?state=closed", None, None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    tessera_api::origin::ok(&env.state, t.id, conn).await;
+    let (_, _, open) = env.call(Some(&t), Method::GET, "/v1/origin-outages?state=open", None, None).await;
+    assert_eq!(open["data"], json!([]));
+    let (_, _, all) = env.call(Some(&t), Method::GET, "/v1/origin-outages", None, None).await;
+    assert_eq!(all["data"][0]["state"], "resolved");
+    // Retention.
+    tessera_db::sqlx::query("INSERT INTO status_samples (sampled_at, node, component, status) VALUES (now() - interval '200 days', 'n1', 'api', 'operational')")
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let mut c = env.t.db.pool().acquire().await.unwrap();
+    assert!(tessera_db::status::prune_samples(&mut c, tessera_api::status::KEEP_DAYS).await.unwrap() >= 1);
+    drop(c);
+    env.t.cleanup().await;
+}
+
+/// Customer-origin outages end to end: a failing read of the customer's storage at the edge is a 502 that says whose
+/// it was, is counted as `origin_error` (not against the SLOs), shows on the tenant's connection with the…
+#[tokio::test]
+async fn customer_origin_failures_are_reported_separately() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if make_clip(&dir.path().join("v.mp4"), "320x240", None).await.is_none() {
+        eprintln!("SKIPPED: ffmpeg not available");
+        env.t.cleanup().await;
+        return;
+    }
+    use tessera_metrics::catalog::*;
+    let fast_before = tessera_metrics::histogram_le(&FAST_START_RATIO, 30.0, |_| true).1;
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, a) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "v.mp4"})), None).await;
+    let asset = a["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &asset, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    assert!(tessera_metrics::histogram_le(&FAST_START_RATIO, 30.0, |_| true).1 > fast_before);
+    assert!(tessera_metrics::histogram_le(&FULL_LADDER_RATIO, 30.0, |l| l[0] == "C").1 >= 1.0);
+    assert!(tessera_metrics::sum(&ENCODE_MINUTES, |l| l[0] == "fast_start") > 0.0);
+    assert!(tessera_metrics::histogram_le(&JOB_COST, 5.0, |l| l[0] == "ladder").1 >= 1.0);
+    assert!(tessera_metrics::sum(&CONNECTOR_REQUESTS, |l| l[0] == "fs" && l[2] == "ok") > 0.0);
+    // D0's job SLIs (Tier A only: count this one as Tier A).
+    tessera_db::sqlx::query("UPDATE connections SET tier = 'A'").execute(&env.t.owner).await.unwrap();
+    let since = time::OffsetDateTime::now_utc() - time::Duration::days(30);
+    let mut c = env.t.db.pool().acquire().await.unwrap();
+    let jobs = tessera_db::status::slo_jobs(&mut c, since).await.unwrap();
+    assert_eq!(jobs.iter().map(|(s, _, t)| (s.as_str(), *t)).collect::<Vec<_>>(), [("fast_start", 1), ("full_ladder", 1)], "{jobs:?}");
+    drop(c);
+
+    let rev = v["current_revision_id"].as_str().unwrap();
+    let (_, _, pb) = env.call(Some(&t), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let edge_app = env.edge.clone();
+    let edge = |p: String| {
+        let app = edge_app.clone();
+        async move {
+            let (s, b) = w35_get(&app, p, None).await;
+            (s, serde_json::from_str::<Value>(&b).unwrap_or(Value::Null))
+        }
+    };
+    assert_eq!(edge(format!("/{pid}.m3u8")).await.0, StatusCode::OK);
+    // Break the customer's storage: the master playlist becomes unreadable.
+    let master = dir.path().join("tessera").join(&asset).join(rev).join("hls/master.m3u8");
+    let saved = std::fs::read(&master).unwrap();
+    std::fs::remove_file(&master).unwrap();
+    std::fs::create_dir(&master).unwrap();
+    let origin_before = tessera_metrics::sum(&HTTP_REQUESTS, |l| l == ["manifest", "origin_error"]);
+    let tessera_before = tessera_metrics::sum(&HTTP_REQUESTS, |l| l == ["manifest", "tessera_error"]);
+    let (s, p) = edge(format!("/{pid}.m3u8")).await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY, "{p}");
+    assert_eq!(p["source"], "customer_storage", "{p}");
+    assert!(p.get("detail").is_none(), "viewers do not see the provider's message: {p}");
+    assert_eq!(tessera_metrics::sum(&HTTP_REQUESTS, |l| l == ["manifest", "origin_error"]), origin_before + 1.0);
+    assert_eq!(tessera_metrics::sum(&HTTP_REQUESTS, |l| l == ["manifest", "tessera_error"]), tessera_before);
+    let (_, _, h) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{conn}/health"), None, None).await;
+    let o = &h["outage"];
+    assert_eq!((o["state"].as_str(), o["provider"].as_str(), o["source"].as_str()), (Some("open"), Some("fs"), Some("customer_storage")), "{h:#}");
+    assert_eq!(o["provider_error"]["code"], p["code"], "{h:#}");
+    assert!(!o["provider_error"]["message"].as_str().unwrap().is_empty());
+    assert_eq!(h["recent_outages"].as_array().unwrap().len(), 1);
+    // Repaired: the next read closes it.
+    std::fs::remove_dir(&master).unwrap();
+    std::fs::write(&master, saved).unwrap();
+    assert_eq!(edge(format!("/{pid}.m3u8")).await.0, StatusCode::OK);
+    let (_, _, h) = env.call(Some(&t), Method::GET, &format!("/v1/connections/{conn}/health"), None, None).await;
+    assert!(h["outage"].is_null(), "{h:#}");
+    assert_eq!(h["recent_outages"][0]["state"], "resolved");
+    // Asset errors say whose they were.
+    assert_eq!(tessera_api::origin::error_view(&json!({"code": "storage.error", "detail": "x"}))["source"], "customer_storage");
+    assert_eq!(tessera_api::origin::error_view(&json!({"code": "job.failed", "detail": "x"}))["source"], "tessera");
+    // The sampler turns this node's counters into stored SLI samples.
+    tessera_api::status::sample_once(&env.state).await.unwrap();
+    let n: i64 = tessera_db::sqlx::query_scalar("SELECT count(*) FROM slo_samples WHERE sli = 'availability'").fetch_one(&env.t.owner).await.unwrap();
+    assert!(n >= 1);
+    env.t.cleanup().await;
+}
+
+// ---- Phase 3 week 36 ----
+
+/// Week 36: "GA checklist signed off". An unprepared deployment fails the review and cannot be signed off;
+#[tokio::test]
+async fn ga_readiness_review_and_sign_off() {
+    use tessera_api::readiness::{self, Inputs, Status};
+    let Some(env) = Env::new(true).await else { return };
+    let mut c = env.t.owner.acquire().await.unwrap();
+    let status_of = |checks: &[readiness::Check], id: &str| checks.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("no check {id}")).status;
+
+    // Unprepared: no backups, keys, samples or rotation.
+    let none = |_: &str| None;
+    let checks = readiness::review(&mut c, &Inputs { env: &none, oncall: readiness::ONCALL_TEMPLATE.into() }).await;
+    println!("{}", readiness::render(&checks));
+    assert_eq!(status_of(&checks, "db.migrations"), Status::Pass);
+    assert_eq!(status_of(&checks, "ops.alert_runbooks"), Status::Pass);
+    for id in ["db.backups", "security.keys", "security.master_key", "ops.status_sampler", "ops.slo_30d", "ops.oncall"] {
+        assert_eq!(status_of(&checks, id), Status::Fail, "{id}");
+    }
+    let refused = readiness::sign_off(&mut c, &checks, "Ops Lead", &[]).await.unwrap_err().to_string();
+    assert!(refused.contains("db.backups fails"), "{refused}");
+
+    // Ready: a backup finished an hour ago and restored since, 31 days of SLO samples
+    // all good, a sample from the sampler a minute ago, keys, a filled rotation.
+    let backups = tempfile::tempdir().unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let rfc = |t: time::OffsetDateTime| t.format(&time::format_description::well_known::Rfc3339).unwrap();
+    let base = backups.path().join("base/20261222T000000Z");
+    std::fs::create_dir_all(&base).unwrap();
+    let backup = json!({"id": "20261222T000000Z", "started_at": rfc(now - time::Duration::hours(1)), "finished_at": rfc(now - time::Duration::minutes(59)),
+        "timeline": 1, "start_lsn": "0/2000028", "end_lsn": "0/2000100", "start_wal": "000000010000000000000002", "wal_segment_size": 16777216,
+        "server_version": "16", "system_identifier": "1", "files": [], "elapsed_s": 2.0});
+    std::fs::write(base.join("backup.json"), backup.to_string()).unwrap();
+    let verified = |ok: bool, gap: Option<&str>| json!({"backup": "20261222T000000Z", "ok": ok, "verified_at": rfc(now - time::Duration::minutes(30)),
+        "databases": [["tessera", 40]], "checks": [], "wal_segments": 3, "wal_gap_after": gap, "error": null, "restore_s": 2.6, "elapsed_s": 3.0});
+    std::fs::write(base.join("verified.json"), verified(true, None).to_string()).unwrap();
+    for (at, n) in [(now - time::Duration::days(31), 1000.0), (now - time::Duration::days(1), 5000.0)] {
+        tessera_db::sqlx::query("INSERT INTO slo_samples (sampled_at, node, sli, good, total) VALUES ($1, 'api-1', 'availability', $2, $2)")
+            .bind(at).bind(n).execute(&mut *c).await.unwrap();
+    }
+    tessera_db::sqlx::query("INSERT INTO status_samples (sampled_at, node, component, status) VALUES (now() - interval '1 minute', 'api-1', 'api', 'operational')")
+        .execute(&mut *c).await.unwrap();
+    let target = backups.path().to_string_lossy().into_owned();
+    let vars: HashMap<&str, String> = [
+        ("TESSERA_BACKUP_TARGET", target.clone()), ("TESSERA_EDGE_KEY", "e".into()), ("TESSERA_METRICS_KEY", "m".into()),
+        ("TESSERA_OPS_KEY", "o".into()), ("TESSERA_SHIELD_KEY", "s".into()), ("TESSERA_MASTER_KEY", "k".into()),
+        ("TESSERA_CLICKHOUSE_URL", "http://127.0.0.1:8123".into()),
+    ].into_iter().collect();
+    let set = |k: &str| vars.get(k).cloned();
+    let oncall = readiness::ONCALL_TEMPLATE.replace("PXXXXX", "PABCDE").replace("Platform engineer ", "Engineer #");
+    let checks = readiness::review(&mut c, &Inputs { env: &set, oncall: oncall.clone() }).await;
+    println!("{}", readiness::render(&checks));
+    assert!(checks.iter().all(|c| c.status != Status::Fail), "{}", readiness::render(&checks));
+    assert_eq!(status_of(&checks, "db.backups"), Status::Pass);
+    assert_eq!(status_of(&checks, "ops.slo_30d"), Status::Pass);
+    assert_eq!(status_of(&checks, "launch.pricing"), Status::Deferred, "billing comes last");
+
+    // Every manual and deferred item must be acknowledged by name.
+    let manual: Vec<String> = checks.iter().filter(|c| matches!(c.status, Status::Manual | Status::Deferred)).map(|c| c.id.to_string()).collect();
+    assert_eq!(manual.len(), 5, "{manual:?}");
+    let err = readiness::sign_off(&mut c, &checks, "Ops Lead", &manual[1..]).await.unwrap_err().to_string();
+    assert!(err.contains(&format!("needs --ack {}", manual[0])), "{err}");
+    let id = readiness::sign_off(&mut c, &checks, "Ops Lead", &manual).await.unwrap();
+    let (by, acked): (String, Vec<String>) = tessera_db::sqlx::query_as("SELECT signed_by, acknowledged FROM ga_signoffs WHERE id = $1").bind(id).fetch_one(&mut *c).await.unwrap();
+    assert_eq!((by.as_str(), acked), ("Ops Lead", manual.clone()));
+
+    // What turns it red again: a backup whose restore test found a WAL gap, a stale
+    // sampler, a major incident.
+    std::fs::write(base.join("verified.json"), verified(true, Some("000000010000000000000003")).to_string()).unwrap();
+    tessera_db::sqlx::query("UPDATE status_samples SET sampled_at = now() - interval '1 hour'").execute(&mut *c).await.unwrap();
+    tessera_db::sqlx::query("INSERT INTO status_incidents (id, title, impact, status) VALUES ($1, 'Edge errors', 'major', 'investigating')")
+        .bind(uuid::Uuid::now_v7()).execute(&mut *c).await.unwrap();
+    let checks = readiness::review(&mut c, &Inputs { env: &set, oncall }).await;
+    for id in ["db.backups", "ops.status_sampler", "ops.incidents"] {
+        assert_eq!(status_of(&checks, id), Status::Fail, "{id}: {}", readiness::render(&checks));
+    }
+    assert!(readiness::sign_off(&mut c, &checks, "Ops Lead", &manual).await.is_err());
+    drop(c);
+    env.t.cleanup().await;
+}
+
+/// Phase 4: features are off until an operator turns one on for a tenant, and only for
+/// that tenant; the guard refuses with `feature.not_enabled`.
+#[tokio::test]
+async fn phase4_features_are_per_tenant_and_off_by_default() {
+    use tessera_core::features::Feature;
+    let Some(env) = Env::new(true).await else { return };
+    let (a, b) = (env.tenant("a").await, env.tenant("b").await);
+    let (s, _, v) = env.call(Some(&a), Method::GET, "/v1/features", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["data"].as_array().unwrap().len(), Feature::ALL.len());
+    assert!(v["data"].as_array().unwrap().iter().all(|f| f["enabled"] == false), "{v}");
+    let p = tessera_api::features::require(&env.state, a.id, Feature::AiIndex).await.unwrap_err();
+    assert_eq!((p.status, p.code.as_ref()), (StatusCode::FORBIDDEN, "feature.not_enabled"));
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, a.id, Feature::AiIndex, true).await.unwrap();
+    drop(c);
+    tessera_api::features::require(&env.state, a.id, Feature::AiIndex).await.unwrap();
+    assert!(tessera_api::features::require(&env.state, b.id, Feature::AiIndex).await.is_err(), "only tenant a");
+    let (_, _, v) = env.call(Some(&a), Method::GET, "/v1/features", None, None).await;
+    assert!(v["data"].as_array().unwrap().iter().any(|f| f["feature"] == "ai_index" && f["enabled"] == true), "{v}");
     env.t.cleanup().await;
 }

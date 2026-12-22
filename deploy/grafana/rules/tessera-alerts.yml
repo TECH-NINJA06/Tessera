@@ -1,0 +1,424 @@
+# Tessera alert rules (Phase 3 week 35: "Every alert links to a runbook"). Every alert has `severity` (page: now, any
+# hour;
+groups:
+- name: tessera-slo-burn
+  rules:
+  - alert: TesseraAvailabilityBudgetBurnFast
+    expr: |
+      (slo:availability:error_ratio_rate1h > (14.4 * 0.0005) and slo:availability:error_ratio_rate5m > (14.4 * 0.0005))
+      or
+      (slo:availability:error_ratio_rate6h > (6 * 0.0005) and slo:availability:error_ratio_rate30m > (6 * 0.0005))
+    for: 2m
+    labels:
+      severity: page
+      service: api
+      slo: availability
+      window: fast
+    annotations:
+      summary: 'Playback API and manifest availability 99.95% (customer-origin failures excluded): error budget burning fast'
+      description: At this rate the 30-day error budget is gone within days. {{ $value | humanizePercentage }} of events are failing the SLO.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-availability'
+  - alert: TesseraAvailabilityBudgetBurnSlow
+    expr: |
+      (slo:availability:error_ratio_rate1d > (3 * 0.0005) and slo:availability:error_ratio_rate2h > (3 * 0.0005))
+      or
+      (slo:availability:error_ratio_rate3d > 0.0005 and slo:availability:error_ratio_rate6h > 0.0005)
+    for: 1h
+    labels:
+      severity: ticket
+      service: api
+      slo: availability
+      window: slow
+    annotations:
+      summary: 'Playback API and manifest availability 99.95% (customer-origin failures excluded): error budget burning'
+      description: The 30-day error budget will run out before the month ends at this rate.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-availability'
+  - alert: TesseraSegmentDeliveryBudgetBurnFast
+    expr: |
+      (slo:segment_delivery:error_ratio_rate1h > (14.4 * 0.001) and slo:segment_delivery:error_ratio_rate5m > (14.4 * 0.001))
+      or
+      (slo:segment_delivery:error_ratio_rate6h > (6 * 0.001) and slo:segment_delivery:error_ratio_rate30m > (6 * 0.001))
+    for: 2m
+    labels:
+      severity: page
+      service: shield
+      slo: segment_delivery
+      window: fast
+    annotations:
+      summary: 'Segment delivery from shield 99.9% (customer-origin outages excluded): error budget burning fast'
+      description: At this rate the 30-day error budget is gone within days. {{ $value | humanizePercentage }} of events are failing the SLO.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-segment-delivery'
+  - alert: TesseraSegmentDeliveryBudgetBurnSlow
+    expr: |
+      (slo:segment_delivery:error_ratio_rate1d > (3 * 0.001) and slo:segment_delivery:error_ratio_rate2h > (3 * 0.001))
+      or
+      (slo:segment_delivery:error_ratio_rate3d > 0.001 and slo:segment_delivery:error_ratio_rate6h > 0.001)
+    for: 1h
+    labels:
+      severity: ticket
+      service: shield
+      slo: segment_delivery
+      window: slow
+    annotations:
+      summary: 'Segment delivery from shield 99.9% (customer-origin outages excluded): error budget burning'
+      description: The 30-day error budget will run out before the month ends at this rate.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-segment-delivery'
+  - alert: TesseraFastStartBudgetBurnFast
+    expr: |
+      (slo:fast_start:error_ratio_rate1h > (14.4 * 0.05) and slo:fast_start:error_ratio_rate5m > (14.4 * 0.05))
+      or
+      (slo:fast_start:error_ratio_rate6h > (6 * 0.05) and slo:fast_start:error_ratio_rate30m > (6 * 0.05))
+    for: 2m
+    labels:
+      severity: page
+      service: jobs
+      slo: fast_start
+      window: fast
+    annotations:
+      summary: 'Fast-start ready p95 within 1x media duration (Tier A, files up to 1 h): error budget burning fast'
+      description: At this rate the 30-day error budget is gone within days. {{ $value | humanizePercentage }} of events are failing the SLO.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-fast-start'
+  - alert: TesseraFastStartBudgetBurnSlow
+    expr: |
+      (slo:fast_start:error_ratio_rate1d > (3 * 0.05) and slo:fast_start:error_ratio_rate2h > (3 * 0.05))
+      or
+      (slo:fast_start:error_ratio_rate3d > 0.05 and slo:fast_start:error_ratio_rate6h > 0.05)
+    for: 1h
+    labels:
+      severity: ticket
+      service: jobs
+      slo: fast_start
+      window: slow
+    annotations:
+      summary: 'Fast-start ready p95 within 1x media duration (Tier A, files up to 1 h): error budget burning'
+      description: The 30-day error budget will run out before the month ends at this rate.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-fast-start'
+  - alert: TesseraFullLadderBudgetBurnFast
+    expr: |
+      (slo:full_ladder:error_ratio_rate1h > (14.4 * 0.05) and slo:full_ladder:error_ratio_rate5m > (14.4 * 0.05))
+      or
+      (slo:full_ladder:error_ratio_rate6h > (6 * 0.05) and slo:full_ladder:error_ratio_rate30m > (6 * 0.05))
+    for: 2m
+    labels:
+      severity: page
+      service: jobs
+      slo: full_ladder
+      window: fast
+    annotations:
+      summary: 'Full ladder ready p95 within 2x media duration (Tier A, eager): error budget burning fast'
+      description: At this rate the 30-day error budget is gone within days. {{ $value | humanizePercentage }} of events are failing the SLO.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-full-ladder'
+  - alert: TesseraFullLadderBudgetBurnSlow
+    expr: |
+      (slo:full_ladder:error_ratio_rate1d > (3 * 0.05) and slo:full_ladder:error_ratio_rate2h > (3 * 0.05))
+      or
+      (slo:full_ladder:error_ratio_rate3d > 0.05 and slo:full_ladder:error_ratio_rate6h > 0.05)
+    for: 1h
+    labels:
+      severity: ticket
+      service: jobs
+      slo: full_ladder
+      window: slow
+    annotations:
+      summary: 'Full ladder ready p95 within 2x media duration (Tier A, eager): error budget burning'
+      description: The 30-day error budget will run out before the month ends at this rate.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-full-ladder'
+  - alert: TesseraVideoStartupBudgetBurnFast
+    expr: |
+      (slo:video_startup:error_ratio_rate1h > (2 * 0.25) and slo:video_startup:error_ratio_rate5m > (2 * 0.25))
+      or
+      (slo:video_startup:error_ratio_rate6h > (1.5 * 0.25) and slo:video_startup:error_ratio_rate30m > (1.5 * 0.25))
+    for: 2m
+    labels:
+      severity: ticket
+      service: edge
+      slo: video_startup
+      window: fast
+    annotations:
+      summary: 'Video startup p75 under 1.5 s: error budget burning fast'
+      description: At this rate the 30-day error budget is gone within days. {{ $value | humanizePercentage }} of events are failing the SLO.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-video-startup'
+  - alert: TesseraVideoStartupBudgetBurnSlow
+    expr: |
+      (slo:video_startup:error_ratio_rate1d > 0.25 and slo:video_startup:error_ratio_rate2h > 0.25)
+      or
+      (slo:video_startup:error_ratio_rate3d > 0.25 and slo:video_startup:error_ratio_rate6h > 0.25)
+    for: 1h
+    labels:
+      severity: ticket
+      service: edge
+      slo: video_startup
+      window: slow
+    annotations:
+      summary: 'Video startup p75 under 1.5 s: error budget burning'
+      description: The 30-day error budget will run out before the month ends at this rate.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-video-startup'
+  - alert: TesseraWebhookBudgetBurnFast
+    expr: |
+      (slo:webhook_delivery:error_ratio_rate1h > (14.4 * 0.01) and slo:webhook_delivery:error_ratio_rate5m > (14.4 * 0.01))
+      or
+      (slo:webhook_delivery:error_ratio_rate6h > (6 * 0.01) and slo:webhook_delivery:error_ratio_rate30m > (6 * 0.01))
+    for: 2m
+    labels:
+      severity: page
+      service: webhooks
+      slo: webhook_delivery
+      window: fast
+    annotations:
+      summary: 'Webhook delivery p99 under 60 s from event: error budget burning fast'
+      description: At this rate the 30-day error budget is gone within days. {{ $value | humanizePercentage }} of events are failing the SLO.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-webhook-delivery'
+  - alert: TesseraWebhookBudgetBurnSlow
+    expr: |
+      (slo:webhook_delivery:error_ratio_rate1d > (3 * 0.01) and slo:webhook_delivery:error_ratio_rate2h > (3 * 0.01))
+      or
+      (slo:webhook_delivery:error_ratio_rate3d > 0.01 and slo:webhook_delivery:error_ratio_rate6h > 0.01)
+    for: 1h
+    labels:
+      severity: ticket
+      service: webhooks
+      slo: webhook_delivery
+      window: slow
+    annotations:
+      summary: 'Webhook delivery p99 under 60 s from event: error budget burning'
+      description: The 30-day error budget will run out before the month ends at this rate.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/slo-webhook-delivery'
+- name: tessera-system
+  rules:
+  - alert: TesseraApiDown
+    expr: |
+      up{job="tessera-api"} == 0
+    for: 2m
+    labels:
+      severity: page
+      service: api
+    annotations:
+      summary: API node {{ $labels.instance }} is down
+      description: Prometheus cannot scrape the API node.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/api-down'
+  - alert: TesseraWorkerDown
+    expr: |
+      sum(up{job="tessera-worker"}) == 0
+    for: 5m
+    labels:
+      severity: page
+      service: jobs
+    annotations:
+      summary: No job worker is up
+      description: 'Every worker scrape target is down: no job runs.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/job-engine-down'
+  - alert: TesseraShieldScrapeDown
+    expr: |
+      up{job="tessera-shield"} == 0
+    for: 5m
+    labels:
+      severity: ticket
+      service: shield
+    annotations:
+      summary: Shield node {{ $labels.instance }} is not scraped
+      description: The node is down or unreachable; its peers route around it.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/shield-node-down'
+  - alert: TesseraDatabaseDown
+    expr: |
+      min(tessera_component_up{component="database"}) == 0
+    for: 2m
+    labels:
+      severity: page
+      service: database
+    annotations:
+      summary: The control database (D0) is down
+      description: API nodes report the database component in outage.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/db-down'
+  - alert: TesseraDatabaseSlow
+    expr: |
+      max(tessera_component_degraded{component="database"}) == 1
+    for: 10m
+    labels:
+      severity: ticket
+      service: database
+    annotations:
+      summary: The control database (D0) is slow
+      description: Ping latency above 500 ms on an API node.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/db-down'
+  - alert: TesseraJobQueueStalled
+    expr: |
+      max(tessera_job_queue_oldest_seconds{stage=~"pending|probing|fast_start_ready|encoding"}) > 21600
+    for: 10m
+    labels:
+      severity: page
+      service: jobs
+    annotations:
+      summary: A revision has been in flight for over 6 hours
+      description: 'Oldest in-flight revision: {{ $value | humanizeDuration }}.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/jobs-stuck'
+  - alert: TesseraJobQueueBacklog
+    expr: |
+      sum(tessera_job_queue_depth{stage!="rung_jobs"}) > 500
+    for: 1h
+    labels:
+      severity: ticket
+      service: jobs
+    annotations:
+      summary: The job queue holds over 500 revisions
+      description: 'Revisions in flight: {{ $value }}.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/jobs-stuck'
+  - alert: TesseraJobFailureRate
+    expr: |
+      (sum(rate(tessera_jobs_finished_total{stage="revision",result="failed"}[1h])) or vector(0))
+      /
+      clamp_min(
+        (sum(rate(tessera_jobs_finished_total{stage="fast_start",result="ok"}[1h])) or vector(0))
+        + (sum(rate(tessera_jobs_finished_total{stage="revision",result="failed"}[1h])) or vector(0)),
+        1e-12
+      ) > 0.10
+    for: 15m
+    labels:
+      severity: ticket
+      service: jobs
+    annotations:
+      summary: Over 10% of revisions fail
+      description: 'Failed share of finished revisions over the last hour: {{ $value | humanizePercentage }}.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/job-failures'
+  - alert: TesseraEncodeSlow
+    expr: |
+      histogram_quantile(0.5, sum by (le, stage) (rate(tessera_encode_realtime_factor_bucket[1h]))) < 1
+    for: 1h
+    labels:
+      severity: ticket
+      service: jobs
+    annotations:
+      summary: Encoding ({{ $labels.stage }}) is slower than real time
+      description: 'Median real-time factor: {{ $value }}.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/encode-slow'
+  - alert: TesseraWebhookBacklog
+    expr: |
+      max(tessera_webhook_oldest_undelivered_seconds) > 60
+    for: 5m
+    labels:
+      severity: page
+      service: webhooks
+    annotations:
+      summary: Webhook events wait over 60 s for delivery
+      description: 'Oldest undelivered event: {{ $value | humanizeDuration }}.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/webhook-backlog'
+  - alert: TesseraShieldPeerDown
+    expr: |
+      min by (peer) (tessera_shield_peer_up) == 0
+    for: 5m
+    labels:
+      severity: ticket
+      service: shield
+    annotations:
+      summary: Shield peer {{ $labels.peer }} is unreachable
+      description: Its peers route around it; its cache share is cold when it returns.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/shield-node-down'
+  - alert: TesseraShieldOriginProtection
+    expr: |
+      sum(rate(tessera_shield_budget_exhausted_total[10m])) + sum(rate(tessera_shield_circuit_rejections_total[10m])) > 0
+    for: 15m
+    labels:
+      severity: ticket
+      service: shield
+    annotations:
+      summary: The shield is refusing origin reads
+      description: 'Origin budget or circuit breaker is tripping: a customer''s storage is slow or failing.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/shield-origin-protection'
+  - alert: TesseraShieldHitRatioLow
+    expr: |
+      (
+        sum(rate(tessera_shield_request_hits_total[30m]))
+        /
+        clamp_min(sum(rate(tessera_shield_requests_total[30m])), 1e-12)
+      ) < 0.6
+      and
+      sum(rate(tessera_shield_requests_total[30m])) > 1
+    for: 30m
+    labels:
+      severity: ticket
+      service: shield
+    annotations:
+      summary: Shield hit ratio below 60%
+      description: 'Hit ratio: {{ $value | humanizePercentage }}.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/shield-hit-ratio'
+  - alert: TesseraConnectorErrors
+    expr: |
+      sum by (provider) (rate(tessera_connector_requests_total{result="tessera_error"}[15m]))
+      /
+      clamp_min(sum by (provider) (rate(tessera_connector_requests_total[15m])), 1e-12) > 0.01
+    for: 15m
+    labels:
+      severity: page
+      service: connectors
+    annotations:
+      summary: Tessera-side errors on {{ $labels.provider }} storage calls
+      description: '{{ $value | humanizePercentage }} of calls fail on Tessera''s side.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/connector-errors'
+  - alert: TesseraCustomerOriginErrors
+    expr: |
+      sum by (provider) (rate(tessera_connector_requests_total{result="origin_error"}[15m]))
+      /
+      clamp_min(sum by (provider) (rate(tessera_connector_requests_total[15m])), 1e-12) > 0.05
+    for: 15m
+    labels:
+      severity: ticket
+      service: connectors
+      source: customer_origin
+    annotations:
+      summary: Customers' {{ $labels.provider }} storage is failing
+      description: '{{ $value | humanizePercentage }} of calls fail at the customer''s storage. Not a Tessera outage.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/customer-origin-errors'
+  - alert: TesseraQuotaBurnHigh
+    expr: |
+      max by (budget) (tessera_quota_drawdown_ratio) > 0.9
+    for: 15m
+    labels:
+      severity: ticket
+      service: connectors
+    annotations:
+      summary: Quota budget {{ $labels.budget }} is nearly empty
+      description: 'Drawdown: {{ $value | humanizePercentage }}.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/quota-burn'
+  - alert: TesseraQuotaExhausted
+    expr: |
+      sum by (budget) (rate(tessera_quota_exhausted_total[15m])) > 0
+    for: 15m
+    labels:
+      severity: ticket
+      service: connectors
+    annotations:
+      summary: Calls refused by quota budget {{ $labels.budget }}
+      description: Jobs wait for budget; playback reads may fail.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/quota-burn'
+  - alert: TesseraAnalyticsDrops
+    expr: |
+      sum(rate(tessera_analytics_rows_total{result="dropped"}[10m])) > 0
+    for: 10m
+    labels:
+      severity: ticket
+      service: analytics
+    annotations:
+      summary: QoE analytics rows are being dropped
+      description: The ClickHouse sink drops {{ $value }} rows/s.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/analytics-drops'
+  - alert: TesseraApiLatencyHigh
+    expr: |
+      histogram_quantile(0.99, sum by (le, class) (rate(tessera_http_request_duration_seconds_bucket{class=~"api|manifest"}[10m]))) > 2
+    for: 15m
+    labels:
+      severity: ticket
+      service: api
+    annotations:
+      summary: p99 latency of {{ $labels.class }} requests above 2 s
+      description: 'p99: {{ $value | humanizeDuration }}.'
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/api-latency'
+  - alert: TesseraStatusSamplerStale
+    expr: |
+      time() - max(tessera_status_last_sample_timestamp_seconds) > 300
+    for: 5m
+    labels:
+      severity: ticket
+      service: status
+    annotations:
+      summary: No status sample for 5 minutes
+      description: Uptime and SLO history on the status page stopped updating.
+      runbook_url: '{{ $externalLabels.tessera_url }}/docs/runbooks/status-sampler'

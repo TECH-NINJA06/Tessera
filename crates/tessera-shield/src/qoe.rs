@@ -1,13 +1,9 @@
-//! CMCD request logs from the shield (spec: "CMCD on segment requests gives the
-//! shield and CDN logs per-request session context"). Requests that carry CMCD
-//! (forwarded by the CDN as the `CMCD` query argument or the CMCD-* headers) are
-//! written to ClickHouse's `cmcd_requests` with the shield's cache outcome.
+//! CMCD request logs from the shield (spec: "CMCD on segment requests gives the shield and CDN logs per-request
+//! session context").
 
 use uuid::Uuid;
 
-/// (tenant, asset) of a shield path:
-/// - `/t/<tenant>/<connection>/<root...>/<asset>/<revision>/<path>`: the first two
-///   consecutive UUID segments after the connection.
+/// (tenant, asset) of a shield path: `/t/<tenant>/<connection>/<root...>/<asset>/<revision>/<path>`: the first two
 pub fn target_of(path: &str) -> Option<(Uuid, Uuid)> {
     let uuid = |s: &str| Uuid::parse_str(s).ok().filter(|_| s.len() == 36);
     let rest = path.strip_prefix("/t/")?;

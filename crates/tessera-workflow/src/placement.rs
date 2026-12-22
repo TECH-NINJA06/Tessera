@@ -1,13 +1,5 @@
-//! Job placement (Phase 3 week 30: "Second region; region pinning"; spec:
-//! "Workers and shields: per region, placed next to the major object-store regions
-//! to keep origin reads in-region"; Compliance: "jobs never leave them").
-//!
-//! A job runs in its connection's home region (the region serving the bucket). A
-//! pinned tenant (non-empty `regions_allowed`) whose home region is not allowed is
-//! refused before anything starts. On Temporal the job's workflow, activities, chunk
-//! fan-out and Tier B per-worker queues are all `<queue>-<region>...`, polled only
-//! by that region's workers, with no cross-region fallback; workers also refuse
-//! tasks of tenants not allowed in their region ([`crate::steps::in_region`]).
+//! Job placement (Phase 3 week 30: "Second region; region pinning"; spec: "Workers and shields: per region, placed
+//! next to the major object-store regions to keep origin reads in-region"; Compliance: "jobs never leave them").
 
 use tessera_core::region::Regions;
 use tessera_db::Db;

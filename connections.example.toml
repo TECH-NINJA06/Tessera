@@ -1,15 +1,4 @@
 # Tessera connections. Copy to connections.local.toml (gitignored).
-#
-# Option keys go verbatim to Apache OpenDAL 0.59 for the given scheme. "${NAME}"
-# values come from environment variables, or from secrets.local.env next to this
-# file (copy secrets.example.env). A connection whose secrets are not filled in yet
-# is skipped, not an error, so every provider can stay listed here.
-#
-# Setup steps for each account: docs/credentials-setup.md
-#
-# outside_probe: the same credentials rooted at the bucket root (or another bucket).
-# The conformance kit writes there and expects "permission denied", which proves the
-# key can only write under the Tessera prefix.
 
 # --- Local (no account needed) -------------------------------------------------
 
@@ -23,13 +12,8 @@ root = "D:/tessera-media/conformance-fs"
 scheme = "memory"
 tier = "A"
 
-# RustFS (S3-compatible) in Docker: exercises the s3 code path for free. The
-# minio/minio image is no longer published. Use a Docker volume, not a Windows bind
-# mount (RustFS fails CompleteMultipartUpload on bind mounts).
-#   docker run -d --name tessera-rustfs-vol -p 127.0.0.1:9102:9000 \
-#     -e RUSTFS_ACCESS_KEY=tessera -e RUSTFS_SECRET_KEY=tessera-dev-secret \
-#     -v tessera-rustfs-vol:/data rustfs/rustfs:latest
-#   aws --endpoint-url http://127.0.0.1:9102 s3 mb s3://tessera
+# RustFS (S3-compatible) in Docker: exercises the s3 code path for free. The minio/minio image is no longer published.
+# Use a Docker volume, not a Windows bind mount (RustFS fails CompleteMultipartUpload on bind mounts).
 [connections.rustfs]
 scheme = "s3"
 tier = "A"
@@ -122,9 +106,8 @@ application_key_id = "${B2_KEY_ID}"
 application_key = "${B2_APP_KEY}"
 root = "/"
 
-# B2 through its S3-compatible API, using the same application key. Recommended over
-# the native b2 service: it gives strong version IDs, and the native service exposes
-# no change token for large objects (E8).
+# B2 through its S3-compatible API, using the same application key. Recommended over the native b2 service: it gives
+# strong version IDs, and the native service exposes no change token for large objects (E8).
 [connections.b2-s3]
 scheme = "s3"
 [connections.b2-s3.options]

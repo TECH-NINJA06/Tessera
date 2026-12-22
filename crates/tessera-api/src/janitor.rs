@@ -1,19 +1,4 @@
 //! Deletion, retention and usage (Phase 1 week 13).
-//!
-//! - `DELETE /v1/assets/{id}`: "Remove Tessera-created folders and D0 records; never
-//!   the source". The asset disappears from the API and the edge at once
-//!   (soft-delete); its `<root>/<asset_id>/` folder and rows go in the background.
-//! - Retention: superseded revisions are deleted after the tenant's grace period
-//!   (default 7 days), only from folders Tessera created ([`run_once`]).
-//! - Usage: encodes are metered by the job steps; delivery by the edge, buffered
-//!   in memory and flushed here.
-//! - Idle-rung demotion (spec: "Rungs can be demoted (deleted) after a
-//!   customer-set idle period"): a demote job drops idle on-demand rungs from the
-//!   manifests (a new `tessera.json` generation); their objects are deleted a day
-//!   later, once sessions that started on the old ladder have finished.
-//! - D3 and Tier C (week 28, [`crate::d3`]): write-backs run in their own loop; each
-//!   retention pass evicts idle streaming copies (opt-in) and flags agents
-//!   offline for too long.
 
 use std::time::Duration;
 
@@ -210,10 +195,8 @@ pub async fn run_once(state: &AppState) -> Result<JanitorReport, Problem> {
     Ok(report)
 }
 
-/// Spec: "a daily job refreshes each Drive connection's token and alerts the tenant
-/// on invalid_grant, so idle archives do not silently break". The result is on the
-/// connection (`health`, `GET /v1/connections/{id}/health`); the webhook
-/// (`connection.unhealthy`) arrives with webhooks in week 22.
+/// Spec: "a daily job refreshes each Drive connection's token and alerts the tenant on invalid_grant, so idle
+/// archives do not silently break". The result is on the connection (`health`, `GET /v1/connections/{id}/health`);
 async fn token_health(state: &AppState, report: &mut JanitorReport) -> Result<(), Problem> {
     let mut c = state.db.pool().acquire().await?;
     let due = connections::token_health_due(&mut c).await?;

@@ -1,7 +1,4 @@
 //! States and enums stored in D0 (spec: "Entities (D0)", "Revision states").
-//!
-//! Each enum is stored as text in Postgres; `as_str` / `FromStr` are the mapping and
-//! the migrations' CHECK constraints list the same strings.
 
 use serde::{Deserialize, Serialize};
 
@@ -75,9 +72,8 @@ str_enum!(
         /// Google Drive (Tier B): sources picked by file id and read once; the
         /// connection's folder receives an archive copy of the renditions.
         Gdrive = "gdrive",
-        /// Customer hardware (NAS, disk) through the local agent (Tier C): sources are
-        /// read once over the agent's outbound tunnel; renditions are pinned in D3
-        /// (spec: "Local agent (Tier C)").
+        /// Customer hardware (NAS, disk) through the local agent (Tier C): sources are read once over the agent's
+        /// outbound tunnel; renditions are pinned in D3 (spec: "Local agent (Tier C)").
         Agent = "agent",
     }
 );
@@ -103,10 +99,8 @@ impl Provider {
     }
 }
 
-/// Is a connection's source read once and its renditions delivered from D3 only?
-/// Tier B drives, and Tier C through the agent (spec: "Storage tiers": Tier C is read
-/// "Once, streamed by the agent"; write-back gives the customer their copy). The `fs` development provider is Tier C on paper but stands in for an
-/// object store, so it is not.
+/// Is a connection's source read once and its renditions delivered from D3 only? Tier B drives, and Tier C through
+/// the agent (spec: "Storage tiers": Tier C is read "Once, streamed by the agent";
 pub fn read_once(provider: &str, tier: &str) -> bool {
     tier == Tier::B.as_str() || provider == Provider::Agent.as_str()
 }
@@ -159,9 +153,8 @@ impl StoragePolicy {
         self.ingest_rungs().is_none_or(|r| r.contains(&rung))
     }
 
-    /// Sessions within 24 h that make every pending rung worth building (spec:
-    /// "first session that requests a rung above 720p, or 3 sessions in 24 h";
-    /// archive: "on first play"). `None` for eager: nothing is ever pending.
+    /// Sessions within 24 h that make every pending rung worth building (spec: "first session that requests a rung
+    /// above 720p, or 3 sessions in 24 h"; archive: "on first play"). `None` for eager: nothing is ever pending.
     pub fn session_threshold(self) -> Option<i64> {
         match self {
             StoragePolicy::Eager => None,

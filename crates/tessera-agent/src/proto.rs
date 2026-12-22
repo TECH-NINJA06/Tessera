@@ -1,36 +1,5 @@
-//! The agent-relay protocol (spec: "Local agent (Tier C)": "outbound QUIC tunnel to
-//! regional relays; resumable streaming ingest").
-//!
-//! One QUIC connection per agent, always dialed by the agent; the ALPN
-//! [`ALPN`] carries the protocol's major version, so a relay can serve two majors
-//! side by side during an upgrade.
-//!
-//! - Control stream: the first bidirectional stream, opened by the agent. The agent
-//!   sends [`Msg::Hello`] (token, version, exported roots); the relay answers
-//!   [`Msg::Welcome`] or [`Msg::Refused`] and closes. Then the agent sends
-//!   [`Msg::Heartbeat`] every `heartbeat_s` and the relay acknowledges each.
-//! - Request streams: the relay opens one bidirectional stream per request
-//!   ([`Msg::Stat`], [`Msg::List`], [`Msg::Read`]) and the agent answers with one
-//!   frame. [`Msg::ReadOk`] is followed by exactly `len` raw bytes and the end of the
-//!   stream; a short stream means the tunnel dropped, and the reader resumes from the
-//!   bytes it has with a new `Read` carrying the same `version`.
-//! - Write-back (protocol 1.1, feature `write`; spec: "write-back of outputs"): the
-//!   relay opens a stream, sends [`Msg::Write`] followed by exactly `len` raw bytes,
-//!   and ends the stream. The agent appends them to a hidden part file next to the
-//!   target (`.tessera-part.<md5 prefix>.<name>`) at `offset` and answers
-//!   [`Msg::WriteOk`] with the part's size: the writer always continues from that
-//!   size, so a dropped tunnel (or a restarted agent) resumes instead of restarting.
-//!   A write whose `offset` is past the part's end writes nothing and only reports
-//!   the size (a probe). With `last`, the agent checks the whole part against `md5`,
-//!   syncs it and renames it over the target: readers never see a partial output.
-//!   Only roots exported with `read_only = false` accept writes.
-//! - [`Msg::Delete`] (feature `delete`) removes a file or folder under a writable root.
-//! - Reserved for the local change feed: [`Msg::Watch`] and [`Msg::Event`]; agents
-//!   answer them with `Error { code: "unsupported" }`. A relay learns what an agent
-//!   supports from `Hello.protocol` (minor version) and `Hello.features`.
-//!
-//! Frames: a 4-byte big-endian length, then that many bytes of JSON (at most
-//! [`MAX_FRAME`]; answers to requests, such as a long folder listing, [`MAX_ANSWER`]). Unknown fields are ignored, so minor versions can add fields.
+//! The agent-relay protocol (spec: "Local agent (Tier C)": "outbound QUIC tunnel to regional relays; resumable
+//! streaming ingest").
 
 use serde::{Deserialize, Serialize, Serializer};
 use tessera_core::SecretString;

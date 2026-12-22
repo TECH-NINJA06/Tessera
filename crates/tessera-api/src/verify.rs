@@ -1,11 +1,5 @@
-//! Connection verification: the conformance kit run against a new (or re-verified)
-//! connection, in the background. Spec: "POST /v1/connections ... runs the
-//! conformance check"; Phase 1 week 5: "Connection to S3, R2 and GCS created
-//! through the API and passes conformance".
-//!
-//! A connection becomes `active` only if every check in
-//! [`tessera_conformance::REQUIRED_CHECKS`] passes, including "writes outside the
-//! Tessera root are denied". Other failures only remove capabilities.
+//! Connection verification: the conformance kit run against a new (or re-verified) connection, in the background.
+//! Spec: "POST /v1/connections ... runs the conformance check";
 
 use std::sync::Arc;
 
@@ -161,9 +155,8 @@ async fn run(state: &AppState, tenant: Uuid, id: Uuid, profile: KitProfile) -> O
         Ok(None) => return None,
         Err(p) => return Some(Verification::failed(&p.code, p.detail.unwrap_or(p.title.into_owned()))),
     };
-    // Tier C: nothing to probe from here. The agent proves itself to the relay with
-    // its token, the relay records its presence, and its folders are confined on
-    // the customer's machine; outputs go to D3, then back by write-back.
+    // Tier C: nothing to probe from here. The agent proves itself to the relay with its token, the relay records its
+    // presence, and its folders are confined on the customer's machine; outputs go to D3, then back by write-back.
     if row.provider == tessera_core::Provider::Agent.as_str() {
         return Some(Verification {
             state: ConnectionState::Active,

@@ -1,8 +1,4 @@
 //! `Idempotency-Key` handling for mutating `/v1` calls.
-//!
-//! The fingerprint is SHA-256 over method, path and body. Responses are stored for
-//! replay unless they are 5xx, 409 or 429 (a retry might legitimately succeed), in
-//! which case the key is released.
 
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -83,7 +79,17 @@ async fn run(state: &AppState, key: HeaderValue, req: Request, next: Next) -> Re
     tx.commit().await?;
     match claim {
         Claim::Proceed => {}
-        Claim::Replay(stored) => return Ok(replay(stored)),
+        Claim::Replay(mut stored) => {
+            if stored.sealed {
+                let mut tx = state.db.tenant_read_tx(tenant).await?;
+                let dek = state.tenant_dek(&mut tx, tenant).await?;
+                tx.commit().await?;
+                stored.response_body = tessera_core::vault::open(&dek, &aad(tenant, &key), &stored.response_body)
+                    .map_err(|_| Problem::internal("stored idempotent response unreadable"))?
+                    .to_vec();
+            }
+            return Ok(replay(stored));
+        }
         Claim::InProgress => {
             return Err(Problem::new(
                 StatusCode::CONFLICT,
@@ -126,18 +132,27 @@ async fn run(state: &AppState, key: HeaderValue, req: Request, next: Next) -> Re
         }
         let res = async {
             let mut tx = state.db.tenant_tx(tenant).await?;
-            idempotency::complete(&mut tx, tenant, &key, status.as_u16(), &Value::Object(kept), &rbytes)
+            let dek = state.tenant_dek(&mut tx, tenant).await?;
+            let sealed = tessera_core::vault::seal(&dek, &aad(tenant, &key), &rbytes);
+            drop(dek);
+            idempotency::complete(&mut tx, tenant, &key, status.as_u16(), &Value::Object(kept), &sealed, true)
                 .await?;
-            tx.commit().await
+            tx.commit().await?;
+            Ok::<_, Problem>(())
         }
         .await;
         if let Err(e) = res {
             // The request itself succeeded; a retry will see "in progress" until
             // the claim goes stale.
-            tracing::error!(error = %e, "could not store idempotent response");
+            tracing::error!(error = %e.title, "could not store idempotent response");
         }
     }
     Ok(Response::from_parts(rparts, Body::from(rbytes)))
+}
+
+/// Associated data of a stored response: bound to its tenant and key.
+pub fn aad(tenant: uuid::Uuid, key: &str) -> Vec<u8> {
+    format!("tessera:idempotency:v1:{tenant}:{key}").into_bytes()
 }
 
 async fn release(state: &AppState, tenant: uuid::Uuid, key: &str) {

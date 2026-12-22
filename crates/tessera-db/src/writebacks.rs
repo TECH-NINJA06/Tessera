@@ -1,7 +1,5 @@
-//! Write-back of Tier C outputs (Phase 3 week 28; spec: "write-back of outputs"):
-//! after a revision commits in D3, its files are copied to the customer's folder
-//! through the agent, so the customer's storage holds the canonical copy. One row
-//! per revision; retried with backoff while the agent is offline.
+//! Write-back of Tier C outputs (Phase 3 week 28; spec: "write-back of outputs"): after a revision commits in D3, its
+//! files are copied to the customer's folder through the agent, so the customer's storage holds the canonical copy.
 
 use serde_json::Value;
 use sqlx::types::Json;

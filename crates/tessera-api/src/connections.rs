@@ -1,14 +1,4 @@
 //! `/v1/connections`: storage connections (spec: "Core endpoints").
-//!
-//! `POST` validates the request, seals the credentials with the tenant's data key,
-//! stores the connection as `verifying` and returns 201 at once; the conformance
-//! check runs in the background and moves it to `active` or `failed`. Poll
-//! `GET /v1/connections/{id}`.
-//!
-//! `provider: "agent"` (Tier C, a NAS or disk behind NAT) has no credentials: the
-//! response carries a one-time `enrollment_token` for the local agent (D0 keeps only
-//! its SHA-256), and every view of the connection shows the agent's presence as the
-//! relay records it (`agent: {online, last_seen, agent_version, ...}`).
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -156,9 +146,8 @@ async fn with_agents(state: &AppState, tenant: Uuid, mut views: Vec<Value>) -> R
     Ok(views)
 }
 
-/// `POST /v1/connections/{id}/agent-token`: a new enrollment token for an agent
-/// connection. The old one stops working at once; a session using it ends at its
-/// next heartbeat.
+/// `POST /v1/connections/{id}/agent-token`: a new enrollment token for an agent connection. The old one stops working
+/// at once; a session using it ends at its next heartbeat.
 pub async fn rotate_agent_token(
     State(state): State<AppState>,
     auth: AuthContext,
@@ -499,6 +488,7 @@ pub async fn health(
     let row = load(&state, auth.tenant_id, &id).await?;
     let live = state.cached_connection(auth.tenant_id, row.id);
     let state_enum: Option<ConnectionState> = row.state.parse().ok();
+    let (outage, recent) = crate::origin::for_connection(&state, auth.tenant_id, row.id).await?;
     Ok(Json(json!({
         "id": row.id,
         "state": row.state,
@@ -518,6 +508,10 @@ pub async fn health(
         "token_checked_at": row.health_checked_at.map(ts),
         "quota": live.as_ref().map(|c| c.budgets().snapshots()),
         "io": live.as_ref().map(|c| c.io_stats()),
-        "last_error": row.last_error.as_ref().map(|e| &e.0),
+        "last_error": row.last_error.as_ref().map(|e| crate::origin::error_view(&e.0)),
+        // Week 35: the customer's storage failing, with the provider's error, apart from Tessera's own failures
+        // (spec: "Customer-origin outages are reported separately").
+        "outage": outage,
+        "recent_outages": recent,
     })))
 }

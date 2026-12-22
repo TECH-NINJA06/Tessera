@@ -1,0 +1,33 @@
+[package]
+name = "tessera-backup"
+description = "D0 backups: base backups, WAL archive, retention, verification and point-in-time restore."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tessera-backup"
+path = "src/main.rs"
+
+[dependencies]
+opendal = { workspace = true, features = ["services-fs", "services-s3"] }
+tokio.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+sha2.workspace = true
+hex.workspace = true
+clap.workspace = true
+sqlx.workspace = true
+time.workspace = true
+url.workspace = true
+futures.workspace = true
+tar = "0.4"
+flate2 = "1"
+
+[dev-dependencies]
+tempfile.workspace = true

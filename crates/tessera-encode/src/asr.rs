@@ -1,18 +1,4 @@
 //! Speech-to-text captions (spec: "Extras. ... captions (Whisper ..., opt-in)").
-//!
-//! The spec names ffmpeg's `whisper` filter (ffmpeg 8). Builds without it (and
-//! workers that keep the model elsewhere) use an external command instead: any
-//! whisper.cpp `whisper-cli`-style program that reads a 16 kHz mono WAV and writes
-//! WebVTT. `TESSERA_ASR_CMD` is the command template, split on whitespace (double
-//! quotes group), with placeholders:
-//! - `{input}`: the WAV; `{output}`: the output path without extension (the
-//!   command writes `{output}.vtt`, as `whisper-cli -ovtt -of` does);
-//! - `{model}`: `TESSERA_ASR_MODEL`; `{language}`: the track's ISO 639 language
-//!   or `auto`.
-//!
-//! E.g. `whisper-cli -m {model} -f {input} -l {language} -ovtt -of {output}`.
-//! The command runs like ffmpeg: in the job's scratch directory, stdin closed,
-//! killed on timeout. Its output is validated ([`validate_vtt`]) before use.
 
 use std::path::Path;
 use std::time::Duration;
@@ -121,9 +107,8 @@ fn parse_ts(t: &str) -> Option<f64> {
     Some((h * 3600 + m * 60 + s) as f64 + ms.parse::<f64>().ok()? / 1000.0)
 }
 
-/// Check that `text` is WebVTT with at least one well-formed cue (`start --> end`,
-/// end after start) and return it normalized: no BOM, `\n` line ends, and a NOTE
-/// marking it machine-generated.
+/// Check that `text` is WebVTT with at least one well-formed cue (`start --> end`, end after start) and return it
+/// normalized: no BOM, `\n` line ends, and a NOTE marking it machine-generated.
 pub fn validate_vtt(text: &str) -> Result<String, String> {
     if text.len() > MAX_VTT_BYTES {
         return Err(format!("larger than {MAX_VTT_BYTES} bytes"));

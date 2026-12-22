@@ -1,20 +1,5 @@
-//! Resumable uploads (spec: "POST /v1/uploads: create a resumable (tus) upload that
-//! lands in a chosen connection"; "tus resumable upload edge streaming into the
-//! customer's bucket via multipart upload"; Phase 1 week 12: "Upload a 5 GB file
-//! over a flaky link and resume").
-//!
-//! `POST /v1/uploads` (API key) creates the upload and returns its tus URL. The URL
-//! carries a capability for that one upload, so a browser can upload without an
-//! API key. The tus endpoints (core protocol 1.0.0 plus termination) stream PATCH
-//! bodies straight into an OpenDAL multipart writer for
-//! `<root>/uploads/<upload id>/<filename>`; nothing is staged on local disk.
-//!
-//! The writer lives in this process. A dropped connection only loses what was in
-//! flight: `HEAD` reports the offset reached and the client resumes from there. If
-//! the process restarts, the multipart upload is gone: `HEAD` then reports offset 0
-//! and the client starts over (tus clients do this on their own). Running several
-//! API nodes needs sticky routing per upload (or provider multipart APIs, which
-//! OpenDAL does not expose yet).
+//! Resumable uploads (spec: "POST /v1/uploads: create a resumable (tus) upload that lands in a chosen connection";
+//! "tus resumable upload edge streaming into the customer's bucket via multipart upload";
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -191,7 +176,7 @@ fn tus_status(status: StatusCode, offset: Option<u64>, length: Option<u64>) -> R
 fn authorize(state: &AppState, id: Uuid, u: Option<&String>) -> Option<Uuid> {
     let (t, cap) = u?.split_once('.')?;
     let tenant = Uuid::parse_str(t).ok()?;
-    tessera_tokens::check_capability(&state.config.edge_key, &capability_scope(tenant, id), cap)
+    state.config.check_capability(&capability_scope(tenant, id), cap)
         .then_some(tenant)
 }
 
@@ -237,9 +222,8 @@ async fn tus(
     let result = match method {
         axum::http::Method::HEAD => head(&state, tenant, id).await,
         axum::http::Method::PATCH => {
-            // Run the body loop in its own task: if the client drops the connection
-            // the handler is cancelled, but the writer must finish its current part
-            // cleanly and the offset must be kept for the resume.
+            // Run the body loop in its own task: if the client drops the connection the handler is cancelled, but the
+            // writer must finish its current part cleanly and the offset must be kept for the resume.
             let st = state.clone();
             match tokio::spawn(async move { patch(&st, tenant, id, &headers, body).await }).await {
                 Ok(r) => r,

@@ -1,12 +1,4 @@
 //! Running ffmpeg for a job.
-//!
-//! Spec: "Workers: one microVM per job, no network, wiped after the job" and
-//! "ffmpeg runs sandboxed and pinned to a patched release". Firecracker is Linux
-//! only; until the Linux worker image exists, the sandbox is a child process that:
-//! - runs in a per-job scratch directory that the worker deletes afterwards;
-//! - may only read the loopback range proxy or local files (`-protocol_whitelist`)
-//!   through whitelisted demuxers (`-format_whitelist`), with stdin closed;
-//! - is killed on timeout or when the job is cancelled (`kill_on_drop`).
 
 use std::path::Path;
 use std::time::{Duration, Instant};

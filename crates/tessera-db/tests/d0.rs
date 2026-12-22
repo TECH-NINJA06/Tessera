@@ -256,7 +256,7 @@ async fn idempotency_claims() {
     assert!(matches!(idempotency::claim(&mut tx, a, "k1", b"fp").await.unwrap(), Claim::Proceed));
     assert!(matches!(idempotency::claim(&mut tx, a, "k1", b"fp").await.unwrap(), Claim::InProgress));
     assert!(matches!(idempotency::claim(&mut tx, a, "k1", b"other").await.unwrap(), Claim::Mismatch));
-    idempotency::complete(&mut tx, a, "k1", 201, &json!({"content-type": "application/json"}), b"{}")
+    idempotency::complete(&mut tx, a, "k1", 201, &json!({"content-type": "application/json"}), b"{}", false)
         .await
         .unwrap();
     match idempotency::claim(&mut tx, a, "k1", b"fp").await.unwrap() {

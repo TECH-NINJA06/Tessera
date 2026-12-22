@@ -1,0 +1,10 @@
+DROP FUNCTION IF EXISTS tessera_delete_tenant(uuid);
+DROP FUNCTION IF EXISTS tessera_deletion_receipt(uuid);
+DROP TABLE IF EXISTS deletion_receipts;
+DROP TABLE IF EXISTS deletion_requests;
+ALTER TABLE idempotency_keys DROP COLUMN IF EXISTS sealed;
+ALTER TABLE webhook_endpoints DROP COLUMN IF EXISTS previous_secret_expires_at;
+ALTER TABLE webhook_endpoints DROP COLUMN IF EXISTS previous_secret;
+DROP FUNCTION IF EXISTS tessera_worker_lookup(uuid);
+DROP TABLE IF EXISTS credential_grants;
+DROP TABLE IF EXISTS workers;

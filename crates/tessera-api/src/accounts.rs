@@ -1,15 +1,4 @@
 //! Self-serve accounts (Phase 2 week 23; spec: "Sign-up, email verification").
-//!
-//! - `POST /v1/signup {email, password, organization}` (no auth): a tenant, its
-//!   owner and a first API key, plus a dashboard session. The API key secret is
-//!   shown once.
-//! - Email verification: a one-time link (`/verify-email?token=`). Until an email is
-//!   verified, the account can connect storage but not process or publish video.
-//!   Mail delivery is not wired yet: in development mode the link is in the sign-up
-//!   response; otherwise the operator must configure mail before opening sign-up.
-//! - `POST /v1/login {email, password}` (no auth): a session token (`ses_…`, 7 days)
-//!   that authenticates like an API key; `POST /v1/logout` revokes it.
-//! - Rate limits: sign-ups per minute per process, and login attempts per email.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -38,7 +27,11 @@ use crate::ts;
 
 const SESSION_FOR: time::Duration = time::Duration::days(7);
 const SIGNUPS_PER_MINUTE: u32 = 20;
+const SIGNUPS_PER_ADDRESS_MINUTE: u32 = 5;
 const LOGINS_PER_EMAIL_MINUTE: u32 = 10;
+const LOGINS_PER_ADDRESS_MINUTE: u32 = 60;
+/// Counters a limiter keeps at most.
+pub const LIMITER_CAPACITY: usize = 100_000;
 
 /// Simple per-process fixed-window limiter.
 #[derive(Default)]
@@ -47,8 +40,13 @@ pub struct Limiter(Mutex<HashMap<String, (Instant, u32)>>);
 impl Limiter {
     pub fn allow(&self, key: &str, per_minute: u32) -> bool {
         let mut m = self.0.lock().unwrap();
-        if m.len() > 100_000 {
-            m.clear();
+        if m.len() >= LIMITER_CAPACITY && !m.contains_key(key) {
+            // Forget only finished windows; a live counter is never dropped. Still
+            // full: refuse new keys until windows end (fail closed).
+            m.retain(|_, (t, _)| t.elapsed() <= Duration::from_secs(60));
+            if m.len() >= LIMITER_CAPACITY {
+                return false;
+            }
         }
         let e = m.entry(key.to_string()).or_insert((Instant::now(), 0));
         if e.0.elapsed() > Duration::from_secs(60) {
@@ -73,7 +71,7 @@ fn hash_password(pw: &str) -> Result<String, Problem> {
         .map_err(|e| Problem::internal(e.to_string()))
 }
 
-fn password_ok(pw: &str, hash: &str) -> bool {
+pub(crate) fn password_ok(pw: &str, hash: &str) -> bool {
     PasswordHash::new(hash).is_ok_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
 }
 
@@ -92,8 +90,20 @@ pub struct SignupRequest {
     pub organization: Option<String>,
 }
 
-pub async fn signup(State(state): State<AppState>, ApiJson(req): ApiJson<SignupRequest>) -> Result<impl IntoResponse, Problem> {
-    if !state.signup_limiter.allow("signup", SIGNUPS_PER_MINUTE) {
+/// The client's address (the TCP peer), when the server records it.
+pub struct ClientAddr(pub Option<std::net::IpAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(ClientAddr(parts.extensions.get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|c| c.0.ip())))
+    }
+}
+
+pub async fn signup(State(state): State<AppState>, addr: ClientAddr, ApiJson(req): ApiJson<SignupRequest>) -> Result<impl IntoResponse, Problem> {
+    let per_address = addr.0.is_none_or(|ip| state.signup_limiter.allow(&format!("signup-ip:{ip}"), SIGNUPS_PER_ADDRESS_MINUTE));
+    if !per_address || !state.signup_limiter.allow("signup", SIGNUPS_PER_MINUTE) {
         return Err(Problem::new(StatusCode::TOO_MANY_REQUESTS, "signup.rate_limited", "Too many sign-ups").detail("try again in a minute"));
     }
     let email = req.email.trim().to_lowercase();
@@ -192,9 +202,10 @@ pub struct LoginRequest {
     pub password: SecretString,
 }
 
-pub async fn login(State(state): State<AppState>, ApiJson(req): ApiJson<LoginRequest>) -> Result<Json<Value>, Problem> {
+pub async fn login(State(state): State<AppState>, addr: ClientAddr, ApiJson(req): ApiJson<LoginRequest>) -> Result<Json<Value>, Problem> {
     let email = req.email.trim().to_lowercase();
-    if !state.signup_limiter.allow(&format!("login:{email}"), LOGINS_PER_EMAIL_MINUTE) {
+    let per_address = addr.0.is_none_or(|ip| state.signup_limiter.allow(&format!("login-ip:{ip}"), LOGINS_PER_ADDRESS_MINUTE));
+    if !per_address || !state.signup_limiter.allow(&format!("login:{email}"), LOGINS_PER_EMAIL_MINUTE) {
         return Err(Problem::new(StatusCode::TOO_MANY_REQUESTS, "login.rate_limited", "Too many attempts"));
     }
     let wrong = || Problem::new(StatusCode::UNAUTHORIZED, "login.invalid", "Wrong email or password");

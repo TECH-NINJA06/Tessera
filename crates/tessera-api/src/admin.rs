@@ -22,7 +22,17 @@ pub async fn create_tenant(
     keys: &KeyWrapper,
     name: &str,
 ) -> anyhow::Result<CreatedTenant> {
-    let tenant_id = new_id();
+    create_tenant_with_id(owner, keys, new_id(), name).await
+}
+
+/// Re-create a tenant under the id it had before D0 was lost (the `tenant_id` in its `tessera.json` records), so analytics, invoices and support
+/// history keep pointing at it; then `admin rebuild-d0` restores its assets (week 34).
+pub async fn create_tenant_with_id(
+    owner: &PgPool,
+    keys: &KeyWrapper,
+    tenant_id: Uuid,
+    name: &str,
+) -> anyhow::Result<CreatedTenant> {
     let dek = DataKey::generate();
     let wrapped = keys.wrap(tenant_id, &dek).await?;
     drop(dek);

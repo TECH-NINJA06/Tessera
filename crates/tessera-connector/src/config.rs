@@ -1,20 +1,4 @@
 //! Connection configuration.
-//!
-//! Connections are described in a TOML file (by convention `connections.local.toml`,
-//! which is gitignored). Option values may reference environment variables as
-//! `${NAME}` so that secrets never live in the file itself.
-//!
-//! ```toml
-//! [connections.r2]
-//! scheme = "s3"
-//! [connections.r2.options]
-//! bucket = "my-bucket"
-//! endpoint = "https://<account>.r2.cloudflarestorage.com"
-//! region = "auto"
-//! access_key_id = "${R2_ACCESS_KEY_ID}"
-//! secret_access_key = "${R2_SECRET_ACCESS_KEY}"
-//! root = "/tessera"
-//! ```
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -57,9 +41,8 @@ pub struct ConnectionConfig {
     /// Quota budget overrides for this connection.
     #[serde(default)]
     pub quota: Option<QuotaConfig>,
-    /// Optional second set of options with the *same credentials* rooted outside the
-    /// Tessera prefix. The conformance kit uses it to confirm that writes outside the
-    /// prefix are denied (spec: "Credentials", least privilege).
+    /// Optional second set of options with the *same credentials* rooted outside the Tessera prefix. The conformance
+    /// kit uses it to confirm that writes outside the prefix are denied (spec: "Credentials", least privilege).
     #[serde(default)]
     pub outside_probe: Option<OutsideProbe>,
 }
@@ -109,9 +92,8 @@ impl ConnectionsFile {
         Self::parse_with(text, &Secrets::default())
     }
 
-    /// Parse and resolve `${NAME}`. A connection with an unresolvable reference is
-    /// moved to `unavailable` instead of failing the whole file. An `outside_probe`
-    /// that cannot be resolved is dropped (the scope check is then skipped).
+    /// Parse and resolve `${NAME}`. A connection with an unresolvable reference is moved to `unavailable` instead of
+    /// failing the whole file.
     pub fn parse_with(text: &str, secrets: &Secrets) -> anyhow::Result<Self> {
         let parsed: ConnectionsFile = toml::from_str(text)?;
         let mut file = ConnectionsFile {

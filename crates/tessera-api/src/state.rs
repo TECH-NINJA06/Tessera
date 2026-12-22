@@ -15,18 +15,18 @@ use crate::problem::Problem;
 
 #[derive(Debug, Clone)]
 pub struct ApiConfig {
-    /// Development mode. Allows what a hosted service must refuse:
-    /// - `fs` connections (a directory on the API host);
-    /// - `http://` and private-address endpoints (local MinIO/RustFS);
-    /// - credentials that can write outside the Tessera root (a warning, not a
-    ///   failure: local S3 emulators usually run with root credentials).
+    /// Development mode. Allows what a hosted service must refuse: `fs` connections (a directory on the API host);
+    /// `http://` and private-address endpoints (local MinIO/RustFS);
     pub dev_mode: bool,
     /// Upper bound on one conformance run.
     pub verify_timeout: Duration,
     /// Conformance runs allowed at once (each one does real provider I/O).
     pub max_concurrent_verifications: usize,
-    /// HMAC key for the edge's derived segment tokens.
+    /// HMAC key for the edge's derived segment tokens (and upload capabilities).
     pub edge_key: Vec<u8>,
+    /// Earlier edge keys that still verify during a rotation (week 33): tokens and upload URLs made before the switch
+    /// keep working until these are removed (`TESSERA_EDGE_KEYS_PREVIOUS`).
+    pub edge_keys_previous: Vec<Vec<u8>>,
     /// Public base URL of the playback edge (for URLs in API responses).
     pub edge_base_url: Option<String>,
     /// CDN in front of one bucket (Phase 1 direct-origin delivery).
@@ -44,12 +44,19 @@ pub struct ApiConfig {
     pub steering_ttl_s: u32,
     /// Regions and this API's own (Phase 3 week 30). Empty: one unnamed region.
     pub regions: tessera_core::region::Regions,
-    /// Each region's shield cluster: the edge reads media of a connection homed in
-    /// a region through that region's shield (spec: "shields are placed in the
-    /// customer's region by default"). A region without one is read directly.
+    /// Each region's shield cluster: the edge reads media of a connection homed in a region through that region's shield (spec: "shields are
+    /// placed in the customer's region by default"). A region without one is read directly.
     pub shields: HashMap<String, ShieldCluster>,
     /// Share of playback sessions traced (spec: "a sampled trace per playback session").
     pub playback_trace_sample: f64,
+    /// Bearer key Prometheus sends to `/_metrics` (`TESSERA_METRICS_KEY`; week 35).
+    /// `None`: `/_metrics` is off, except in development mode.
+    pub metrics_key: Option<tessera_core::SecretString>,
+    /// Bearer key for the operators' incident routes (`TESSERA_OPS_KEY`). `None`:
+    /// they are off, except in development mode.
+    pub ops_key: Option<tessera_core::SecretString>,
+    /// This node's name in status samples (`TESSERA_NODE_ID`, else the host name).
+    pub node_id: String,
 }
 
 /// One region's shield cluster: any node routes a request to its owner.
@@ -116,6 +123,34 @@ pub struct CdnConfig {
     pub bucket: String,
 }
 
+impl ApiConfig {
+    /// Keys that verify edge tokens: the signing key first, then the previous ones.
+    pub fn edge_keys(&self) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(self.edge_key.as_slice()).chain(self.edge_keys_previous.iter().map(Vec::as_slice))
+    }
+
+    /// A derived token under any accepted edge key: (revision, expiry).
+    pub fn check_derived(&self, pid: &str, token: &str, now: i64) -> Result<(Uuid, i64), tessera_tokens::TokenError> {
+        let mut first = None;
+        for k in self.edge_keys() {
+            match tessera_tokens::check_derived_full(k, pid, token, now) {
+                Ok(v) => return Ok(v),
+                // The signature matched: the answer is final.
+                Err(tessera_tokens::TokenError::Expired) => return Err(tessera_tokens::TokenError::Expired),
+                Err(e) => {
+                    first.get_or_insert(e);
+                }
+            }
+        }
+        Err(first.unwrap_or(tessera_tokens::TokenError::Malformed))
+    }
+
+    /// An upload capability under any accepted edge key.
+    pub fn check_capability(&self, scope: &str, cap: &str) -> bool {
+        self.edge_keys().any(|k| tessera_tokens::check_capability(k, scope, cap))
+    }
+}
+
 impl Default for ApiConfig {
     fn default() -> Self {
         ApiConfig {
@@ -123,6 +158,7 @@ impl Default for ApiConfig {
             verify_timeout: Duration::from_secs(300),
             max_concurrent_verifications: 4,
             edge_key: tessera_core::ids::random_token(32).into_bytes(),
+            edge_keys_previous: vec![],
             edge_base_url: None,
             cdn: None,
             google: None,
@@ -132,6 +168,12 @@ impl Default for ApiConfig {
             regions: Default::default(),
             shields: HashMap::new(),
             playback_trace_sample: 0.01,
+            metrics_key: None,
+            ops_key: None,
+            node_id: std::env::var("TESSERA_NODE_ID")
+                .or_else(|_| std::env::var("COMPUTERNAME"))
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "api".into()),
         }
     }
 }
@@ -161,11 +203,15 @@ pub struct Inner {
     /// Google connect flows waiting for their callback: state nonce -> pending.
     pub(crate) google_pending: Mutex<HashMap<String, crate::oauth::Pending>>,
     /// Sign-up and login rate limits.
-    pub(crate) signup_limiter: crate::accounts::Limiter,
+    pub signup_limiter: crate::accounts::Limiter,
     /// Free-tier delivery check per tenant: (checked at, over the limit).
     pub(crate) delivery_gate: Mutex<HashMap<Uuid, (Instant, bool)>>,
     /// One D3 eviction or re-materialization at a time per revision.
     d3_locks: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+    /// Customer-origin outages this node has open (week 35).
+    pub(crate) origin: crate::origin::Tracker,
+    /// The status sampler's previous SLI counters: sli -> (good, total).
+    pub(crate) slo_last: Mutex<HashMap<&'static str, (f64, f64)>>,
 }
 
 impl Deref for AppState {
@@ -198,6 +244,8 @@ impl AppState {
             signup_limiter: Default::default(),
             delivery_gate: Mutex::new(HashMap::new()),
             d3_locks: Mutex::new(HashMap::new()),
+            origin: Default::default(),
+            slo_last: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -254,6 +302,14 @@ impl AppState {
             m.retain(|_, l| Arc::strong_count(l) > 1);
         }
         m.entry(revision).or_default().clone()
+    }
+
+    /// Drop everything this process keeps for a tenant (account deletion): opened
+    /// connections (which hold credentials), resolved playback targets, CDNs.
+    pub fn forget_tenant(&self, tenant: Uuid) {
+        self.connections.lock().unwrap().retain(|(t, _), _| *t != tenant);
+        self.edge_cache.invalidate();
+        self.cdns.invalidate(tenant);
     }
 
     pub(crate) fn forget_connection(&self, tenant: Uuid, id: Uuid) {

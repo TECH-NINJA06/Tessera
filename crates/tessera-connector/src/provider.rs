@@ -1,10 +1,5 @@
-//! Tenant connections: provider-specific options, their validation, the OpenDAL
-//! option map, and opening a connection from its sealed D0 form.
-//!
-//! Tenants never pass OpenDAL options directly. The API accepts a fixed set of
-//! fields per provider and builds the map itself, so a tenant cannot, for example,
-//! set GCS `credential_path` to read a file on the server, or leave S3 credentials
-//! empty and inherit the server's own AWS credentials from its environment.
+//! Tenant connections: provider-specific options, their validation, the OpenDAL option map, and opening a connection
+//! from its sealed D0 form.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -297,12 +292,8 @@ fn valid_token(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// Endpoints must be https and public. Development mode also allows http and
-/// loopback/private addresses (local MinIO or RustFS).
-///
-/// Literal addresses are checked here; a hostname that *resolves* to a private
-/// address needs a resolver-level check in the connector's HTTP client (TODO before
-/// a hosted beta).
+/// Endpoints must be https and public. Development mode also allows http and loopback/private addresses (local MinIO
+/// or RustFS).
 pub fn check_endpoint(e: &str, dev_mode: bool) -> Result<(), String> {
     let url = url::Url::parse(e).map_err(|_| "not a valid URL".to_string())?;
     match url.scheme() {
@@ -320,14 +311,7 @@ pub fn check_endpoint(e: &str, dev_mode: bool) -> Result<(), String> {
     if !dev_mode {
         let h = host.trim_start_matches('[').trim_end_matches(']');
         let private = match h.parse::<IpAddr>() {
-            Ok(IpAddr::V4(v4)) => {
-                v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-                    || v4.is_broadcast() || v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64
-            }
-            Ok(IpAddr::V6(v6)) => {
-                v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00
-                    || (v6.segments()[0] & 0xffc0) == 0xfe80
-            }
+            Ok(ip) => !crate::egress::is_public(ip),
             Err(_) => h.eq_ignore_ascii_case("localhost") || h.ends_with(".localhost") || h.ends_with(".internal"),
         };
         if private {
@@ -337,45 +321,15 @@ pub fn check_endpoint(e: &str, dev_mode: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn is_private(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6.to_ipv4_mapped().is_some_and(|v4| is_private(IpAddr::V4(v4)))
-        }
-    }
-}
-
-/// Resolve a custom endpoint's host and refuse private, loopback and link-local
-/// addresses (SSRF: a tenant must not point Tessera at internal services). Run at
-/// creation and before every verification, so a name re-pointed later is caught
-/// at the next check.
+/// Resolve a custom endpoint's host and refuse private, loopback and link-local addresses (SSRF: a tenant must not
+/// point Tessera at internal services). Run at creation and before every verification;
 pub async fn check_endpoint_resolves(endpoint: &str) -> Result<(), String> {
     let url = url::Url::parse(endpoint).map_err(|_| "not a valid URL".to_string())?;
-    let host = url.host_str().ok_or("has no host")?.trim_start_matches('[').trim_end_matches(']').to_string();
+    let host = url.host_str().ok_or("has no host")?.to_string();
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<_> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|e| format!("does not resolve ({e})"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err("does not resolve".into());
-    }
-    if let Some(a) = addrs.iter().find(|a| is_private(a.ip())) {
-        return Err(format!("resolves to a private address ({})", a.ip()));
-    }
-    Ok(())
+    crate::egress::resolve_public(&host, port).await.map(|_| ()).map_err(|e| {
+        if e.contains("non-public") || e.contains("not a public") { format!("resolves to a private address ({e})") } else { e }
+    })
 }
 
 /// The OpenDAL option map. Object stores are rooted at the bucket root: sources
@@ -486,26 +440,45 @@ pub struct SealedConnection<'a> {
     pub capabilities: Option<&'a Value>,
 }
 
-/// Unseal the credentials and open the connection. Credentials exist in clear only
-/// inside the returned values (spec: "decrypted only inside the connector process").
-/// `with_scope_probe` arms the conformance kit's write-outside-the-root check.
+/// Unseal the credentials and open the connection. Credentials exist in clear only inside the returned values (spec:
+/// "decrypted only inside the connector process").
 pub fn open_sealed(
     s: &SealedConnection<'_>,
     dek: &tessera_core::vault::DataKey,
     with_scope_probe: bool,
 ) -> Result<(crate::Connection, Credentials), OpenError> {
     use tessera_core::vault;
+    let sealed = s
+        .credentials
+        .ok_or_else(|| OpenError::Corrupt("no credentials (deleted connection?)".into()))?;
+    let plain = vault::open(dek, &vault::credentials_aad(s.tenant_id, s.id), sealed)?;
+    open_unsealed(s, &plain, with_scope_probe)
+}
+
+/// The credentials of a connection, unsealed (the credential broker hands them to a
+/// worker inside a grant sealed for it).
+pub fn unseal_credentials(s: &SealedConnection<'_>, dek: &tessera_core::vault::DataKey) -> Result<Zeroizing<Vec<u8>>, OpenError> {
+    use tessera_core::vault;
+    let sealed = s
+        .credentials
+        .ok_or_else(|| OpenError::Corrupt("no credentials (deleted connection?)".into()))?;
+    Ok(vault::open(dek, &vault::credentials_aad(s.tenant_id, s.id), sealed)?)
+}
+
+/// [`open_sealed`] with credentials already in clear (`s.credentials` is ignored):
+/// how a worker opens a connection from a credential grant.
+pub fn open_unsealed(
+    s: &SealedConnection<'_>,
+    plain: &[u8],
+    with_scope_probe: bool,
+) -> Result<(crate::Connection, Credentials), OpenError> {
     let provider: Provider = s
         .provider
         .parse()
         .map_err(|e| OpenError::Corrupt(format!("provider: {e}")))?;
     let options: ConnectionOptions = serde_json::from_value(s.options.clone())
         .map_err(|e| OpenError::Corrupt(format!("options: {e}")))?;
-    let sealed = s
-        .credentials
-        .ok_or_else(|| OpenError::Corrupt("no credentials (deleted connection?)".into()))?;
-    let plain = vault::open(dek, &vault::credentials_aad(s.tenant_id, s.id), sealed)?;
-    let creds = Credentials::from_sealable(&plain)
+    let creds = Credentials::from_sealable(plain)
         .map_err(|e| OpenError::Corrupt(format!("credentials: {e}")))?;
     let map = opendal_options(provider, &options, &creds);
     // drive.file cannot be narrowed to one folder (it reaches what the app created or

@@ -1,21 +1,5 @@
-//! The streaming copies of Drive and agent videos, and agents going offline (Phase 3
-//! week 28; spec: "Tier B/C: the shield reads from D3 pinned renditions; it touches the
-//! drive or the agent only to refill D3").
-//!
-//! - D3 is the customer's own bucket (`streaming_connection_id`): Tessera hosts no
-//!   media, so there are no storage quotas or prices ([`store_of`]).
-//! - Eviction is the customer's choice, off by default: with `streaming_idle_days` set,
-//!   a revision nobody played for that long leaves the bucket, but only when the
-//!   customer holds a full copy: Tier B (the drive archive is written at commit) or
-//!   Tier C with its write-back confirmed, and only after that copy was compared with
-//!   the bucket's ([`evict_idle`]). The next play copies it back first
-//!   ([`ensure_resident`]); while an agent is away its revisions are not evicted.
-//! - Metrics: usage events `streaming.bytes_evicted`, `streaming.objects_evicted` and
-//!   `streaming.bytes_restored`; [`usage_view`] adds the position to `GET /v1/usage`.
-//! - Offline agents: an agent offline for over [`AGENT_OFFLINE_ALERT`] marks its
-//!   connection unhealthy (`health.code = agent.offline`) and fires
-//!   `connection.unhealthy`; the mark clears when it reconnects. Playback is never
-//!   affected, ingest pauses, write-back queues.
+//! The streaming copies of Drive and agent videos, and agents going offline (Phase 3 week 28; spec: "Tier B/C: the
+//! shield reads from D3 pinned renditions; it touches the drive or the agent only to refill D3").
 
 use std::time::Duration;
 
@@ -76,9 +60,8 @@ fn d3_error(e: impl std::fmt::Display) -> Problem {
     Problem::new(StatusCode::BAD_GATEWAY, "storage.error", "Streaming bucket error").detail(e.to_string())
 }
 
-/// Before serving a revision from D3: note the play (retention), and if the copy was
-/// evicted bring it back from the customer's storage (the agent's folder, the drive
-/// archive). One copy at a time per revision, also across processes.
+/// Before serving a revision from D3: note the play (retention), and if the copy was evicted bring it back from the customer's storage (the
+/// agent's folder, the drive archive). One copy at a time per revision, also across processes.
 pub async fn ensure_resident(state: &AppState, tenant: Uuid, asset: Uuid, conn_row: &ConnectionRow, rev: Uuid) -> Result<(), Problem> {
     let mut tx = state.db.tenant_tx(tenant).await?;
     let row = tessera_db::d3::get(&mut tx, tenant, rev).await?;
@@ -200,9 +183,8 @@ pub struct Evicted {
     pub errors: usize,
 }
 
-/// Delete D3 copies idle past their tenant's period. Each is compared with the
-/// customer's folder first: the same files with the same sizes and the same commit
-/// record; a Tier C folder that lost some is written back again instead.
+/// Delete D3 copies idle past their tenant's period. Each is compared with the customer's folder first: the same files with the same sizes and
+/// the same commit record; a Tier C folder that lost some is written back again instead.
 pub async fn evict_idle(state: &AppState) -> Result<Evicted, Problem> {
     let mut out = Evicted::default();
     let mut c = state.db.pool().acquire().await?;
@@ -310,6 +292,8 @@ pub async fn agent_health(state: &AppState, after: Duration) -> Result<(usize, u
             out.0 += 1;
             tracing::warn!(%tenant, connection = %id, "agent offline: connection.unhealthy");
         } else {
+            // Back online: its storage outage, if one was open, is over too.
+            tessera_db::status::resolve_origin(&mut tx, tenant, id).await?;
             out.1 += 1;
         }
         tx.commit().await?;
@@ -319,7 +303,7 @@ pub async fn agent_health(state: &AppState, after: Duration) -> Result<(usize, u
 
 /// Run due write-backs (Tier C outputs to the customer's folder).
 pub async fn run_writebacks(state: &AppState) -> Result<tessera_workflow::writeback::WritebackReport, Problem> {
-    tessera_workflow::writeback::run(&state.db, &state.keys, None).await.map_err(Problem::internal)
+    tessera_workflow::writeback::run(&state.db, &tessera_workflow::CredentialSource::Vault(state.keys.clone()), None).await.map_err(Problem::internal)
 }
 
 /// Delete a Tessera folder in the customer's storage: through the agent for Tier C

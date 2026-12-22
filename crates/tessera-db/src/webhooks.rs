@@ -1,7 +1,4 @@
 //! Webhook outbox, endpoints and deliveries (Phase 2 week 22).
-//!
-//! [`emit`] runs inside the transaction of the change it announces: the event and
-//! one pending delivery per subscribed endpoint commit together with the change.
 
 use serde_json::{Value, json};
 use sqlx::types::Json;
@@ -19,7 +16,10 @@ pub const ASSET_SOURCE_CHANGED: &str = "asset.source_changed";
 pub const CONNECTION_UNHEALTHY: &str = "connection.unhealthy";
 pub const UPLOAD_COMPLETED: &str = "upload.completed";
 pub const WEBHOOK_TEST: &str = "webhook.test";
+/// Account deletion confirmed (week 33): the last event an account's endpoints get.
+pub const ACCOUNT_DELETION_STARTED: &str = "account.deletion_started";
 pub const EVENT_TYPES: &[&str] = &[
+    ACCOUNT_DELETION_STARTED,
     ASSET_CREATED,
     ASSET_FAST_START_READY,
     ASSET_READY,
@@ -89,6 +89,52 @@ pub struct EndpointRow {
     pub state: String,
     pub created_at: OffsetDateTime,
     pub deleted_at: Option<OffsetDateTime>,
+    /// Rotation (week 33): the secret before the last rotation, sealed, still
+    /// signing until `previous_secret_expires_at`.
+    pub previous_secret: Option<Vec<u8>>,
+    pub previous_secret_expires_at: Option<OffsetDateTime>,
+}
+
+/// Rotate an endpoint's secret: the old one keeps signing (second signature) until
+/// `overlap_until`.
+pub async fn rotate_secret(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    id: Uuid,
+    sealed_new: &[u8],
+    sealed_previous: &[u8],
+    overlap_until: OffsetDateTime,
+) -> Result<Option<EndpointRow>, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE webhook_endpoints SET secret = $3, previous_secret = $4, previous_secret_expires_at = $5
+         WHERE tenant_id = $1 AND id = $2 AND state = 'active' RETURNING *",
+    )
+    .bind(tenant)
+    .bind(id)
+    .bind(sealed_new)
+    .bind(sealed_previous)
+    .bind(overlap_until)
+    .fetch_optional(conn)
+    .await
+}
+
+/// Every endpoint of a tenant with its sealed secrets (data-key rotation).
+pub async fn all_secrets(conn: &mut PgConnection, tenant: Uuid) -> Result<Vec<(Uuid, Vec<u8>, Option<Vec<u8>>)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, secret, previous_secret FROM webhook_endpoints WHERE tenant_id = $1 FOR UPDATE")
+        .bind(tenant)
+        .fetch_all(conn)
+        .await
+}
+
+pub async fn set_secrets(conn: &mut PgConnection, tenant: Uuid, id: Uuid, secret: &[u8], previous: Option<&[u8]>) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE webhook_endpoints SET secret = $3, previous_secret = $4 WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(id)
+        .bind(secret)
+        .bind(previous)
+        .execute(conn)
+        .await
+        .map(|_| ())
 }
 
 pub async fn insert_endpoint(

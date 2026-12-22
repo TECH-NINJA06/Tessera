@@ -1,16 +1,4 @@
 //! Just enough ISO BMFF to re-cut ffmpeg's fragmented MP4 into CMAF segments.
-//!
-//! The worker asks ffmpeg for single-track fragmented MP4 with
-//! `+empty_moov+default_base_moof+negative_cts_offsets` and one fragment per GOP
-//! (video) or per ~4 s (audio). That gives:
-//! - an init segment (`ftyp` + `moov`) and then `moof`/`mdat` pairs;
-//! - trun version 1 with signed composition offsets, so a fragment's `tfdt` is the
-//!   presentation time of its first (key) frame and no edit list is needed;
-//! - sample data offsets relative to the `moof` (default-base-is-moof), so a
-//!   fragment can be moved to another file unchanged.
-//!
-//! Re-timing a fragment then means patching two fields in place: the `tfdt`
-//! (64-bit) and the `mfhd` sequence number. Nothing changes size.
 
 use bytes::Bytes;
 
@@ -441,10 +429,8 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
     }
 }
 
-/// An init segment made comparable across chunk encodes: `btrt` (bitrate box)
-/// `bufferSizeDB` and `maxBitrate` zeroed. With `delay_moov` (AV1) ffmpeg fills
-/// them from the first fragment it buffered, which differs from chunk to chunk;
-/// both are optional hints (zero means unknown).
+/// An init segment made comparable across chunk encodes: `btrt` (bitrate box) `bufferSizeDB` and `maxBitrate` zeroed.
+/// With `delay_moov` (AV1) ffmpeg fills them from the first fragment it buffered, which differs from chunk to chunk;
 pub fn stable_init(init: &[u8]) -> Vec<u8> {
     let mut out = init.to_vec();
     let mut i = 4;
@@ -459,10 +445,8 @@ pub fn stable_init(init: &[u8]) -> Vec<u8> {
     out
 }
 
-/// RFC 6381 codec string for AV1 from an `av1C` body (AV1-ISOBMFF section 5,
-/// "Codecs Parameter String"): `av01.<profile>.<level><tier>.<bit depth>`, e.g.
-/// `av01.0.04M.08`. `None` when the record is empty (written before the encoder
-/// produced a sequence header) or not version 1.
+/// RFC 6381 codec string for AV1 from an `av1C` body (AV1-ISOBMFF section 5, "Codecs Parameter String"):
+/// `av01.<profile>.<level><tier>.<bit depth>`, e.g. `av01.0.04M.08`.
 pub fn av1_codec(c: &[u8]) -> Option<String> {
     if c.len() < 4 || c[0] != 0x81 {
         return None;

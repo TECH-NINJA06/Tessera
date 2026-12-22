@@ -1,12 +1,5 @@
-//! `tessera-presign`: presigned GET/PUT URLs for one object in the S3 bucket from
-//! `secrets.local.env` (S3_BUCKET, S3_REGION, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY).
-//! Used to hand a benchmark instance its inputs and a place for its results without
-//! giving it credentials. The URL is written to `--out` (never printed: it is a
-//! bearer credential until it expires).
-//!
-//! ```text
-//! tessera-presign put tessera/bench/run1/results.tgz --expires-min 240 --out put.url
-//! ```
+//! `tessera-presign`: presigned GET/PUT URLs for one object in the S3 bucket from `secrets.local.env` (S3_BUCKET,
+//! S3_REGION, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY).
 
 use std::time::Duration;
 
