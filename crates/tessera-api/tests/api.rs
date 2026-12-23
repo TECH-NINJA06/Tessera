@@ -3811,7 +3811,7 @@ async fn every_endpoint_has_a_tested_example() {
             // The emailed link, followed.
             tessera_db::sqlx::query("UPDATE users SET email_verified_at = now()").execute(&t.owner).await.unwrap();
             // Phase 4: the operator turns the AI index and clips on for the scenario's account.
-            tessera_db::sqlx::query("INSERT INTO tenant_features (tenant_id, feature, enabled) SELECT t.id, f, true FROM tenants t, unnest(ARRAY['ai_index', 'semantic_clips']) f").execute(&t.owner).await.unwrap();
+            tessera_db::sqlx::query("INSERT INTO tenant_features (tenant_id, feature, enabled) SELECT t.id, f, true FROM tenants t, unnest(ARRAY['ai_index', 'semantic_clips', 'live']) f").execute(&t.owner).await.unwrap();
         }
         if let Some((wpath, wfill, ptr, want)) = &e.wait {
             let p = fill_path(wpath, wfill, &vars);
@@ -6144,7 +6144,7 @@ async fn w33_tenant_data_key_rotation_reseals_everything() {
 
     let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/account/rotate-data-key", None, None).await;
     assert_eq!(s, StatusCode::OK, "{v}");
-    assert_eq!(v["resealed"], json!({"connections": 1, "webhook_secrets": 1, "cdn_keys": 1, "idempotent_responses": 1}));
+    assert_eq!(v["resealed"], json!({"connections": 1, "webhook_secrets": 1, "cdn_keys": 1, "idempotent_responses": 1, "drm_keys": 0}));
     // The old data key opens nothing any more; the new one opens everything.
     let mut tx = env.state.db.tenant_read_tx(t.id).await.unwrap();
     let row = tessera_db::connections::get(&mut tx, t.id, conn.parse().unwrap()).await.unwrap().unwrap();
@@ -9483,5 +9483,1165 @@ async fn per_title_ladder_for_a_simple_source_plays_through_the_edge() {
     assert!(objects > materialized.len(), "{objects}");
     let u = url.clone();
     assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 200);
+    env.t.cleanup().await;
+}
+
+// ---- Phase 5: smart TV and casting ----
+
+/// Every URI a playlist lists, resolved against its URL (media lines and `URI="..."` attributes).
+fn playlist_uris(url: &reqwest::Url, text: &str) -> Vec<reqwest::Url> {
+    text.lines()
+        .filter_map(|line| match line.strip_prefix('#') {
+            None => Some(line.trim()).filter(|l| !l.is_empty()),
+            Some(tag) => tag.split("URI=\"").nth(1).and_then(|u| u.split('"').next()),
+        })
+        .map(|u| url.join(u).unwrap())
+        .collect()
+}
+
+/// A receiver that sends no headers or cookies (Apple TV over AirPlay, Roku, a Cast device): it fetches the master,
+/// every playlist and every object with only the URLs it was given. Returns (playlists, objects).
+async fn device_crawl(http: &reqwest::Client, master: &str) -> (usize, usize) {
+    let (mut todo, mut seen) = (vec![reqwest::Url::parse(master).unwrap()], std::collections::HashSet::new());
+    let (mut playlists, mut objects) = (0, 0);
+    while let Some(url) = todo.pop() {
+        if !seen.insert(url.clone()) {
+            continue;
+        }
+        let q = url.query().unwrap_or("");
+        assert!(q.contains("t=") || q.contains("token="), "a URL without its token: {url}");
+        let r = http.get(url.clone()).send().await.unwrap();
+        assert_eq!(r.status(), 200, "{url}");
+        assert!(r.headers().get("set-cookie").is_none(), "no cookies: {url}");
+        if !url.path().ends_with(".m3u8") {
+            objects += 1;
+            r.bytes().await.unwrap();
+            continue;
+        }
+        playlists += 1;
+        todo.extend(playlist_uris(&url, &r.text().await.unwrap()));
+    }
+    (playlists, objects)
+}
+
+/// Phase 5, "tokens in URL for devices without header support": device URLs play through the edge with nothing but
+/// the URLs (HLS and DASH, ffprobe as the player); expired, tampered and other-ID tokens are refused; P2P is off for
+/// devices; the Cast receiver origin passes origin lists, with range preflights; the receiver page is served.
+#[tokio::test]
+async fn device_urls_play_without_headers_or_cookies() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let receiver = "https://cast.tessera.example".to_string();
+    let config = ApiConfig { edge_base_url: Some(base.clone()), cast_receiver_origins: vec![receiver.clone()], ..Default::default() };
+    let Some((env, _, _)) = Env::build_config(true, Mode::Inline, test_media(), config).await else { return };
+    let edge = env.edge.clone();
+    tokio::spawn(async move { axum::serve(listener, edge).await.unwrap() });
+    let t = env.tenant("tv").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("v.mp4"), "640x360", 8).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "v.mp4"})), None).await;
+    let asset = v["id"].as_str().unwrap().to_string();
+    let new_id = |body: Value| {
+        let env = &env;
+        let t = &t;
+        async move {
+            let (s, _, pb) = env.call(Some(t), Method::POST, "/v1/playback-ids", Some(body), None).await;
+            assert_eq!(s, StatusCode::CREATED, "{pb}");
+            pb["id"].as_str().unwrap().to_string()
+        }
+    };
+    let pid = new_id(json!({"asset_id": asset, "policy": "signed"})).await;
+    let other = new_id(json!({"asset_id": asset, "policy": "signed"})).await;
+    let restricted = new_id(json!({"asset_id": asset, "policy": "public", "allowed_origins": ["https://app.example"]})).await;
+    let v = env.until_state(&t, &asset, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+
+    // The customer's backend asks for a device URL (its API key never reaches the TV).
+    let (s, _, d) = env.call(Some(&t), Method::GET, &format!("/v1/playback-ids/{pid}/device-url?ttl=600&device=roku"), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{d}");
+    let token = d["token"].as_str().unwrap().to_string();
+    assert!(token.starts_with("dv1.roku."), "{d}");
+    assert_eq!((d["playback_id"].as_str(), d["device"].as_str(), d["policy"].as_str()), (Some(pid.as_str()), Some("roku"), Some("signed")));
+    assert_eq!(d["hls_url"], json!(format!("{base}/{pid}.m3u8?token={token}")));
+    assert_eq!(d["beacon_url"], json!(format!("{base}/{pid}/beacon")));
+    let left = time::OffsetDateTime::parse(d["expires_at"].as_str().unwrap(), &time::format_description::well_known::Rfc3339).unwrap() - time::OffsetDateTime::now_utc();
+    assert!((590..=601).contains(&left.whole_seconds()), "{left}");
+
+    // A device with no headers and no cookie jar plays it all: every playlist and object URL carries a token.
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let hls = d["hls_url"].as_str().unwrap().to_string();
+    let (playlists, objects) = device_crawl(&http, &hls).await;
+    assert!(playlists >= 3 && objects >= 4, "{playlists} playlists, {objects} objects");
+    eprintln!("device crawl: {playlists} playlists, {objects} objects, all with URL tokens");
+    let u = hls.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 200, "ffprobe plays the device URL");
+    let u = d["dash_url"].as_str().unwrap().to_string();
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 200, "and its DASH URL");
+    let r = http.get(d["thumbnail_url"].as_str().unwrap()).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers()["content-type"].to_str().unwrap()), (200, "image/jpeg"), "posters too (no `aud: t` token needed)");
+    // Beacons need no token: POST text/plain, as the Roku channel and the Cast receiver send them.
+    let r = http.post(d["beacon_url"].as_str().unwrap()).body(json!({"session_id": "roku-0123456789", "event": "start", "startup_ms": 900, "player": "tessera-roku/0.1"}).to_string()).send().await.unwrap();
+    assert_eq!(r.status(), 204);
+
+    // Refusals: expired, tampered, another playback ID's, and the device token on that other ID.
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let expired = tessera_tokens::device::mint(&env.state.config.edge_key, &pid, "roku", now - 1);
+    let refused = |url: String| {
+        let http = http.clone();
+        async move {
+            let r = http.get(url).send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    let (st, body) = refused(format!("{base}/{pid}.m3u8?token={expired}")).await;
+    assert!(st == 403 && body.contains("token.expired"), "{st} {body}");
+    let (st, body) = refused(format!("{base}/{other}.m3u8?token={token}")).await;
+    assert!(st == 403 && body.contains("token.bad_signature"), "scoped to one playback ID: {st} {body}");
+    let longer = token.replacen(&format!(".{}.", token.split('.').nth(2).unwrap()), &format!(".{}.", now + 999_999), 1);
+    assert_eq!(refused(format!("{base}/{pid}.m3u8?token={longer}")).await.0, 403, "the expiry is signed");
+    assert_eq!(refused(format!("{base}/{pid}/thumbnail.jpg?token={expired}")).await.0, 403);
+    // The other ID's own device URL works; asking with bad parameters, for nothing, or for a disabled ID does not.
+    let (s, _, d2) = env.call(Some(&t), Method::GET, &format!("/v1/playback-ids/{other}/device-url"), None, None).await;
+    assert_eq!((s, d2["device"].as_str()), (StatusCode::OK, Some("other")), "{d2}");
+    assert_eq!(refused(d2["hls_url"].as_str().unwrap().to_string()).await.0, 200);
+    for q in ["ttl=59", "ttl=86401", "device=toaster", "token=x"] {
+        let (s, _, p) = env.call(Some(&t), Method::GET, &format!("/v1/playback-ids/{pid}/device-url?{q}"), None, None).await;
+        assert_eq!((s, p["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("device_url.invalid")), "{q}: {p}");
+    }
+    let stranger = env.tenant("stranger").await;
+    assert_eq!(env.call(Some(&stranger), Method::GET, &format!("/v1/playback-ids/{pid}/device-url"), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(env.call(None, Method::GET, &format!("/v1/playback-ids/{pid}/device-url"), None, None).await.0, StatusCode::UNAUTHORIZED);
+    env.call(Some(&t), Method::DELETE, &format!("/v1/playback-ids/{other}"), None, None).await;
+    let (s, _, p) = env.call(Some(&t), Method::GET, &format!("/v1/playback-ids/{other}/device-url"), None, None).await;
+    assert_eq!((s, p["code"].as_str()), (StatusCode::CONFLICT, Some("playback_id.disabled")), "{p}");
+
+    // TVs and receivers never join P2P swarms.
+    let (st, body) = refused(format!("{base}/{pid}/p2p?token={token}")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["reason"], "p2p.device", "{body}");
+
+    // Cast: the receiver's origin passes an origin list; range preflights are answered; range headers are exposed.
+    let r = http.get(format!("{base}/{restricted}.m3u8")).header("origin", &receiver).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.headers()["access-control-allow-origin"].to_str().unwrap()), (200, receiver.as_str()));
+    let master_url = reqwest::Url::parse(&format!("{base}/{restricted}.m3u8")).unwrap();
+    let media = playlist_uris(&master_url, &r.text().await.unwrap()).into_iter().find(|u| u.path().ends_with("/media.m3u8")).unwrap();
+    let text = http.get(media.clone()).header("origin", &receiver).send().await.unwrap().text().await.unwrap();
+    let seg = playlist_uris(&media, &text).into_iter().find(|u| u.path().ends_with(".m4s")).unwrap();
+    let r = http.request(Method::OPTIONS, seg.clone()).header("origin", &receiver).header("access-control-request-method", "GET").header("access-control-request-headers", "range").send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    assert_eq!(r.headers()["access-control-allow-origin"], receiver.as_str());
+    assert!(r.headers()["access-control-allow-headers"].to_str().unwrap().contains("range"));
+    let r = http.get(seg.clone()).header("origin", &receiver).header("range", "bytes=0-99").send().await.unwrap();
+    assert_eq!(r.status(), 206);
+    assert!(r.headers()["access-control-expose-headers"].to_str().unwrap().contains("content-range"));
+    let r = http.request(Method::OPTIONS, seg).header("origin", "https://evil.example").send().await.unwrap();
+    assert_eq!(r.status(), 403, "other origins stay refused");
+    assert_eq!(http.get(format!("{base}/{restricted}.m3u8")).header("origin", "https://evil.example").send().await.unwrap().status(), 403);
+
+    // The Cast Web Receiver: Google's SDK allowed by its CSP, served without cookies.
+    let get = |path: &'static str| {
+        let app = env.app.clone();
+        async move {
+            let resp = app.oneshot(Request::builder().uri(path).body(Body::empty()).unwrap()).await.unwrap();
+            let h = resp.headers().clone();
+            (resp.status(), h, String::from_utf8(to_bytes(resp.into_body(), usize::MAX).await.unwrap().to_vec()).unwrap())
+        }
+    };
+    let (s, h, html) = get("/cast/receiver.html").await;
+    assert_eq!((s, h["content-type"].to_str().unwrap()), (StatusCode::OK, "text/html; charset=utf-8"));
+    let csp = h["content-security-policy"].to_str().unwrap();
+    for want in ["script-src 'self' https://www.gstatic.com", "media-src * data: blob:", "connect-src *", "frame-ancestors 'none'"] {
+        assert!(csp.contains(want), "{want}: {csp}");
+    }
+    assert!(html.contains("cast_receiver_framework.js") && html.contains("/cast/receiver.js"), "{html}");
+    assert!(h.get("set-cookie").is_none());
+    let (s, h, js) = get("/cast/receiver.js").await;
+    assert_eq!((s, h["content-type"].to_str().unwrap()), (StatusCode::OK, "text/javascript; charset=utf-8"));
+    assert!(js.contains("from \"/player.js\"") && js.contains("receiverMedia"));
+    let (_, _, player) = get("/player.js").await;
+    for export in ["export function receiverMedia", "export function castBeaconTarget", "export class QoeTracker"] {
+        assert!(player.contains(export), "{export}");
+    }
+    env.t.cleanup().await;
+}
+
+// ---- Phase 5: DRM ----
+
+/// A multi-DRM vendor stand-in: license and certificate endpoints that record what the edge forwarded.
+#[derive(Default)]
+struct DrmVendor {
+    /// (path, x-vendor-key, x-tessera-kid, body)
+    seen: StdMutex<Vec<(String, Option<String>, Option<String>, Vec<u8>)>>,
+}
+
+async fn drm_vendor(axum::extract::State(v): axum::extract::State<Arc<DrmVendor>>, uri: axum::http::Uri, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> (StatusCode, Vec<u8>) {
+    let h = |n: &str| headers.get(n).and_then(|x| x.to_str().ok()).map(str::to_string);
+    v.seen.lock().unwrap().push((uri.path().to_string(), h("x-vendor-key"), h("x-tessera-kid"), body.to_vec()));
+    let mut out = format!("{}:", uri.path().trim_start_matches('/')).into_bytes();
+    out.extend_from_slice(&body);
+    (StatusCode::OK, out)
+}
+
+async fn drm_serve(router: axum::Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+    base
+}
+
+/// The bytes of a segment (a whole object, or a byte range of a chunk file).
+fn drm_segment(folder: &std::path::Path, s: &tessera_packager::manifest::SegmentRef) -> Vec<u8> {
+    let b = std::fs::read(folder.join(&s.path)).unwrap();
+    let off = s.offset.unwrap_or(0) as usize;
+    b[off..off + s.size as usize].to_vec()
+}
+
+fn drm_mdat(seg: &[u8]) -> Vec<u8> {
+    tessera_packager::mp4::children(seg, 0, seg.len()).unwrap().into_iter().filter(|b| &b.kind == b"mdat").flat_map(|b| seg[b.body..b.end].to_vec()).collect()
+}
+
+/// A rendition's init and every segment as one file.
+fn drm_stitch(folder: &std::path::Path, r: &tessera_packager::manifest::Rendition, out: &std::path::Path) -> std::path::PathBuf {
+    let mut b = std::fs::read(folder.join(&r.init.path)).unwrap();
+    for s in &r.segments {
+        b.extend(drm_segment(folder, s));
+    }
+    std::fs::write(out, &b).unwrap();
+    out.to_path_buf()
+}
+
+fn drm_framemd5(file: &std::path::Path, key: Option<&str>) -> String {
+    let mut c = std::process::Command::new("ffmpeg");
+    c.args(["-v", "error"]);
+    if let Some(k) = key {
+        c.args(["-decryption_key", k]);
+    }
+    let out = c.arg("-i").arg(file).args(["-f", "framemd5", "-"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n")
+}
+
+fn drm_index(folder: &std::path::Path) -> tessera_packager::manifest::Index {
+    serde_json::from_slice(&std::fs::read(folder.join("index.json")).unwrap()).unwrap()
+}
+
+async fn drm_post(url: &str, content_type: &str, body: Vec<u8>) -> (u16, Vec<u8>) {
+    let r = reqwest::Client::new().post(url).header("content-type", content_type).body(body).send().await.unwrap();
+    (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
+}
+
+fn drm_code(b: &[u8]) -> String {
+    serde_json::from_slice::<Value>(b).ok().and_then(|v| v["code"].as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// Phase 5 done-when, as far as runs here: "Protected playback on Chrome, Edge, Safari, Android and iOS". One cbcs
+/// segment set signalled for ClearKey, Widevine, PlayReady and FairPlay; the bucket holds no key; ffmpeg decrypts
+/// every rendition to the clear encode's frames; ClearKey licenses through the edge are bound to the session, and
+/// vendor licenses are authorized, then forwarded. A clear asset of the same file is unchanged.
+#[tokio::test]
+async fn drm_assets_encrypt_in_the_bucket_and_license_through_the_edge() {
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use tessera_core::features::Feature;
+    let vendor = Arc::new(DrmVendor::default());
+    let vendor_base = drm_serve(axum::Router::new().fallback(drm_vendor).with_state(vendor.clone())).await;
+    let up = |p: &str| Some(tessera_drm::Upstream { url: format!("{vendor_base}/{p}") });
+    let config = ApiConfig {
+        drm: tessera_drm::DrmConfig {
+            provider: Arc::new(tessera_drm::LocalKeyProvider),
+            licenses: tessera_drm::LicenseServers { widevine: up("wv"), fairplay_certificate: up("fps-cert"), header: Some(("x-vendor-key".into(), tessera_core::SecretString::new("vk-1"))), ..Default::default() },
+        },
+        ..Default::default()
+    };
+    let Some((env, _, _)) = Env::build_config(true, Mode::Inline, test_media(), config).await else { return };
+    let t = env.tenant("drm").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/a.mp4"), "640x360", 12).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let systems = json!(["clearkey", "widevine", "playready", "fairplay"]);
+    let body = |drm: Value| json!({"connection_id": conn, "path": "in/a.mp4", "storage_policy": "eager", "drm": drm});
+
+    // The flag off: 403, nothing registered.
+    let (s, _, e) = env.call(Some(&t), Method::POST, "/v1/assets", Some(body(json!({"systems": systems}))), None).await;
+    assert_eq!((s, e["code"].as_str(), e["feature"].as_str()), (StatusCode::FORBIDDEN, Some("feature.not_enabled"), Some("drm")), "{e}");
+    let (_, _, list) = env.call(Some(&t), Method::GET, "/v1/assets", None, None).await;
+    assert_eq!(list["data"].as_array().map(Vec::len), Some(0));
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, t.id, Feature::Drm, true).await.unwrap();
+    drop(c);
+    let (s, _, e) = env.call(Some(&t), Method::POST, "/v1/assets", Some(body(json!({"systems": ["primetime"]}))), None).await;
+    assert_eq!((s, e["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("drm.systems")), "{e}");
+    let mut av1 = body(json!({"systems": ["clearkey"]}));
+    av1["codecs"] = json!(["h264", "av1"]);
+    let (s, _, e) = env.call(Some(&t), Method::POST, "/v1/assets", Some(av1), None).await;
+    assert_eq!((s, e["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("drm")), "H.264 only: {e}");
+
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(body(json!({"systems": systems}))), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["revisions"][0]["drm"]["systems"], systems, "{v}");
+    let mut clear_body = body(Value::Null);
+    clear_body.as_object_mut().unwrap().remove("drm");
+    let (s, _, cv) = env.call(Some(&t), Method::POST, "/v1/assets", Some(clear_body), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{cv}");
+    let clear_id = cv["id"].as_str().unwrap().to_string();
+    let done = env.until_state(&t, &id, &["committed"], 600).await;
+    assert_eq!(done["state"], "committed", "{done:#}");
+    let clear_done = env.until_state(&t, &clear_id, &["committed"], 600).await;
+    assert_eq!(clear_done["state"], "committed", "{clear_done:#}");
+    let rev: uuid::Uuid = done["revisions"][0]["id"].as_str().unwrap().parse().unwrap();
+    let clear_rev: uuid::Uuid = clear_done["revisions"][0]["id"].as_str().unwrap().parse().unwrap();
+    let folder = dir.path().join("tessera").join(&id).join(rev.to_string());
+    let clear_folder = dir.path().join("tessera").join(&clear_id).join(clear_rev.to_string());
+
+    // The key, from D0; the API shows its id, never the key.
+    let (row, key) = tessera_api::drm::open_key(&env.state, t.id, id.parse().unwrap()).await.unwrap().unwrap();
+    let kid = *row.kid.as_bytes();
+    let (s, _, info) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}/drm"), None, None).await;
+    assert_eq!((s, info["kid"].as_str(), info["provider"].as_str()), (StatusCode::OK, Some(row.kid.to_string().as_str()), Some("local")), "{info}");
+    let servers: Vec<(&str, &str)> = info["systems"].as_array().unwrap().iter().map(|s| (s["system"].as_str().unwrap(), s["license_server"].as_str().unwrap())).collect();
+    assert_eq!(servers, [("clearkey", "configured"), ("widevine", "configured"), ("playready", "not_configured"), ("fairplay", "not_configured")]);
+    let forms = [hex::encode(key), STANDARD.encode(key), URL_SAFE_NO_PAD.encode(key)];
+    assert!(forms.iter().all(|f| !info.to_string().contains(f.as_str())), "no key in the API");
+    let (s, _, e) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{clear_id}/drm"), None, None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::NOT_FOUND, Some("drm.not_protected")));
+
+    // Keys never reach the bucket: no object holds the key, in any encoding.
+    let files = walk(dir.path());
+    assert!(files.len() > 20, "{files:?}");
+    for f in &files {
+        let b = std::fs::read(dir.path().join(f)).unwrap();
+        assert!(!b.windows(16).any(|w| w == key), "{f} holds the content key");
+        let text = String::from_utf8_lossy(&b);
+        assert!(forms.iter().all(|k| !text.contains(k.as_str())), "{f} holds the content key (text)");
+    }
+
+    // Every audio and video rendition is cbcs with this KID; captions and thumbnails are not touched.
+    let (ix, clear_ix) = (drm_index(&folder), drm_index(&clear_folder));
+    let ids = |ix: &tessera_packager::manifest::Index| ix.renditions.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&ix), ids(&clear_ix));
+    assert!(ids(&ix).iter().any(|r| r == "240p") && ids(&ix).iter().any(|r| r == "audio_128k"), "{:?}", ids(&ix));
+    let work = tempfile::tempdir().unwrap();
+    for r in &ix.renditions {
+        let p = r.protection.as_ref().unwrap_or_else(|| panic!("{} unprotected", r.id));
+        assert_eq!((p.scheme.as_str(), p.kid.as_str(), p.systems.len()), ("cbcs", row.kid.to_string().as_str(), 4), "{}", r.id);
+        let init = std::fs::read(folder.join(&r.init.path)).unwrap();
+        let tenc = tessera_packager::cenc::read_tenc(&init).unwrap();
+        assert_eq!((&tenc.scheme, tenc.kid), (b"cbcs", kid), "{}", r.id);
+        let c = clear_ix.renditions.iter().find(|c| c.id == r.id).unwrap();
+        assert!(c.protection.is_none());
+        let clear_init = std::fs::read(clear_folder.join(&c.init.path)).unwrap();
+        assert!(!clear_init.windows(4).any(|w| w == b"encv" || w == b"enca" || w == b"tenc"), "{}: the clear asset is not encrypted", c.id);
+        // Rust: each segment decrypts to the clear encode's samples, byte for byte.
+        assert_eq!(r.segments.len(), c.segments.len());
+        for (s, cs) in r.segments.iter().zip(&c.segments) {
+            let enc = drm_segment(&folder, s);
+            let clear = drm_segment(&clear_folder, cs);
+            assert_ne!(drm_mdat(&enc), drm_mdat(&clear), "{} seg {}: encrypted", r.id, s.n);
+            assert_eq!(drm_mdat(&tessera_packager::cenc::decrypt_segment(&init, &enc, &key).unwrap()), drm_mdat(&clear), "{} seg {}", r.id, s.n);
+        }
+        // ffmpeg: decrypted frames are the clear encode's; the wrong key's are not.
+        let e = drm_stitch(&folder, r, &work.path().join(format!("{}_drm.mp4", r.id)));
+        let cf = drm_stitch(&clear_folder, c, &work.path().join(format!("{}_clear.mp4", r.id)));
+        let want = drm_framemd5(&cf, None);
+        assert!(want.lines().count() > 100, "{}: {want}", r.id);
+        assert_eq!(drm_framemd5(&e, Some(&hex::encode(key))), want, "{}: ffmpeg decrypts cbcs", r.id);
+        assert_ne!(drm_framemd5(&e, Some(&hex::encode([0u8; 16]))), want, "{}", r.id);
+    }
+    assert!(ix.captions.iter().all(|c| c.file.path.starts_with("captions/")));
+    let poster = std::fs::read(folder.join("thumbs/poster.jpg")).unwrap();
+    assert_eq!(poster, std::fs::read(clear_folder.join("thumbs/poster.jpg")).unwrap(), "thumbnails stay clear");
+
+    // Manifests through the edge.
+    let pid = env.public_playback(&t, &id).await;
+    let pid2 = env.public_playback(&t, &id).await;
+    let clear_pid = env.public_playback(&t, &clear_id).await;
+    let base = serve_edge(&env).await;
+    let kid_hex = hex::encode(kid);
+    let (s, master) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert_eq!(s, 200, "{master}");
+    assert_eq!(master.matches("#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,").count(), 4, "{master}");
+    for f in ["com.apple.streamingkeydelivery", "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed", "com.microsoft.playready", "org.w3.clearkey"] {
+        assert!(master.contains(&format!("KEYID=0x{kid_hex},KEYFORMAT=\"{f}\",KEYFORMATVERSIONS=\"1\"")), "{f}: {master}");
+    }
+    let media_url = master.lines().find(|l| l.contains("/hls/360p/media.m3u8")).unwrap();
+    let (_, media) = http_text(&format!("{base}{media_url}")).await;
+    assert!(media.contains(&format!("#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://{kid_hex}\",KEYID=0x{kid_hex},KEYFORMAT=\"com.apple.streamingkeydelivery\"")), "{media}");
+    let wv = ix.renditions[0].protection.as_ref().unwrap().systems.iter().find(|s| s.system == "widevine").unwrap().pssh.clone().unwrap();
+    assert!(media.contains(&format!("URI=\"data:text/plain;base64,{wv}\"")), "Widevine data URI survives rewriting: {media}");
+    let map = media.find("#EXT-X-MAP:URI=\"/").unwrap();
+    assert!(map < media.find("#EXT-X-KEY:").unwrap() && media.contains("/cmaf/360p/init.mp4?t="), "{media}");
+    let (s, mpd) = http_text(&format!("{base}/{pid}.mpd")).await;
+    assert_eq!(s, 200);
+    assert_eq!(mpd.matches(&format!("<ContentProtection schemeIdUri=\"urn:mpeg:dash:mp4protection:2011\" value=\"cbcs\" cenc:default_KID=\"{}\"/>", row.kid)).count(), 2, "video and audio: {mpd}");
+    assert!(mpd.contains(&format!("value=\"Widevine\"><cenc:pssh>{wv}</cenc:pssh><dashif:Laurl>{base}/{pid}/drm/widevine?lt=")), "{mpd}");
+    assert!(mpd.contains("value=\"MSPR 2.0\"><cenc:pssh>") && mpd.contains("</mspr:pro><dashif:Laurl>"), "{mpd}");
+    assert!(mpd.contains("value=\"ClearKey1.0\"><cenc:pssh>") && mpd.contains(&format!("{base}/{pid}/drm/clearkey?lt=")), "{mpd}");
+    assert!(!mpd.contains("/drm/fairplay"), "FairPlay is HLS only");
+    let (_, cmaster) = http_text(&format!("{base}/{clear_pid}.m3u8")).await;
+    let (_, cmpd) = http_text(&format!("{base}/{clear_pid}.mpd")).await;
+    assert!(!cmaster.contains("KEY") && !cmpd.contains("ContentProtection") && !cmpd.contains("cenc"), "clear manifests unchanged");
+    let u = format!("{base}/{clear_pid}.m3u8");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 300, "the clear asset plays as before");
+
+    // The session's DRM config, and ClearKey licenses.
+    let (s, cfg) = http_text(&format!("{base}/{pid}/drm")).await;
+    assert_eq!(s, 200, "{cfg}");
+    let cfg: Value = serde_json::from_str(&cfg).unwrap();
+    let ks = &cfg["key_systems"];
+    assert_eq!((ks["com.widevine.alpha"]["available"].as_bool(), ks["com.microsoft.playready"]["available"].as_bool(), ks["com.apple.fps"]["available"].as_bool()), (Some(true), Some(false), Some(false)), "{cfg}");
+    assert!(cfg["expires_at"].as_i64().unwrap() <= time::OffsetDateTime::now_utc().unix_timestamp() + tessera_drm::LICENSE_TTL_S, "short-lived");
+    let ck = ks["org.w3.clearkey"]["license_url"].as_str().unwrap().to_string();
+    let req = tessera_drm::clearkey::request(&[kid]);
+    let (s, lic) = drm_post(&ck, "application/json", req.clone()).await;
+    assert_eq!(s, 200, "{}", String::from_utf8_lossy(&lic));
+    let lic: Value = serde_json::from_slice(&lic).unwrap();
+    assert_eq!((lic["keys"][0]["kty"].as_str(), lic["keys"][0]["kid"].as_str()), (Some("oct"), Some(URL_SAFE_NO_PAD.encode(kid).as_str())), "{lic}");
+    let k = URL_SAFE_NO_PAD.decode(lic["keys"][0]["k"].as_str().unwrap()).unwrap();
+    assert_eq!(k, key, "the license carries the content key");
+    let r = &ix.renditions[0];
+    let init = std::fs::read(folder.join(&r.init.path)).unwrap();
+    let licensed: [u8; 16] = k.try_into().unwrap();
+    assert!(tessera_packager::cenc::decrypt_segment(&init, &drm_segment(&folder, &r.segments[0]), &licensed).is_ok());
+    let pre = reqwest::Client::new().request(reqwest::Method::OPTIONS, &ck).header("origin", "https://site.example").send().await.unwrap();
+    assert_eq!(pre.status(), 204);
+    assert_eq!(pre.headers()["access-control-allow-methods"], "POST");
+    // The DASH Laurl's token works too.
+    let laurl = mpd.split("<dashif:Laurl>").find(|p| p.starts_with(&format!("{base}/{pid}/drm/clearkey"))).unwrap().split('<').next().unwrap().to_string();
+    assert_eq!(drm_post(&laurl, "application/json", req.clone()).await.0, 200);
+
+    // Refused: another key id, no token, an expired token, another playback id, another asset, a disabled id.
+    let (s, b) = drm_post(&ck, "application/json", tessera_drm::clearkey::request(&[[9u8; 16]])).await;
+    assert_eq!((s, drm_code(&b).as_str()), (403, "token.wrong_subject"));
+    let (s, b) = drm_post(&ck, "application/json", b"{}".to_vec()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (400, "drm.bad_license_request"));
+    let (s, b) = drm_post(&format!("{base}/{pid}/drm/clearkey"), "application/json", req.clone()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (403, "token.missing"));
+    let edge_key = env.state.config.edge_key.clone();
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let mint = |p: &str, r: uuid::Uuid, k: &[u8; 16], exp: i64| tessera_tokens::derive_license(&edge_key, p, r, k, exp);
+    let (s, b) = drm_post(&format!("{base}/{pid}/drm/clearkey?lt={}", mint(&pid, rev, &kid, now - 1)), "application/json", req.clone()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (403, "token.expired"));
+    let lt = cfg["license_token"].as_str().unwrap().to_string();
+    let (s, b) = drm_post(&format!("{base}/{pid2}/drm/clearkey?lt={lt}"), "application/json", req.clone()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (403, "token.bad_signature"), "a token is for one playback id");
+    let (s, b) = drm_post(&format!("{base}/{pid}/drm/clearkey?lt={}", mint(&pid, clear_rev, &kid, now + 60)), "application/json", req.clone()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (403, "token.wrong_subject"), "another asset's revision");
+    let (s, b) = drm_post(&format!("{base}/{pid}/drm/clearkey?lt={}", mint(&pid, rev, &[7u8; 16], now + 60)), "application/json", req.clone()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (403, "token.wrong_subject"), "another key id");
+    let (s, b) = drm_post(&format!("{base}/{clear_pid}/drm/clearkey?lt={}", mint(&clear_pid, clear_rev, &kid, now + 60)), "application/json", req.clone()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (403, "token.wrong_subject"), "the clear asset has no key");
+    let (s, b) = http_text(&format!("{base}/{clear_pid}/drm")).await;
+    assert_eq!((s, drm_code(b.as_bytes()).as_str()), (404, "drm.not_protected"));
+    let pid2_lt = mint(&pid2, rev, &kid, now + 60);
+    assert_eq!(drm_post(&format!("{base}/{pid2}/drm/clearkey?lt={pid2_lt}"), "application/json", req.clone()).await.0, 200);
+    assert_eq!(env.call(Some(&t), Method::DELETE, &format!("/v1/playback-ids/{pid2}"), None, None).await.0, StatusCode::OK);
+    let (s, _) = drm_post(&format!("{base}/{pid2}/drm/clearkey?lt={pid2_lt}"), "application/json", req.clone()).await;
+    assert_eq!(s, 404, "a disabled playback id gets no license");
+
+    // Vendor systems: authorized, then forwarded; unconfigured ones are a clear 501.
+    let wv_url = ks["com.widevine.alpha"]["license_url"].as_str().unwrap();
+    let (s, b) = drm_post(wv_url, "application/octet-stream", b"CHALLENGE".to_vec()).await;
+    assert_eq!((s, b.as_slice()), (200, &b"wv:CHALLENGE"[..]), "{}", String::from_utf8_lossy(&b));
+    let seen = vendor.seen.lock().unwrap().clone();
+    assert_eq!(seen, vec![("/wv".to_string(), Some("vk-1".to_string()), Some(row.kid.to_string()), b"CHALLENGE".to_vec())]);
+    let (s, b) = drm_post(&format!("{base}/{pid}/drm/widevine?lt={}", mint(&pid, rev, &kid, now - 1)), "application/octet-stream", b"X".to_vec()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (403, "token.expired"));
+    assert_eq!(vendor.seen.lock().unwrap().len(), 1, "a refused request never reaches the vendor");
+    let (s, b) = drm_post(ks["com.microsoft.playready"]["license_url"].as_str().unwrap(), "text/xml", b"<soap/>".to_vec()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (501, "drm.provider_not_configured"));
+    let (s, b) = drm_post(ks["com.apple.fps"]["license_url"].as_str().unwrap(), "application/octet-stream", b"SPC".to_vec()).await;
+    assert_eq!((s, drm_code(&b).as_str()), (501, "drm.provider_not_configured"));
+    let cert = reqwest::get(ks["com.apple.fps"]["certificate_url"].as_str().unwrap()).await.unwrap();
+    assert_eq!((cert.status().as_u16(), cert.bytes().await.unwrap().to_vec()), (200, b"fps-cert:".to_vec()));
+
+    // A data-key rotation re-seals the content key; licenses carry the same key after it.
+    let (s, _, rot) = env.call(Some(&t), Method::POST, "/v1/account/rotate-data-key", None, None).await;
+    assert_eq!((s, rot["resealed"]["drm_keys"].as_u64()), (StatusCode::OK, Some(1)), "{rot}");
+    let (s, lic) = drm_post(&ck, "application/json", req).await;
+    assert_eq!(s, 200);
+    let lic: Value = serde_json::from_slice(&lic).unwrap();
+    assert_eq!(URL_SAFE_NO_PAD.decode(lic["keys"][0]["k"].as_str().unwrap()).unwrap(), key);
+    env.t.cleanup().await;
+}
+
+/// Keys from a CPIX vendor: the request names the asset and systems; the vendor's key and PSSH are what Tessera
+/// seals and signals. A failing vendor fails the asset creation with a 502.
+#[tokio::test]
+async fn drm_keys_from_a_cpix_vendor() {
+    use tessera_core::features::Feature;
+    #[derive(Default)]
+    struct Cpix {
+        requests: StdMutex<Vec<String>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+    async fn cpix(axum::extract::State(v): axum::extract::State<Arc<Cpix>>, body: String) -> (StatusCode, String) {
+        v.requests.lock().unwrap().push(body.clone());
+        if v.fail.load(SeqCst) {
+            return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+        }
+        let req = tessera_drm::cpix::parse(&body).unwrap();
+        let kid = tessera_packager::cenc::uuid_string(&req.keys[0].kid);
+        let pssh = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, tessera_packager::cenc::pssh(&tessera_packager::cenc::SYSTEM_WIDEVINE, &[], b"from-the-vendor"));
+        (StatusCode::OK, format!(
+            r#"<?xml version="1.0"?><cpix:CPIX xmlns:cpix="urn:dashif:org:cpix" xmlns:pskc="urn:ietf:params:xml:ns:keyprov:pskc" version="2.3"><cpix:ContentKeyList><cpix:ContentKey kid="{kid}" commonEncryptionScheme="cbcs" explicitIV="AAECAwQFBgcICQoLDA0ODw=="><cpix:Data><pskc:Secret><pskc:PlainValue>AQEBAQEBAQEBAQEBAQEBAQ==</pskc:PlainValue></pskc:Secret></cpix:Data></cpix:ContentKey></cpix:ContentKeyList><cpix:DRMSystemList><cpix:DRMSystem kid="{kid}" systemId="edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"><cpix:PSSH>{pssh}</cpix:PSSH></cpix:DRMSystem><cpix:DRMSystem kid="{kid}" systemId="94ce86fb-07ff-4f43-adb8-93d2fa968ca2"><cpix:URIExtXKey>c2tkOi8vdmVuZG9yLmV4YW1wbGUva2V5</cpix:URIExtXKey></cpix:DRMSystem></cpix:DRMSystemList></cpix:CPIX>"#
+        ))
+    }
+    let v = Arc::new(Cpix::default());
+    let base = drm_serve(axum::Router::new().route("/cpix", axum::routing::post(cpix)).with_state(v.clone())).await;
+    let provider = tessera_drm::provider::HttpCpixProvider::new(format!("{base}/cpix"), Some(tessera_core::SecretString::new("Bearer k"))).unwrap();
+    let config = ApiConfig { drm: tessera_drm::DrmConfig { provider: Arc::new(provider), licenses: Default::default() }, ..Default::default() };
+    let Some((env, _jobs, _)) = Env::build_config(true, Mode::Queue, test_media(), config).await else { return };
+    let t = env.tenant("cpix").await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("in")).unwrap();
+    std::fs::write(dir.path().join("in/a.mp4"), b"not decoded: the job queue is not drained").unwrap();
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, t.id, Feature::Drm, true).await.unwrap();
+    drop(c);
+    let body = json!({"connection_id": conn, "path": "in/a.mp4", "drm": {"systems": ["widevine", "fairplay"]}});
+    let (s, _, a) = env.call(Some(&t), Method::POST, "/v1/assets", Some(body.clone()), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{a}");
+    let id = a["id"].as_str().unwrap();
+    let sent = v.requests.lock().unwrap()[0].clone();
+    assert!(sent.contains(&format!("contentId=\"{id}\"")) && sent.contains("commonEncryptionScheme=\"cbcs\""), "{sent}");
+    assert!(sent.contains("systemId=\"edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\"") && sent.contains("systemId=\"94ce86fb-07ff-4f43-adb8-93d2fa968ca2\""), "{sent}");
+    let (s, _, info) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}/drm"), None, None).await;
+    assert_eq!((s, info["provider"].as_str()), (StatusCode::OK, Some("cpix")), "{info}");
+    assert_eq!(info["signals"][1]["uri"], "skd://vendor.example/key", "the vendor's FairPlay key URI");
+    let wv = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, info["signals"][0]["pssh"].as_str().unwrap()).unwrap();
+    assert_eq!(tessera_packager::cenc::parse_pssh(&wv).unwrap().2, b"from-the-vendor");
+    let (row, key) = tessera_api::drm::open_key(&env.state, t.id, id.parse().unwrap()).await.unwrap().unwrap();
+    assert_eq!((key, row.iv.as_slice(), row.provider.as_str()), ([1u8; 16], &(0u8..16).collect::<Vec<_>>()[..], "cpix"), "the vendor's key and IV, sealed in D0");
+    v.fail.store(true, SeqCst);
+    let (s, _, e) = env.call(Some(&t), Method::POST, "/v1/assets", Some(body), None).await;
+    assert_eq!((s, e["code"].as_str()), (StatusCode::BAD_GATEWAY, Some("drm.provider_failed")), "{e}");
+    let (_, _, list) = env.call(Some(&t), Method::GET, "/v1/assets", None, None).await;
+    assert_eq!(list["data"].as_array().map(Vec::len), Some(1), "nothing registered without a key");
+    env.t.cleanup().await;
+}
+
+/// The ladder's generation 2 commit lands but the D0 update after it is lost (a dropped
+/// connection): the retried step finishes from storage instead of failing the revision.
+#[tokio::test]
+async fn ladder_retry_after_its_commit_landed_finishes_from_storage() {
+    use tessera_workflow::{media, steps};
+    let Some((env, mut jobs, deps)) = Env::with_queue().await else { return };
+    let t = env.tenant("a").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("in/a.mp4"), "640x360", 6).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/a.mp4"})), None).await;
+    let asset = v["id"].as_str().unwrap().to_string();
+    let job = jobs.recv().await.unwrap();
+    assert!(steps::probe(&deps, &job, None).await.unwrap().accepted);
+    media::fast_start(&deps, &job, None).await.unwrap();
+    media::encode_ladder(&deps, &job, None).await.unwrap();
+    let folder = dir.path().join("tessera").join(&asset).join(job.revision_id.to_string());
+    let committed = std::fs::read(folder.join("tessera.json")).unwrap();
+
+    // D0 never heard of the commit.
+    tessera_db::sqlx::query("UPDATE revisions SET state = 'encoding', commit_generation = 1 WHERE id = $1")
+        .bind(job.revision_id)
+        .execute(&env.t.owner)
+        .await
+        .unwrap();
+    let out = media::encode_ladder(&deps, &job, None).await.unwrap();
+    assert_eq!(out.generation, 2);
+    assert_eq!(std::fs::read(folder.join("tessera.json")).unwrap(), committed, "not re-encoded or re-committed");
+    let v = env.until_state(&t, &asset, &["committed"], 30).await;
+    assert_eq!((v["state"].as_str(), v["revisions"][0]["commit_generation"].as_i64()), (Some("committed"), Some(2)), "{v:#}");
+    env.t.cleanup().await;
+}
+
+// ---- Phase 5: live streaming ----
+
+async fn live_on(env: &Env, t: &Tenant, on: bool) {
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, t.id, tessera_core::features::Feature::Live, on).await.unwrap();
+}
+
+/// A live worker on loopback ports (SRT, RTMP, WHIP), encoding with `TESSERA_LIVE_TEST_ENCODER` (default libx264).
+async fn live_worker(state: &AppState, node: &str) -> tessera_api::live::worker::Running {
+    let encoder = std::env::var("TESSERA_LIVE_TEST_ENCODER").unwrap_or_else(|_| "libx264".into());
+    let preset = if encoder == "h264_nvenc" { "p2" } else { "veryfast" };
+    let cfg = tessera_api::live::worker::WorkerConfig {
+        srt: Some("127.0.0.1:0".parse().unwrap()),
+        rtmp: Some("127.0.0.1:0".parse().unwrap()),
+        whip: Some("127.0.0.1:0".parse().unwrap()),
+        encoder: tessera_live::Encoder { name: encoder, preset: preset.into() },
+        node: node.into(),
+        input_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    tessera_api::live::worker::start(state.clone(), cfg).await.unwrap()
+}
+
+async fn new_live(env: &Env, t: &Tenant, body: Value) -> (StatusCode, Value) {
+    let (s, _, v) = env.call(Some(t), Method::POST, "/v1/live-streams", Some(body), None).await;
+    (s, v)
+}
+
+/// An encoder pushing `seconds` of testsrc2 (`size`) with a 440 Hz tone; `true` if ffmpeg reached the end.
+async fn live_push(size: &str, seconds: u32, out: &[String]) -> (bool, String) {
+    let mut args: Vec<String> = ["-hide_banner", "-loglevel", "error", "-re", "-f", "lavfi", "-i", &format!("testsrc2=size={size}:rate=30"), "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", &seconds.to_string(),
+        "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency", "-g", "30", "-b:v", "6M", "-pix_fmt", "yuv420p", "-c:a", "aac"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    args.extend(out.iter().cloned());
+    let o = tokio::process::Command::new("ffmpeg").args(&args).kill_on_drop(true).output().await.unwrap();
+    (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+fn srt_out(addr: std::net::SocketAddr, key: &str) -> Vec<String> {
+    vec!["-f".into(), "mpegts".into(), format!("srt://{addr}?latency=120000&streamid=%23!::r={key},m=publish")]
+}
+
+fn rtmp_out(addr: std::net::SocketAddr, key: &str) -> Vec<String> {
+    vec!["-f".into(), "flv".into(), format!("rtmp://{addr}/live/{key}")]
+}
+
+fn sdp_offer() -> &'static str {
+    "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:abcd\r\na=fingerprint:sha-256 AA:BB\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n"
+}
+
+async fn whip(addr: std::net::SocketAddr, key: &str, ct: &str) -> (u16, Value) {
+    let r = reqwest::Client::new().post(format!("http://{addr}/whip")).header("authorization", format!("Bearer {key}")).header("content-type", ct).body(sdp_offer()).send().await.unwrap();
+    let s = r.status().as_u16();
+    (s, r.json().await.unwrap_or(Value::Null))
+}
+
+/// Phase 5: live streams behind the `live` flag; keys shown once, stored hashed, rotated; WHIP signalling answers
+/// with auth and offer checks (media path deferred: 501); tenant isolation; a playback id before any session.
+#[tokio::test]
+async fn live_streams_keys_flag_whip_and_isolation() {
+    let Some(env) = Env::new(true).await else { return };
+    let (a, b) = (env.tenant("a").await, env.tenant("b").await);
+    let dir = tempfile::tempdir().unwrap();
+    let conn = env.active_fs_connection(&a, dir.path()).await;
+    let body = json!({"name": "keynote", "connection_id": conn});
+    let (s, v) = new_live(&env, &a, body.clone()).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("feature.not_enabled")), "{v}");
+    live_on(&env, &a, true).await;
+    live_on(&env, &b, true).await;
+    for bad in [json!({"ladder": ["1440p"]}), json!({"ladder": []}), json!({"latency_mode": "ultra"}), json!({"dvr_window_s": 5}), json!({"name": " "})] {
+        let mut req = body.clone();
+        req.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        let (s, v) = new_live(&env, &a, req).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("live_stream.invalid")), "{v}");
+    }
+    let (s, v) = new_live(&env, &b, body.clone()).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "b cannot stream into a's connection: {v}");
+    let (s, v) = new_live(&env, &a, body.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (id, key) = (v["id"].as_str().unwrap().to_string(), v["stream_key"].as_str().unwrap().to_string());
+    assert_eq!(v["ladder"], json!(["1080p", "720p", "480p"]));
+    assert_eq!((v["state"].as_str(), v["latency_mode"].as_str(), v["record"].as_bool()), (Some("idle"), Some("low"), Some(true)));
+    assert!(v["ingest"]["srt"]["url"].as_str().unwrap().ends_with(&format!("streamid=%23!::r={key},m=publish")), "{v}");
+    assert!(v["ingest"]["rtmp"]["url"].as_str().unwrap().ends_with(&format!("/live/{key}")), "{v}");
+    let pid = v["playback_id"].as_str().unwrap().to_string();
+    // Stored hashed: the row has neither the key nor anything but its last 4 characters.
+    let row: (Vec<u8>, String) = tessera_db::sqlx::query_as("SELECT key_hash, key_hint FROM live_streams WHERE id = $1").bind(uuid::Uuid::parse_str(&id).unwrap()).fetch_one(&env.t.owner).await.unwrap();
+    assert_eq!(row.0, tessera_api::live::key_hash(&key).to_vec());
+    assert_eq!(row.1, key[key.len() - 4..]);
+    let (s, _, got) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(got.get("stream_key").is_none() && !got.to_string().contains(&key), "the key is shown once: {got}");
+    // Isolation: b sees nothing of a's.
+    for (m, p) in [(Method::GET, format!("/v1/live-streams/{id}")), (Method::DELETE, format!("/v1/live-streams/{id}")), (Method::POST, format!("/v1/live-streams/{id}/rotate-key"))] {
+        let (s, _, _) = env.call(Some(&b), m, &p, None, None).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
+    let (_, _, list) = env.call(Some(&b), Method::GET, "/v1/live-streams", None, None).await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 0);
+    // Nothing has been streamed: the playback id answers 409.
+    let edge = serve_edge(&env).await;
+    let r = reqwest::get(format!("{edge}/{pid}.m3u8")).await.unwrap();
+    assert_eq!(r.status().as_u16(), 409);
+    // WHIP: auth and offer checks, then 501 (no media path).
+    let w = live_worker(&env.state, "live-a").await;
+    let wa = w.whip.unwrap();
+    assert_eq!(whip(wa, "lk_wrong", "application/sdp").await.0, 401);
+    assert_eq!(whip(wa, &key, "text/plain").await.0, 415);
+    let (s, v) = whip(wa, &key, "application/sdp").await;
+    assert_eq!((s, v["code"].as_str()), (501, Some("whip.media_unavailable")), "{v}");
+    assert_eq!(v["offer"]["video"], true);
+    let pre = reqwest::Client::new().request(reqwest::Method::OPTIONS, format!("http://{wa}/whip")).send().await.unwrap();
+    assert_eq!(pre.headers()["accept-post"], "application/sdp");
+    // Rotation: the old key stops working at once.
+    let (s, _, v) = env.call(Some(&a), Method::POST, &format!("/v1/live-streams/{id}/rotate-key"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let key2 = v["stream_key"].as_str().unwrap().to_string();
+    assert_ne!(key, key2);
+    assert_eq!(whip(wa, &key, "application/sdp").await.0, 401);
+    assert_eq!(whip(wa, &key2, "application/sdp").await.0, 501);
+    // The flag off: the API answers 403 and workers refuse the key.
+    live_on(&env, &a, false).await;
+    assert_eq!(env.call(Some(&a), Method::GET, "/v1/live-streams", None, None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(whip(wa, &key2, "application/sdp").await.0, 403);
+    live_on(&env, &a, true).await;
+    let (s, _, v) = env.call(Some(&a), Method::POST, &format!("/v1/live-streams/{id}/playback-ids"), Some(json!({"policy": "signed"})), None).await;
+    assert_eq!((s, v["policy"].as_str()), (StatusCode::CREATED, Some("signed")), "{v}");
+    let (_, _, got) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}"), None, None).await;
+    assert_eq!(got["playback_ids"].as_array().unwrap().len(), 2);
+    let (s, _, _) = env.call(Some(&a), Method::DELETE, &format!("/v1/live-streams/{id}"), None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(whip(wa, &key2, "application/sdp").await.0, 401, "a deleted stream's key is gone");
+    assert_eq!(reqwest::get(format!("{edge}/{pid}.m3u8")).await.unwrap().status().as_u16(), 404);
+    env.t.cleanup().await;
+}
+
+/// The LL-HLS media playlist's segments and parts as (msn, part, start_s, duration_s), parts of complete segments
+/// included; and whether it has ENDLIST.
+fn ll_parts(pl: &str) -> (Vec<(u64, u64, f64, f64)>, bool, u64) {
+    let mut msn: u64 = pl.lines().find_map(|l| l.strip_prefix("#EXT-X-MEDIA-SEQUENCE:")).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (mut t, mut part, mut seg_start, mut out) = (0.0f64, 0u64, 0.0f64, vec![]);
+    for l in pl.lines() {
+        if let Some(a) = l.strip_prefix("#EXT-X-PART:DURATION=") {
+            let d: f64 = a.split(',').next().unwrap().parse().unwrap();
+            out.push((msn, part, t, d));
+            t += d;
+            part += 1;
+        } else if let Some(a) = l.strip_prefix("#EXTINF:") {
+            let d: f64 = a.trim_end_matches(',').parse().unwrap();
+            seg_start += d;
+            t = seg_start;
+            msn += 1;
+            part = 0;
+        }
+    }
+    (out, pl.contains("#EXT-X-ENDLIST"), msn)
+}
+
+#[derive(Default, Debug)]
+struct LiveRun {
+    latencies_ms: Vec<f64>,
+    first_part_ms: Option<f64>,
+    parts_seen: usize,
+    dash_chunked_ok: bool,
+}
+
+/// Play the live stream like hls.js in low-latency mode: blocking reloads of the top rung for the next part; note
+/// when each part first appears. Latency = availability minus the encoder's wall clock for the part's first frame.
+async fn ll_player(edge: String, pid: String, start_ms: f64, deadline: Instant) -> LiveRun {
+    let http = reqwest::Client::new();
+    let mut run = LiveRun::default();
+    let master = loop {
+        let r = http.get(format!("{edge}/{pid}.m3u8")).send().await.unwrap();
+        if r.status() == 200 {
+            break r.text().await.unwrap();
+        }
+        assert!(Instant::now() < deadline, "the live master playlist never appeared");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let top = master.lines().find(|l| l.contains("/live/") && !l.starts_with('#') && !l.contains("audio")).unwrap().to_string();
+    let top = format!("{edge}{top}");
+    let mut seen = std::collections::HashSet::new();
+    let (mut want_msn, mut want_part) = (None::<u64>, 0u64);
+    loop {
+        let url = match want_msn {
+            Some(m) => format!("{top}&_HLS_msn={m}&_HLS_part={want_part}"),
+            None => top.clone(),
+        };
+        let r = http.get(&url).send().await.unwrap();
+        let now = tessera_live::pipeline::now_ms() as f64;
+        if r.status() != 200 {
+            assert!(Instant::now() < deadline, "playlist: HTTP {}", r.status());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            continue;
+        }
+        let pl = r.text().await.unwrap();
+        let (parts, ended, next_msn) = ll_parts(&pl);
+        for (msn, part, t, _) in &parts {
+            if seen.insert((*msn, *part)) && want_msn.is_some() {
+                run.latencies_ms.push(now - (start_ms + t * 1000.0));
+                run.first_part_ms.get_or_insert(now - start_ms);
+            }
+        }
+        run.parts_seen = seen.len();
+        // LL-DASH: once, fetch the segment being built; the edge streams it chunk by chunk.
+        if !run.dash_chunked_ok && want_msn.is_some() && seen.len() > 8 {
+            let seg = format!("{}/cmaf/{}/seg_{next_msn:05}.m4s{}", top.split("/live/").next().unwrap(), top.split("/live/").nth(1).unwrap().split('.').next().unwrap(), &top[top.find('?').unwrap()..]);
+            let b = http.get(&seg).send().await.unwrap();
+            run.dash_chunked_ok = b.status() == 200 && b.bytes().await.unwrap().len() > 1000;
+        }
+        if ended || Instant::now() > deadline {
+            return run;
+        }
+        let in_progress = parts.iter().filter(|p| p.0 == next_msn).count() as u64;
+        want_msn = Some(next_msn);
+        want_part = in_progress;
+    }
+}
+
+fn percentile(v: &[f64], p: f64) -> f64 {
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    s[((s.len() - 1) as f64 * p).round() as usize]
+}
+
+/// Phase 5 acceptance (weeks 61-72): 1080p over SRT (through a shield: segments pushed to it and the bucket) and
+/// RTMP (no shield: the bucket only), played as LL-HLS through the edge with glass-to-glass latency under 5 s; LL-DASH
+/// chunked delivery; wrong keys refused; each session's recording committed and playable within 60 s of the end.
+/// `TESSERA_LIVE_TEST_SIZE` (default 1920x1080) and `_SECONDS` (default 20) shrink it for slow CI.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_ll_hls_latency_and_recording_over_srt_and_rtmp() {
+    if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let size = std::env::var("TESSERA_LIVE_TEST_SIZE").unwrap_or_else(|_| "1920x1080".into());
+    let seconds: u32 = std::env::var("TESSERA_LIVE_TEST_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+    // One region with a one-node shield; the RTMP worker below runs without one.
+    let shield_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let shield_url = format!("http://{}", shield_l.local_addr().unwrap());
+    let config = ApiConfig {
+        regions: tessera_core::region::Regions::parse("local=local-1", Some("local")).unwrap(),
+        shields: [("local".to_string(), tessera_api::ShieldCluster { urls: vec![shield_url.clone()], key: Some(SHIELD_KEY.into()) })].into_iter().collect(),
+        ..Default::default()
+    };
+    let Some((env, _, _)) = Env::build_config(true, Mode::Inline, test_media(), config).await else { return };
+    {
+        use tessera_shield::{ConnectorOrigin, Node, Ring, Shield, ShieldConfig};
+        let origin = ConnectorOrigin::new("", env.state.keys.clone(), Duration::from_secs(5)).with_db(env.t.db.clone());
+        let shield = Shield::new(ShieldConfig { ram_bytes: 512 << 20, ..Default::default() }, Arc::new(origin)).unwrap();
+        let node = Arc::new(Node::new(shield, Arc::new(Ring::single("s1", &shield_url)), Some(SHIELD_KEY.into())));
+        shield_l.set_nonblocking(true).unwrap();
+        let l = tokio::net::TcpListener::from_std(shield_l).unwrap();
+        tokio::spawn(async move { axum::serve(l, tessera_shield::node::router(node)).await.unwrap() });
+    }
+    let a = env.tenant("a").await;
+    live_on(&env, &a, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = env.active_fs_connection(&a, dir.path()).await;
+    let (s, v) = new_live(&env, &a, json!({"name": "acceptance", "connection_id": conn, "dvr_window_s": 600})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (id, key, pid) = (v["id"].as_str().unwrap().to_string(), v["stream_key"].as_str().unwrap().to_string(), v["playback_id"].as_str().unwrap().to_string());
+    let shielded = live_worker(&env.state, "live-shielded").await;
+    let plain_state = AppState::new(env.t.db.clone(), env.state.keys.clone(), ApiConfig { dev_mode: true, edge_key: env.state.config.edge_key.clone(), ..Default::default() }, None);
+    let plain = live_worker(&plain_state, "live-plain").await;
+    let shield_edge = serve_edge(&env).await;
+    let plain_edge = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let app = tessera_api::edge::router(plain_state.clone());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        base
+    };
+    // Wrong keys are refused at the handshake (SRT) and at publish (RTMP); nothing starts.
+    let (ok, _) = live_push("320x240", 2, &srt_out(shielded.srt.unwrap(), "lk_0000000000000000000000000000000000000000")).await;
+    assert!(!ok, "a wrong SRT key is refused");
+    let (ok, err) = live_push("320x240", 2, &rtmp_out(plain.rtmp.unwrap(), "lk_0000000000000000000000000000000000000000")).await;
+    assert!(!ok && err.contains("unknown stream key"), "{err}");
+    let (_, _, v) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}"), None, None).await;
+    assert_eq!(v["sessions"].as_array().unwrap().len(), 0);
+
+    let mut report = vec![];
+    for (protocol, out, edge) in [("srt", srt_out(shielded.srt.unwrap(), &key), &shield_edge), ("rtmp", rtmp_out(plain.rtmp.unwrap(), &key), &plain_edge)] {
+        let start_ms = tessera_live::pipeline::now_ms() as f64;
+        let sz = size.clone();
+        let push = tokio::spawn(async move {
+            let r = live_push(&sz, seconds, &out).await;
+            (r, Instant::now())
+        });
+        // The player starts once this session is the stream's newest (edge caches hold a target for 1 s).
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, _, v) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}"), None, None).await;
+            if v["current_session"]["protocol"] == protocol {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{protocol}: no session: {v:#}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let run = ll_player(edge.clone(), pid.clone(), start_ms, Instant::now() + Duration::from_secs(seconds as u64 + 60)).await;
+        let ((ok, err), ended) = push.await.unwrap();
+        assert!(ok, "{protocol} push failed: {err}");
+        // The recording: a committed revision of a new asset.
+        let (session, recorded_in) = loop {
+            let (_, _, v) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}"), None, None).await;
+            let s = v["sessions"][0].clone();
+            if s["recording"]["state"] == "ready" && s["protocol"] == protocol {
+                break (s, ended.elapsed());
+            }
+            assert_ne!(s["recording"]["state"], "failed", "{v:#}");
+            assert!(ended.elapsed() < Duration::from_secs(60), "{protocol}: no recording within 60 s: {v:#}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let asset = session["recording"]["asset_id"].as_str().unwrap().to_string();
+        let rev = session["recording"]["revision_id"].as_str().unwrap().to_string();
+        let (s, _, av) = env.call(Some(&a), Method::GET, &format!("/v1/assets/{asset}"), None, None).await;
+        assert_eq!((s, av["current_revision_id"].as_str()), (StatusCode::OK, Some(rev.as_str())), "{av:#}");
+        let folder = dir.path().join("tessera").join(&asset).join(&rev);
+        assert!(folder.join("tessera.json").exists() && folder.join("hls/master.m3u8").exists());
+        assert!(walk(&folder).iter().all(|p| !p.contains("part_")), "parts are deleted after the session");
+        let rung = ["1080p", "720p", "480p"].into_iter().find(|r| folder.join(format!("hls/{r}/media.m3u8")).exists()).unwrap();
+        let top = format!("{}", folder.join(format!("hls/{rung}/media.m3u8")).display());
+        let frames = tokio::task::spawn_blocking(move || ffprobe_frames(&top)).await.unwrap();
+        let expected = seconds as f64 * 30.0;
+        assert!((frames as f64 - expected).abs() <= expected * 0.05, "{protocol}: {frames} frames for {seconds} s");
+        // The recording plays through the edge like any asset.
+        let (s, _, p) = env.call(Some(&a), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{p}");
+        let (st, master) = http_text(&format!("{shield_edge}/{}.m3u8", p["id"].as_str().unwrap())).await;
+        assert!(st == 200 && master.contains("RESOLUTION="), "{st} {master}");
+        // Steady state (after the first 4 s of media): glass-to-glass under 5 s.
+        let steady: Vec<f64> = run.latencies_ms.iter().copied().skip(8).collect();
+        assert!(steady.len() as f64 >= (seconds as f64 - 8.0) * 2.0 * 0.8, "{protocol}: saw {} parts: {run:?}", steady.len());
+        let (p50, p95, max) = (percentile(&steady, 0.5), percentile(&steady, 0.95), percentile(&steady, 1.0));
+        assert!(p95 < 5000.0, "{protocol}: p95 glass-to-glass {p95:.0} ms");
+        assert!(run.dash_chunked_ok, "{protocol}: LL-DASH chunked segment");
+        report.push(format!(
+            "{protocol} {size}: part availability latency p50 {p50:.0} ms, p95 {p95:.0} ms, max {max:.0} ms ({} parts; +PART-HOLD-BACK 1.5 s for a player: p50 {:.0} ms); the player's first part {:.0} ms after the encoder started; recording ready {:.1} s after the encoder stopped, {frames} frames",
+            steady.len(), p50 + 1500.0, run.first_part_ms.unwrap_or(0.0), recorded_in.as_secs_f64()
+        ));
+    }
+    for r in &report {
+        eprintln!("LIVE ACCEPTANCE {r}");
+    }
+    let (_, _, v) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}"), None, None).await;
+    assert_eq!((v["state"].as_str(), v["sessions"].as_array().unwrap().len()), (Some("ended"), 2), "{v:#}");
+    drop((shielded, plain));
+    env.t.cleanup().await;
+}
+
+// ---- Phase 5: live clipping ----
+
+async fn live_clip(env: &Env, t: &Tenant, stream: &str, body: Value) -> (StatusCode, Value) {
+    let (s, _, v) = env.call(Some(t), Method::POST, &format!("/v1/live-streams/{stream}/clips"), Some(body), None).await;
+    (s, v)
+}
+
+/// The flags (403), validation, `record: false` and a stream with no session (409), tenant isolation; no ffmpeg.
+#[tokio::test]
+async fn live_clips_flags_validation_and_isolation() {
+    let Some(env) = Env::new(true).await else { return };
+    let (a, b) = (env.tenant("a").await, env.tenant("b").await);
+    let nil = uuid::Uuid::nil();
+    let calls = |stream: String| {
+        [
+            (Method::POST, format!("/v1/live-streams/{stream}/clips"), Some(json!({"last_s": 10}))),
+            (Method::GET, format!("/v1/live-streams/{stream}/clips"), None),
+            (Method::POST, format!("/v1/assets/{nil}/highlights"), Some(json!({"queries": ["goal"]}))),
+        ]
+    };
+    for (m, p, body) in calls(nil.to_string()) {
+        let (s, _, v) = env.call(Some(&a), m, &p, body, None).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("feature.not_enabled")), "{p}: {v}");
+    }
+    // Live on, clips off: still 403 (semantic_clips); highlights also need ai_index.
+    live_on(&env, &a, true).await;
+    let (s, v) = live_clip(&env, &a, &nil.to_string(), json!({"last_s": 10})).await;
+    assert_eq!((s, v["feature"].as_str()), (StatusCode::FORBIDDEN, Some("semantic_clips")), "{v}");
+    clips_on(&env, &a, true).await;
+    let (s, _, v) = env.call(Some(&a), Method::POST, &format!("/v1/assets/{nil}/highlights"), Some(json!({"queries": ["goal"]})), None).await;
+    assert_eq!((s, v["feature"].as_str()), (StatusCode::FORBIDDEN, Some("ai_index")), "{v}");
+    ai_on(&env, &a).await;
+    let (s, _, v) = env.call(Some(&a), Method::POST, &format!("/v1/assets/{nil}/highlights"), Some(json!({"queries": []})), None).await;
+    assert_eq!((s, v["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("queries")), "{v}");
+    let (s, _, _) = env.call(Some(&a), Method::POST, &format!("/v1/assets/{nil}/highlights"), Some(json!({"queries": ["goal"]})), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let dir = tempfile::tempdir().unwrap();
+    let conn = env.active_fs_connection(&a, dir.path()).await;
+    let (_, v) = new_live(&env, &a, json!({"name": "match", "connection_id": conn})).await;
+    let id = v["id"].as_str().unwrap().to_string();
+    let (s, v) = live_clip(&env, &a, &id, json!({"last_s": 10})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("live_clip.not_live")), "{v}");
+    for (body, field) in [
+        (json!({}), "start"),
+        (json!({"last_s": 10, "end_offset_s": 0}), "end"),
+        (json!({"start": "yesterday"}), "start"),
+        (json!({"start_offset_s": 5}), "start_offset_s"),
+        (json!({"last_s": 4000}), "last_s"),
+        (json!({"last_s": 5, "allowed_origins": ["nope"]}), "allowed_origins"),
+    ] {
+        let (s, v) = live_clip(&env, &a, &id, body.clone()).await;
+        assert_eq!((s, v["code"].as_str(), v["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("live_clip.invalid"), Some(field)), "{body}: {v}");
+    }
+    let (_, v) = new_live(&env, &a, json!({"name": "unrecorded", "connection_id": conn, "record": false})).await;
+    let (s, v) = live_clip(&env, &a, v["id"].as_str().unwrap(), json!({"last_s": 10})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("live_clip.not_recorded")), "{v}");
+    let (s, _, v) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}/clips"), None, None).await;
+    assert_eq!((s, v["data"].as_array().map(Vec::len)), (StatusCode::OK, Some(0)), "{v}");
+    // b, with every flag on, sees nothing of a's stream.
+    live_on(&env, &b, true).await;
+    clips_on(&env, &b, true).await;
+    let (s, _) = live_clip(&env, &b, &id, json!({"last_s": 10})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(env.call(Some(&b), Method::GET, &format!("/v1/live-streams/{id}/clips"), None, None).await.0, StatusCode::NOT_FOUND);
+    env.t.cleanup().await;
+}
+
+/// The edge's media playlist of a clip's top rendition, through its master playlist.
+async fn clip_media(edge: &str, pid: &str) -> String {
+    let (st, master) = http_text(&format!("{edge}/{pid}.m3u8")).await;
+    assert_eq!(st, 200, "{master}");
+    let line = master.lines().find(|l| l.contains("/hls/") && !l.starts_with('#')).unwrap();
+    let (st, media) = http_text(&format!("{edge}{line}")).await;
+    assert_eq!(st, 200, "{media}");
+    media
+}
+
+/// Phase 5 acceptance (weeks 79-84): "Clip from a live stream within 30 s of the moment". At a moment T of an RTMP
+/// stream a clip of [T-10 s, T] is requested by wall clock; it plays through the edge (ffprobe frames) and the time
+/// from T to playable is measured. The clip keeps playing after the recording commits, on the same objects. Also:
+/// offsets from the live edge, a range outside the DVR window, tenant isolation and the clip's segment scope, a
+/// clip of the recording, and highlights of the indexed recording (fake embedder, sidecar transcript).
+/// `TESSERA_LIVE_TEST_SIZE` (default 320x240) sets the encoder's size.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_clip_within_30s_of_the_moment_and_after_the_recording() {
+    if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let size = std::env::var("TESSERA_LIVE_TEST_SIZE").unwrap_or_else(|_| "320x240".into());
+    let Some(env) = ai_env().await else { return };
+    let (a, b) = (env.tenant("a").await, env.tenant("b").await);
+    for t in [&a, &b] {
+        live_on(&env, t, true).await;
+        clips_on(&env, t, true).await;
+    }
+    ai_on(&env, &a).await;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = env.active_fs_connection(&a, dir.path()).await;
+    let (s, v) = new_live(&env, &a, json!({"name": "launch", "connection_id": conn, "ladder": ["480p"], "dvr_window_s": 30})).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let (id, key) = (v["id"].as_str().unwrap().to_string(), v["stream_key"].as_str().unwrap().to_string());
+    let worker = live_worker(&env.state, "live-clips").await;
+    let edge = serve_edge(&env).await;
+    let out = rtmp_out(worker.rtmp.unwrap(), &key);
+    let sz = size.clone();
+    let push = tokio::spawn(async move {
+        let r = live_push(&sz, 28, &out).await;
+        (r, Instant::now())
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let session = loop {
+        let (_, _, v) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}"), None, None).await;
+        if v["current_session"]["state"] == "live" {
+            break v["current_session"].clone();
+        }
+        assert!(Instant::now() < deadline, "never live: {v:#}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let sid = session["id"].as_str().unwrap().to_string();
+    let asset = session["recording"]["asset_id"].as_str().unwrap().to_string();
+    let rev = session["recording"]["revision_id"].as_str().unwrap().to_string();
+    // The recording's transcript sidecar (`<source>.vtt`), on the recording's timeline.
+    let side = dir.path().join("live").join(&id);
+    std::fs::create_dir_all(&side).unwrap();
+    std::fs::write(side.join(format!("{sid}.vtt")), "WEBVTT\n\n00:00:02.200 --> 00:00:03.800\nthe rocket rolls out to the launch pad\n\n00:00:14.200 --> 00:00:15.800\nthe crowd cheers as the engines ignite\n").unwrap();
+    // Let 14 s of media build up.
+    tokio::time::sleep(Duration::from_secs(14)).await;
+
+    // The moment T: clip [T-10 s, T] by wall clock.
+    let t_ms = tessera_live::pipeline::now_ms();
+    let moment = Instant::now();
+    let iso = tessera_live::manifest::iso_time;
+    let (s, clip) = live_clip(&env, &a, &id, json!({"start": iso(t_ms - 10_000), "end": iso(t_ms), "title": "liftoff"})).await;
+    let answered = moment.elapsed();
+    assert_eq!(s, StatusCode::CREATED, "{clip:#}");
+    let pid = clip["playback_id"].as_str().unwrap().to_string();
+    let url = format!("{edge}/{pid}.m3u8");
+    let frames = tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap();
+    let playable = moment.elapsed();
+    let dur = clip["duration_s"].as_f64().unwrap();
+    assert!(playable < Duration::from_secs(30), "clip playable {playable:?} after the moment");
+    assert_eq!(frames, (dur * 30.0).round() as u64, "{clip:#}");
+    assert!((10.0..=14.1).contains(&dur) && clip["segments"].as_i64().unwrap() >= 5, "{clip:#}");
+    assert_eq!((clip["asset_id"].as_str(), clip["revision_id"].as_str(), clip["live_stream_id"].as_str()), (Some(asset.as_str()), Some(rev.as_str()), Some(id.as_str())));
+    assert_eq!((clip["source"]["kind"].as_str(), clip["source"]["session_id"].as_str(), clip["title"].as_str()), (Some("live"), Some(sid.as_str()), Some("liftoff")), "{clip:#}");
+    let snapped = |k: &str| time::OffsetDateTime::parse(clip["source"]["wallclock"][k].as_str().unwrap(), &time::format_description::well_known::Rfc3339).unwrap();
+    let ms = |t: time::OffsetDateTime| (t.unix_timestamp_nanos() / 1_000_000) as i64;
+    assert!(ms(snapped("start")) <= t_ms - 10_000 && ms(snapped("end")) >= t_ms, "the snapped range holds [T-10 s, T]: {clip:#}");
+    let url = format!("{edge}/{pid}.mpd");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), frames, "the DASH clip");
+    let media = clip_media(&edge, &pid).await;
+    assert!(media.contains("#EXT-X-ENDLIST") && !media.contains("DISCONTINUITY"), "a VOD playlist: {media}");
+    // The clip's playback id reads only its segments.
+    let seg = media.lines().find(|l| l.contains("/cmaf/") && !l.starts_with('#')).unwrap();
+    let first_n: u32 = seg.split("seg_").nth(1).unwrap()[..5].parse().unwrap();
+    assert!(first_n > 0, "{media}");
+    let outside = seg.replace(&format!("seg_{first_n:05}"), "seg_00000");
+    assert_eq!(reqwest::get(format!("{edge}{outside}")).await.unwrap().status().as_u16(), 403);
+    assert_eq!(reqwest::get(format!("{edge}{seg}")).await.unwrap().status().as_u16(), 200);
+
+    // From the live edge, and the errors.
+    let (s, last) = live_clip(&env, &a, &id, json!({"last_s": 4})).await;
+    assert_eq!(s, StatusCode::CREATED, "{last:#}");
+    assert!(last["duration_s"].as_f64().unwrap() >= 4.0 && last["source"]["waited_ms"].as_u64().unwrap() < 2000, "{last:#}");
+    let (s, v) = live_clip(&env, &a, &id, json!({"start": iso(t_ms - 300_000), "end": iso(t_ms - 290_000)})).await;
+    assert_eq!((s, v["code"].as_str(), v["dvr_window"]["dvr_window_s"].as_i64()), (StatusCode::UNPROCESSABLE_ENTITY, Some("live_clip.outside_dvr_window"), Some(30)), "{v}");
+    let (s, v) = live_clip(&env, &a, &id, json!({"start": iso(t_ms), "end": iso(t_ms + 120_000)})).await;
+    assert_eq!((s, v["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("end")), "{v}");
+    // Isolation: b cannot clip a's stream or see a's clip.
+    assert_eq!(live_clip(&env, &b, &id, json!({"last_s": 4})).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(env.call(Some(&b), Method::GET, &format!("/v1/clips/{}", clip["id"].as_str().unwrap()), None, None).await.0, StatusCode::NOT_FOUND);
+    let (_, _, listed) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}/clips"), None, None).await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 2, "{listed:#}");
+
+    // The stream ends; the recording commits; the clip still plays, from the same objects.
+    let ((ok, err), _) = push.await.unwrap();
+    assert!(ok, "push failed: {err}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (_, _, v) = env.call(Some(&a), Method::GET, &format!("/v1/live-streams/{id}"), None, None).await;
+        if v["sessions"][0]["recording"]["state"] == "ready" {
+            break;
+        }
+        assert_ne!(v["sessions"][0]["recording"]["state"], "failed", "{v:#}");
+        assert!(Instant::now() < deadline, "no recording: {v:#}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+    let url = format!("{edge}/{pid}.m3u8");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), frames, "the clip after the recording committed");
+    let paths = |m: &str| m.lines().map(|l| l.split('?').next().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(paths(&clip_media(&edge, &pid).await), paths(&media), "the same segments");
+    let (_, _, got) = env.call(Some(&a), Method::GET, &format!("/v1/clips/{}", clip["id"].as_str().unwrap()), None, None).await;
+    assert_eq!((got["state"].as_str(), got["revision_id"].as_str()), (Some("ready"), Some(rev.as_str())), "{got:#}");
+    // The live clip's times are the recording's: a clip of the recording over them snaps to the same range.
+    let (s, same) = new_clip(&env, &a, &asset, json!({"start_s": clip["start_s"], "end_s": clip["end_s"]})).await;
+    assert_eq!(s, StatusCode::CREATED, "{same:#}");
+    assert!(approx(&same["start_s"], clip["start_s"].as_f64().unwrap()) && same["segments"] == clip["segments"], "{same:#}\n{clip:#}");
+    // Recorded: the same endpoint clips the recording.
+    let (s, rec) = live_clip(&env, &a, &id, json!({"start": iso(t_ms - 6_000), "end": iso(t_ms - 2_000)})).await;
+    assert_eq!((s, rec["source"]["recorded"].as_bool()), (StatusCode::CREATED, Some(true)), "{rec:#}");
+    assert!(rec["start_s"].as_f64().unwrap() >= clip["start_s"].as_f64().unwrap() && rec["duration_s"].as_f64().unwrap() >= 4.0, "{rec:#}");
+
+    // Highlights of the indexed recording.
+    let v = until_indexed(&env, &a, &asset).await;
+    assert_eq!(v["ai_index"]["transcript_source"], "sidecar", "{v:#}");
+    let (s, _, h) = env.call(Some(&a), Method::POST, &format!("/v1/assets/{asset}/highlights"), Some(json!({"queries": ["rocket launch pad", "crowd cheers"], "limit": 2, "mode": "keyword"})), None).await;
+    assert_eq!((s, h["created"].as_u64()), (StatusCode::OK, Some(2)), "{h:#}");
+    let data = h["data"].as_array().unwrap();
+    assert!(data[0]["snippet"].as_str().unwrap().contains("rocket") && data[1]["snippet"].as_str().unwrap().contains("crowd"), "in time order: {h:#}");
+    assert!(data[0]["start_s"].as_f64().unwrap() <= 2.2 && data[1]["end_s"].as_f64().unwrap() >= 15.8, "{h:#}");
+    assert_eq!(data[0]["clip"]["source"]["kind"], "highlight");
+    let hp = data[1]["clip"]["playback_id"].as_str().unwrap().to_string();
+    let url = format!("{edge}/{hp}.m3u8");
+    let hf = tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap();
+    assert_eq!(hf, (data[1]["clip"]["duration_s"].as_f64().unwrap() * 30.0).round() as u64, "{h:#}");
+    assert_eq!(env.call(Some(&b), Method::POST, &format!("/v1/assets/{asset}/highlights"), Some(json!({"queries": ["rocket"]})), None).await.0, StatusCode::FORBIDDEN, "b has no ai_index");
+    ai_on(&env, &b).await;
+    assert_eq!(env.call(Some(&b), Method::POST, &format!("/v1/assets/{asset}/highlights"), Some(json!({"queries": ["rocket"]})), None).await.0, StatusCode::NOT_FOUND);
+    eprintln!(
+        "LIVE CLIP ACCEPTANCE {size}: clip of [T-10 s, T] answered {:.2} s after T and played through the edge {:.2} s after T ({frames} frames, {dur:.1} s, {} segments); still plays after the recording committed",
+        answered.as_secs_f64(), playable.as_secs_f64(), clip["segments"]
+    );
+    drop(worker);
     env.t.cleanup().await;
 }

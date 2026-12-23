@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="MainScene" extends="Scene">
+  <interface>
+    <field id="config" type="assocarray" onChange="onConfig" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/components/MainScene.brs" />
+  <children>
+    <Video id="video" width="1920" height="1080" translation="[0,0]" enableUI="true" />
+    <Label id="status" translation="[96,54]" width="1728" height="60" horizAlign="left" color="0xFFFFFFFF" text="" />
+    <Timer id="heartbeat" repeat="true" duration="10" />
+  </children>
+</component>

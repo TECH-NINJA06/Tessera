@@ -195,3 +195,167 @@ assert.deepEqual(levelsToDrop(hdrLevels, "hevc", hv.map((v) => v.range), "PQ"), 
 assert.deepEqual(levelsToDrop(hdrLevels, "av1"), [3, 2], "no range: family only, as before");
 assert.deepEqual([rungLabel("hevc", "PQ", 720), rungLabel("av1", "HLG", 360), rungLabel("av1", "SDR", 360), rungLabel("h264", null, 240)], ["hdr_hevc_720p", "hdr_av1_360p", "av1_360p", "240p"]);
 console.log("player HDR tests passed");
+
+// Phase 5: smart TV and casting.
+import { isTvDevice, tvKeyAction, tvCommand, engineFor, castLoadRequest, receiverMedia, castBeaconTarget, CastState } from "./tessera-player.js";
+
+const uas = {
+  chromecast: "Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 CrKey/1.56.500000 DeviceType/AndroidTV",
+  tizen: "Mozilla/5.0 (SMART-TV; LINUX; Tizen 6.5) AppleWebKit/537.36 (KHTML, like Gecko) 85.0.4183.93/6.5 TV Safari/537.36",
+  webos: "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.128 Safari/537.36 WebAppManager",
+  firetv: "Mozilla/5.0 (Linux; Android 9; AFTMM Build/PS7233) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0 Mobile Safari/537.36",
+};
+for (const [name, ua] of Object.entries(uas)) assert.equal(isTvDevice(ua), true, name);
+assert.equal(isTvDevice("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"), false);
+assert.equal(isTvDevice(undefined), false);
+
+// Remote keys: Tizen and webOS send keyCodes (back is 10009 and 461), browsers send names.
+assert.deepEqual([37, 39, 38, 40, 13, 10009, 461, 415, 19, 10252, 413, 417, 412].map((keyCode) => tvKeyAction({ keyCode })),
+  ["left", "right", "up", "down", "ok", "back", "back", "play", "pause", "playpause", "stop", "ff", "rw"]);
+assert.equal(tvKeyAction({ key: "MediaPlayPause", keyCode: 0 }), "playpause");
+assert.equal(tvKeyAction({ key: "XF86Back" }), "back");
+assert.equal(tvKeyAction({ key: "a", keyCode: 65 }), null);
+assert.deepEqual(tvCommand("left", 5, 100), { seek: 0 }, "never before 0");
+assert.deepEqual(tvCommand("right", 95, 100), { seek: 99.5 }, "never past the end");
+assert.deepEqual(tvCommand("ff", 10, 100), { seek: 40 });
+assert.deepEqual(tvCommand("rw", 50, NaN), { seek: 20 }, "unknown duration");
+assert.deepEqual(tvCommand("right", 10, Infinity, 5), { seek: 15 });
+assert.deepEqual([tvCommand("ok"), tvCommand("stop"), tvCommand("back"), tvCommand("up"), tvCommand(null)],
+  [{ toggle: true }, { pause: true, seek: 0 }, { back: true }, { controls: true }, null]);
+
+// AirPlay needs native HLS on Safari; TVs without MSE play natively; elsewhere hls.js.
+assert.equal(engineFor({ format: "hls", nativeHls: true, mse: true, airplay: true }), "native", "Safari with AirPlay");
+assert.equal(engineFor({ format: "hls", nativeHls: true, mse: false, airplay: false }), "native", "iOS");
+assert.equal(engineFor({ format: "hls", nativeHls: true, mse: true, airplay: false }), "hlsjs", "airplay=off");
+assert.equal(engineFor({ format: "hls", nativeHls: false, mse: true, airplay: false }), "hlsjs");
+assert.equal(engineFor({ format: "dash", nativeHls: true, mse: true, airplay: true }), "shaka");
+
+// Cast LOAD: the token rides in the URL (receivers send no headers), CMAF segment formats are set.
+const load = castLoadRequest({ edge: "https://edge.example", playbackId: "Pid123", token: "dv1.cast.99.x+y", title: "Intro", position: 12.5 });
+assert.equal(load.media.contentUrl, "https://edge.example/Pid123.m3u8?token=dv1.cast.99.x%2By");
+assert.deepEqual([load.media.contentType, load.media.hlsSegmentFormat, load.media.hlsVideoSegmentFormat, load.media.streamType], ["application/vnd.apple.mpegurl", "fmp4", "fmp4", "BUFFERED"]);
+assert.deepEqual([load.currentTime, load.autoplay, load.media.metadata.title, load.media.customData.playbackId], [12.5, true, "Intro", "Pid123"]);
+const dashLoad = castLoadRequest({ edge: "https://edge.example", playbackId: "Pid123", format: "dash" });
+assert.deepEqual([dashLoad.media.contentUrl, dashLoad.media.contentType, dashLoad.media.hlsSegmentFormat], ["https://edge.example/Pid123.mpd", "application/dash+xml", undefined]);
+assert.equal(castLoadRequest({ edge: "e", playbackId: "p", position: -3 }).currentTime, 0);
+
+// The receiver accepts a full LOAD, or one with only customData (e.g. from a Roku-style or custom sender).
+assert.equal(receiverMedia(load.media).contentUrl, load.media.contentUrl);
+const bare = receiverMedia({ contentId: "Pid123", customData: { playbackId: "Pid123", edge: "https://edge.example", token: "dv1.cast.99.m", format: "hls" } });
+assert.deepEqual([bare.contentUrl, bare.hlsSegmentFormat], ["https://edge.example/Pid123.m3u8?token=dv1.cast.99.m", "fmp4"]);
+assert.equal(receiverMedia({ contentId: "https://edge.example/X.mpd?token=t" }).contentType, "application/dash+xml");
+assert.throws(() => receiverMedia({ contentId: "javascript:alert(1)" }), /http\(s\)/);
+assert.deepEqual(castBeaconTarget("https://cdn.example/base/Pid123.m3u8?token=x"), { edge: "https://cdn.example/base", playbackId: "Pid123" });
+assert.equal(castBeaconTarget("not a url"), null);
+
+// Sender cast state: connecting loads at the local position; disconnecting resumes locally at the remote one.
+const cs = new CastState();
+assert.equal(cs.buttonVisible, false);
+assert.equal(cs.update("NOT_CONNECTED"), null);
+assert.equal(cs.buttonVisible, true);
+assert.equal(cs.update("CONNECTING"), null);
+assert.deepEqual(cs.update("CONNECTED", { localTime: 42, localPlaying: true }), { load: true, position: 42, playing: true });
+assert.equal(cs.update("CONNECTED", { localTime: 50 }), null, "already connected");
+assert.deepEqual(cs.update("NOT_CONNECTED", { remoteTime: 97 }), { resume: true, position: 97 });
+assert.equal(cs.update("NO_DEVICES_AVAILABLE"), null);
+assert.equal(cs.buttonVisible, false);
+assert.equal(cs.update("SOMETHING_NEW"), null, "unknown states keep the current one");
+console.log("player TV and casting tests passed");
+
+// Phase 5: DRM. License URLs from the edge become hls.js and Shaka EME settings; FairPlay on Safari reads skd:// URIs.
+import { drmConfigUrl, drmKeySystems, hlsDrmConfig, shakaDrmConfig, skdUri, fairplayAccessConfig } from "./tessera-player.js";
+assert.equal(drmConfigUrl("https://e.example", "P1", "a b"), "https://e.example/P1/drm?token=a%20b");
+assert.equal(drmConfigUrl("https://e.example", "P1", null), "https://e.example/P1/drm");
+const drm = {
+  kid: "0dc3ec4f-7683-548b-81e7-3c64e582e136",
+  license_token: "LT",
+  key_systems: {
+    "org.w3.clearkey": { system: "clearkey", license_url: "https://e/P1/drm/clearkey?lt=LT", available: true },
+    "com.widevine.alpha": { system: "widevine", license_url: "https://e/P1/drm/widevine?lt=LT", available: true },
+    "com.microsoft.playready": { system: "playready", license_url: "https://e/P1/drm/playready?lt=LT", available: false },
+    "com.apple.fps": { system: "fairplay", license_url: "https://e/P1/drm/fairplay?lt=LT", certificate_url: "https://e/P1/drm/fairplay/certificate?lt=LT", available: true },
+  },
+};
+assert.deepEqual(drmKeySystems(drm).map(([k]) => k), ["com.apple.fps", "com.widevine.alpha", "org.w3.clearkey"], "unavailable systems are skipped; FairPlay first, ClearKey last");
+assert.deepEqual(hlsDrmConfig(drm), {
+  emeEnabled: true,
+  drmSystems: {
+    "com.apple.fps": { licenseUrl: "https://e/P1/drm/fairplay?lt=LT", serverCertificateUrl: "https://e/P1/drm/fairplay/certificate?lt=LT" },
+    "com.widevine.alpha": { licenseUrl: "https://e/P1/drm/widevine?lt=LT" },
+    "org.w3.clearkey": { licenseUrl: "https://e/P1/drm/clearkey?lt=LT" },
+  },
+});
+assert.deepEqual(shakaDrmConfig(drm), {
+  servers: { "com.apple.fps": "https://e/P1/drm/fairplay?lt=LT", "com.widevine.alpha": "https://e/P1/drm/widevine?lt=LT", "org.w3.clearkey": "https://e/P1/drm/clearkey?lt=LT" },
+  advanced: { "com.apple.fps": { serverCertificateUri: "https://e/P1/drm/fairplay/certificate?lt=LT" } },
+});
+assert.deepEqual(hlsDrmConfig(null), {}, "no DRM: hls.js unchanged");
+assert.equal(shakaDrmConfig({ key_systems: {} }), null);
+const skd = "skd://0dc3ec4f7683548b81e73c64e582e136";
+assert.equal(skdUri(new TextEncoder().encode(skd)), skd, "UTF-8 init data");
+const u16 = new Uint8Array(skd.length * 2);
+[...skd].forEach((c, i) => (u16[2 * i] = c.charCodeAt(0)));
+assert.equal(skdUri(u16.buffer), skd, "UTF-16LE init data");
+assert.equal(skdUri(new Uint8Array([1, 2, 3])), null);
+assert.equal(fairplayAccessConfig("skd")[0].initDataTypes[0], "skd");
+console.log("player DRM tests passed");
+
+// Phase 5: one beacon spec for the web player and the native SDKs (player/fixtures/beacons.json).
+import { beaconBody } from "./tessera-player.js";
+import { readFileSync } from "node:fs";
+
+const spec = JSON.parse(readFileSync(new URL("./fixtures/beacons.json", import.meta.url), "utf8"));
+for (const s of spec.sessions) {
+  let clock = s.clock;
+  const tracker = new QoeTracker(s.session_id, () => clock);
+  const ctx = { format: s.context.format, viewerId: s.context.viewer_id };
+  const expected = (step) => ({ ...step.body, player: spec.players.web });
+  s.steps.forEach((step, i) => {
+    const at = `${s.name}, step ${i}`;
+    clock += step.wait || 0;
+    if (step.do) {
+      const event = tracker[step.do](...(step.args || [])) ?? null;
+      assert.equal(event, step.emits, at);
+      if (event) assert.deepEqual(beaconBody(tracker, event, ctx), expected(step), at);
+    } else if (step.set) {
+      tracker[{ dropped_frames: "droppedFrames", p2p_rejected: "p2pRejected" }[step.set]] = step.value;
+    } else if (step.send) {
+      assert.deepEqual(beaconBody(tracker, step.send, ctx, step.extra), expected(step), at);
+    }
+  });
+}
+for (const [c, family] of spec.codec_family) assert.equal(codecFamily(c), family, c);
+for (const [family, range, height, label] of spec.rung_label) assert.equal(rungLabel(family, range, height), label);
+for (const [u, cdn] of spec.cdn_of.cases) assert.equal(cdnOf(u, spec.cdn_of.edge), cdn, u);
+assert.deepEqual(parseMasterVariants(spec.master_variants.text), spec.master_variants.variants);
+const dh = new DecodeHealth(spec.decode_health.max_ratio, spec.decode_health.min_frames);
+for (const [total, dropped, verdict] of spec.decode_health.samples) assert.equal(dh.sample(total, dropped), verdict, `${total}/${dropped}`);
+console.log(`player beacon spec passed (${spec.sessions.length} sessions)`);
+
+// Phase 5: live playback (LL-HLS detection, latency, the live edge indicator, DVR seek).
+import { liveInfo, liveLatencyMs, liveEdge, dvrTarget } from "./tessera-player.js";
+
+const ll = `#EXTM3U
+#EXT-X-TARGETDURATION:2
+#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.500
+#EXT-X-PART-INF:PART-TARGET=0.500
+#EXT-X-MEDIA-SEQUENCE:4
+#EXTINF:2.00000,
+seg_00004.m4s
+#EXT-X-PART:DURATION=0.50000,URI="part_00005.0.m4s",INDEPENDENT=YES
+#EXT-X-PRELOAD-HINT:TYPE=PART,URI="part_00005.1.m4s"
+`;
+assert.deepEqual(liveInfo(ll), { live: true, lowLatency: true, partTarget: 0.5, holdBackS: 1.5 });
+assert.deepEqual(liveInfo(ll + "#EXT-X-ENDLIST\n"), { live: false, lowLatency: false, partTarget: 0.5, holdBackS: 1.5 }, "ended: plays as VOD");
+assert.equal(liveInfo("#EXTM3U\n#EXTINF:4,\nseg.m4s\n").lowLatency, false, "standard live: no parts");
+assert.equal(liveLatencyMs(10_000, 12_345), 2_345);
+assert.equal(liveLatencyMs(undefined, 1), null);
+assert.equal(liveLatencyMs(20_000, 10_000), 0, "clock skew never reports negative latency");
+assert.deepEqual(liveEdge(98, 100), { atEdge: true, behindS: 2 });
+assert.deepEqual(liveEdge(40, 100), { atEdge: false, behindS: 60 });
+assert.deepEqual(liveEdge(10, NaN), { atEdge: false, behindS: null });
+assert.equal(dvrTarget(10, 100, 30), 70);
+assert.equal(dvrTarget(10, 100, 500), 10, "not before the DVR window");
+assert.equal(dvrTarget(10, 100, -5), 100, "not past the live edge");
+assert.equal(dvrTarget(NaN, 100, 5), null);
+console.log("player live tests passed");

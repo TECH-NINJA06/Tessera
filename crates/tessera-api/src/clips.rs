@@ -26,7 +26,8 @@
 //!   `state: revision_purged`.
 //! - Deletion: clips follow their parent (hidden at once, rows cascade on purge); deleting a clip deletes its
 //!   playback ids. Clips are left out of the storage-side asset record, so a D0 rebuilt from storage has none.
-//! - Not covered: clips of live streams (Phase 5), frame-accurate cuts (they would need new media), the spec's
+//! - Live streams (Phase 5): live DVR clips and highlights are in `crate::live::clips`.
+//! - Not covered: frame-accurate cuts (they would need new media), the spec's
 //!   playback-level `?q=` query without a saved clip.
 
 use axum::Json;
@@ -96,6 +97,7 @@ pub fn view(state: &AppState, c: &ClipRow, pids: &[tessera_db::playback::Playbac
         "requested": {"start_s": c.requested_start_s, "end_s": c.requested_end_s},
         "timeline": {"starts_at_s": 0.0, "parent_offset_s": c.start_s},
         "source": c.source.0,
+        "live_stream_id": c.live_stream_id,
         "state": if c.revision_purged { "revision_purged" } else { "ready" },
         "playback_id": first["id"],
         "hls_url": first["hls_url"],
@@ -106,13 +108,13 @@ pub fn view(state: &AppState, c: &ClipRow, pids: &[tessera_db::playback::Playbac
     })
 }
 
-fn snap_problem(e: SnapError) -> Problem {
+pub(crate) fn snap_problem(e: SnapError) -> Problem {
     let field = if e == SnapError::Empty { "end_s" } else { "start_s" };
     Problem::invalid("clip.invalid", vec![FieldError::new(field, e.message())])
 }
 
 /// The top search hit of `query` in this asset: (revision, start, end, source).
-async fn best_hit(state: &AppState, auth: &AuthContext, asset: Uuid, query: &str, mode: Option<tessera_index::search::Mode>) -> Result<(Option<Uuid>, f64, f64, Value), Problem> {
+pub(crate) async fn best_hit(state: &AppState, auth: &AuthContext, asset: Uuid, query: &str, mode: Option<tessera_index::search::Mode>) -> Result<(Option<Uuid>, f64, f64, Value), Problem> {
     let req = crate::ai::SearchRequest {
         query: query.to_string(),
         asset_ids: Some(vec![asset]),
@@ -172,8 +174,31 @@ pub async fn create(State(state): State<AppState>, auth: AuthContext, Path(id): 
         None => (None, req.start_s.unwrap_or_default(), req.end_s.unwrap_or_default(), json!({"kind": "range"})),
     };
     let rev_id = req.revision_id.or(hit_rev).or(asset.current_revision_id).ok_or_else(not_playable)?;
+    let title = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let c = Cut { asset_id, revision_id: rev_id, start_s: start, end_s: end, padding_s: padding, title, source: &source, policy: req.policy, allowed_origins: &req.allowed_origins, live_stream_id: None };
+    Ok((StatusCode::CREATED, Json(cut(&state, &auth, &c).await?)))
+}
+
+/// A clip to save on a committed revision (by range, search hit, highlight or a recorded live session).
+pub(crate) struct Cut<'a> {
+    pub asset_id: Uuid,
+    pub revision_id: Uuid,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub padding_s: f64,
+    pub title: Option<&'a str>,
+    pub source: &'a Value,
+    pub policy: Option<PlaybackPolicy>,
+    pub allowed_origins: &'a [String],
+    pub live_stream_id: Option<Uuid>,
+}
+
+/// Snap `c` on its revision's segments and save it with a playback id; the clip's view.
+pub(crate) async fn cut(state: &AppState, auth: &AuthContext, c: &Cut<'_>) -> Result<Value, Problem> {
+    let tenant = auth.tenant_id;
+    let asset_id = c.asset_id;
     let mut tx = state.db.tenant_read_tx(tenant).await?;
-    let rev = tessera_db::revisions::get(&mut tx, tenant, rev_id).await?;
+    let rev = tessera_db::revisions::get(&mut tx, tenant, c.revision_id).await?;
     tx.commit().await?;
     let rev = rev
         .filter(|r| r.asset_id == asset_id)
@@ -183,10 +208,9 @@ pub async fn create(State(state): State<AppState>, auth: AuthContext, Path(id): 
         return Err(not_playable());
     }
 
-    let index = crate::edge::clip::revision_index(&state, tenant, asset_id, rev.id).await?;
-    let w = tessera_packager::clip::snap(&index, start - padding, end + padding).map_err(snap_problem)?;
-    let created_by = auth.user_id.map(|u| format!("user:{u}")).unwrap_or_else(|| auth.key_id.clone());
-    let title = req.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let index = crate::edge::clip::revision_index(state, tenant, asset_id, rev.id).await?;
+    let w = tessera_packager::clip::snap(&index, c.start_s - c.padding_s, c.end_s + c.padding_s).map_err(snap_problem)?;
+    let created_by = created_by(auth);
     let mut tx = state.db.tenant_tx(tenant).await?;
     let row = clips::insert(
         &mut tx,
@@ -195,22 +219,28 @@ pub async fn create(State(state): State<AppState>, auth: AuthContext, Path(id): 
             tenant_id: tenant,
             asset_id,
             revision_id: rev.id,
-            title,
-            requested: (start, end),
+            title: c.title,
+            requested: (c.start_s, c.end_s),
             snapped: (w.start_s, w.end_s),
             segments: w.segments as i32,
-            source: &source,
+            source: c.source,
             created_by: &created_by,
+            live_stream_id: c.live_stream_id,
+            segment_index: None,
         },
     )
     .await?;
-    let policy = req.policy.unwrap_or(PlaybackPolicy::Public);
-    let pid = clips::insert_playback_id(&mut tx, &crate::playback::new_playback_id(), tenant, asset_id, row.id, policy.as_str(), &req.allowed_origins).await?;
+    let policy = c.policy.unwrap_or(PlaybackPolicy::Public);
+    let pid = clips::insert_playback_id(&mut tx, &crate::playback::new_playback_id(), tenant, asset_id, row.id, policy.as_str(), c.allowed_origins).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(view(&state, &row, &[pid]))))
+    Ok(view(state, &row, &[pid]))
 }
 
-fn not_playable() -> Problem {
+pub(crate) fn created_by(auth: &AuthContext) -> String {
+    auth.user_id.map(|u| format!("user:{u}")).unwrap_or_else(|| auth.key_id.clone())
+}
+
+pub(crate) fn not_playable() -> Problem {
     Problem::new(StatusCode::CONFLICT, "clip.revision_not_playable", "Revision not playable")
         .detail("clips are cut from a committed revision that retention has not deleted")
 }

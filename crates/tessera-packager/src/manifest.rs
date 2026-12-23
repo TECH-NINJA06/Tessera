@@ -1,6 +1,7 @@
 //! HLS, DASH and index.json for a revision folder (spec: "Folder layout in customer storage"). Every URI is relative,
 //! so a revision folder copied anywhere plays from a static file server with no Tessera service running (spec P4).
 
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 use crate::mp4::{TrackInfo, TrackKind, VideoRange};
@@ -69,6 +70,95 @@ pub struct Rendition {
     pub default_track: bool,
     pub init: ObjectRef,
     pub segments: Vec<SegmentRef>,
+    /// Phase 5 DRM: the init and segments are CENC cbcs; captions and thumbnails stay clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<Protection>,
+}
+
+/// How a rendition is encrypted and signalled (no key material: keys never reach the customer's bucket).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Protection {
+    /// `cbcs`.
+    pub scheme: String,
+    /// Key id, `8-4-4-4-12` lowercase.
+    pub kid: String,
+    pub systems: Vec<DrmSignal>,
+}
+
+/// One DRM system's signalling data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrmSignal {
+    /// `clearkey`, `widevine`, `playready` or `fairplay`.
+    pub system: String,
+    /// The DASH `urn:uuid:` system id.
+    pub system_id: String,
+    /// Base64 `pssh` box (DASH `cenc:pssh`; Widevine's HLS key URI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pssh: Option<String>,
+    /// Base64 PlayReady Object (DASH `mspr:pro`, PlayReady's HLS key URI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pro: Option<String>,
+    /// HLS key URI when the system has its own (FairPlay `skd://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+}
+
+impl Protection {
+    fn kid_hex(&self) -> String {
+        self.kid.replace('-', "")
+    }
+
+    /// `EXT-X-KEY` (media playlists) or `EXT-X-SESSION-KEY` (master) lines, one per system, all `SAMPLE-AES` (cbcs).
+    pub fn hls_keys(&self, tag: &str) -> String {
+        let mut out = String::new();
+        for s in &self.systems {
+            let (uri, format) = match s.system.as_str() {
+                "fairplay" => (s.uri.clone().unwrap_or_else(|| format!("skd://{}", self.kid_hex())), "com.apple.streamingkeydelivery"),
+                "widevine" => match &s.pssh {
+                    Some(p) => (format!("data:text/plain;base64,{p}"), "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"),
+                    None => continue,
+                },
+                "playready" => match &s.pro {
+                    Some(p) => (format!("data:text/plain;charset=UTF-16;base64,{p}"), "com.microsoft.playready"),
+                    None => continue,
+                },
+                "clearkey" => (format!("data:text/plain;base64,{}", base64::engine::general_purpose::STANDARD.encode(hex::decode(self.kid_hex()).unwrap_or_default())), "org.w3.clearkey"),
+                _ => continue,
+            };
+            out.push_str(&format!(
+                "#{tag}:METHOD=SAMPLE-AES,URI=\"{uri}\",KEYID=0x{},KEYFORMAT=\"{format}\",KEYFORMATVERSIONS=\"1\"\n",
+                self.kid_hex()
+            ));
+        }
+        out
+    }
+
+    /// DASH `ContentProtection` elements: the CENC scheme with `cenc:default_KID`, then one per system.
+    pub fn dash_elements(&self, indent: &str) -> String {
+        let mut out = format!(
+            "{indent}<ContentProtection schemeIdUri=\"urn:mpeg:dash:mp4protection:2011\" value=\"{}\" cenc:default_KID=\"{}\"/>\n",
+            xml_escape(&self.scheme),
+            xml_escape(&self.kid)
+        );
+        for s in &self.systems {
+            let value = match s.system.as_str() {
+                "widevine" => "Widevine",
+                "playready" => "MSPR 2.0",
+                "clearkey" => "ClearKey1.0",
+                "fairplay" => "FairPlay",
+                _ => continue,
+            };
+            out.push_str(&format!("{indent}<ContentProtection schemeIdUri=\"urn:uuid:{}\" value=\"{value}\">", xml_escape(&s.system_id)));
+            if let Some(p) = &s.pssh {
+                out.push_str(&format!("<cenc:pssh>{}</cenc:pssh>", xml_escape(p)));
+            }
+            if let Some(p) = &s.pro {
+                out.push_str(&format!("<mspr:pro>{}</mspr:pro>", xml_escape(p)));
+            }
+            out.push_str("</ContentProtection>\n");
+        }
+        out
+    }
 }
 
 impl Rendition {
@@ -156,6 +246,9 @@ pub fn media_playlist(r: &Rendition) -> String {
     out.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", max.round().max(1.0) as u64));
     out.push_str("#EXT-X-MEDIA-SEQUENCE:1\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n");
     out.push_str(&format!("#EXT-X-MAP:URI=\"../../{}\"\n", r.init.path));
+    if let Some(p) = &r.protection {
+        out.push_str(&p.hls_keys("EXT-X-KEY"));
+    }
     for s in &r.segments {
         out.push_str(&format!("#EXTINF:{:.6},\n", r.seg_seconds(s)));
         if let Some(off) = s.offset {
@@ -188,6 +281,12 @@ fn fps_string(fr: (u64, u64)) -> String {
 
 pub fn master_playlist(renditions: &[Rendition], captions: &[Caption]) -> String {
     let mut out = String::from("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n");
+    // DRM: the session keys let players start license requests before the first media playlist.
+    let mut kids: Vec<&Protection> = renditions.iter().filter_map(|r| r.protection.as_ref()).collect();
+    kids.dedup_by(|a, b| a.kid == b.kid);
+    for p in kids {
+        out.push_str(&p.hls_keys("EXT-X-SESSION-KEY"));
+    }
     let audio: Vec<&Rendition> = renditions.iter().filter(|r| !r.is_video()).collect();
     // Groups, each with exactly one DEFAULT=YES member.
     let mut groups: Vec<String> = audio.iter().map(|a| audio_group_id(&a.id)).collect();
@@ -378,8 +477,13 @@ pub fn dash_manifest(renditions: &[Rendition], captions: &[Caption]) -> String {
         .iter()
         .flat_map(|r| r.segments.iter().map(|s| r.seg_seconds(s)))
         .fold(0.0, f64::max);
+    let ns = if renditions.iter().any(|r| r.protection.is_some()) {
+        " xmlns:cenc=\"urn:mpeg:cenc:2013\" xmlns:mspr=\"urn:microsoft:playready\" xmlns:dashif=\"https://dashif.org/CPS\""
+    } else {
+        ""
+    };
     let mut out = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\" type=\"static\" mediaPresentationDuration=\"{}\" minBufferTime=\"PT2S\" maxSegmentDuration=\"{}\">\n  <Period id=\"0\" start=\"PT0S\">\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"{ns} profiles=\"urn:mpeg:dash:profile:isoff-live:2011\" type=\"static\" mediaPresentationDuration=\"{}\" minBufferTime=\"PT2S\" maxSegmentDuration=\"{}\">\n  <Period id=\"0\" start=\"PT0S\">\n",
         iso_duration(duration),
         iso_duration(max_seg)
     );
@@ -396,6 +500,9 @@ pub fn dash_manifest(renditions: &[Rendition], captions: &[Caption]) -> String {
         let members = || video.iter().filter(|v| codec_family(&v.track.codec) == fam && v.track.video_range() == range);
         if let Some(c) = members().find_map(|v| v.track.color).filter(|_| range != VideoRange::Sdr) {
             out.push_str(&cicp_properties(c));
+        }
+        if let Some(p) = members().find_map(|v| v.protection.as_ref()) {
+            out.push_str(&p.dash_elements("      "));
         }
         for v in members() {
             out.push_str(&representation(v));
@@ -415,6 +522,9 @@ pub fn dash_manifest(renditions: &[Rendition], captions: &[Caption]) -> String {
         let lang_attr = lang.as_ref().map(|l| format!(" lang=\"{}\"", xml_escape(l))).unwrap_or_default();
         out.push_str(&format!("    <AdaptationSet id=\"{set_id}\" contentType=\"audio\" mimeType=\"audio/mp4\"{lang_attr} segmentAlignment=\"true\" startWithSAP=\"1\">\n"));
         set_id += 1;
+        if let Some(p) = audio.iter().filter(|a| a.language == lang && a.default_track == default).find_map(|a| a.protection.as_ref()) {
+            out.push_str(&p.dash_elements("      "));
+        }
         if default {
             out.push_str("      <Role schemeIdUri=\"urn:mpeg:dash:role:2011\" value=\"main\"/>\n");
         }
@@ -526,6 +636,7 @@ mod tests {
                     offset: None,
                 })
                 .collect(),
+            protection: None,
         }
     }
 
@@ -666,5 +777,43 @@ sprite_001.jpg#xywh=160,90,160,90"));
         assert!(mpd.contains("<S t=\"0\" d=\"360000\" r=\"2\"/><S t=\"1080000\" d=\"45000\"/>"), "{mpd}");
         assert!(mpd.contains("media=\"../cmaf/720p/seg_$Number%05d$.m4s\" startNumber=\"1\""));
         assert!(mpd.contains("mediaPresentationDuration=\"PT12.500S\""));
+    }
+
+    #[test]
+    fn drm_signalling_in_hls_and_dash() {
+        let kid = "0dc3ec4f-7683-548b-81e7-3c64e582e136";
+        let p = Protection {
+            scheme: "cbcs".into(),
+            kid: kid.into(),
+            systems: vec![
+                DrmSignal { system: "fairplay".into(), system_id: "94ce86fb-07ff-4f43-adb8-93d2fa968ca2".into(), pssh: None, pro: None, uri: None },
+                DrmSignal { system: "widevine".into(), system_id: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed".into(), pssh: Some("AAAA".into()), pro: None, uri: None },
+                DrmSignal { system: "playready".into(), system_id: "9a04f079-9840-4286-ab92-e65be0885f95".into(), pssh: Some("BBBB".into()), pro: Some("CCCC".into()), uri: None },
+                DrmSignal { system: "clearkey".into(), system_id: "e2719d58-a985-b3c9-781a-b030af78d30e".into(), pssh: None, pro: None, uri: None },
+            ],
+        };
+        let mut v = rendition("360p", TrackKind::Video, &[(0, 360_000)]);
+        let mut a = rendition("audio_128k", TrackKind::Audio, &[(0, 192_000)]);
+        v.protection = Some(p.clone());
+        a.protection = Some(p);
+        let media = media_playlist(&v);
+        assert!(media.contains("#EXT-X-MAP:URI=\"../../cmaf/360p/init.mp4\"\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://0dc3ec4f7683548b81e73c64e582e136\",KEYID=0x0dc3ec4f7683548b81e73c64e582e136,KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"\n"), "{media}");
+        assert!(media.contains("URI=\"data:text/plain;base64,AAAA\",KEYID=0x0dc3ec4f7683548b81e73c64e582e136,KEYFORMAT=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\""), "{media}");
+        assert!(media.contains("URI=\"data:text/plain;charset=UTF-16;base64,CCCC\",KEYID=0x0dc3ec4f7683548b81e73c64e582e136,KEYFORMAT=\"com.microsoft.playready\""), "{media}");
+        assert!(media.contains("URI=\"data:text/plain;base64,DcPsT3aDVIuB5zxk5YLhNg==\",KEYID=0x0dc3ec4f7683548b81e73c64e582e136,KEYFORMAT=\"org.w3.clearkey\""), "{media}");
+        assert_eq!(media.matches("#EXT-X-KEY:").count(), 4);
+        let master = master_playlist(&[v.clone(), a.clone()], &[]);
+        assert_eq!(master.matches("#EXT-X-SESSION-KEY:METHOD=SAMPLE-AES,").count(), 4, "one per system, once: {master}");
+        let mpd = dash_manifest(&[v.clone(), a], &[]);
+        assert!(mpd.contains("xmlns:cenc=\"urn:mpeg:cenc:2013\""), "{mpd}");
+        assert_eq!(mpd.matches(&format!("<ContentProtection schemeIdUri=\"urn:mpeg:dash:mp4protection:2011\" value=\"cbcs\" cenc:default_KID=\"{kid}\"/>")).count(), 2, "video and audio sets: {mpd}");
+        assert!(mpd.contains("<ContentProtection schemeIdUri=\"urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed\" value=\"Widevine\"><cenc:pssh>AAAA</cenc:pssh></ContentProtection>"), "{mpd}");
+        assert!(mpd.contains("value=\"MSPR 2.0\"><cenc:pssh>BBBB</cenc:pssh><mspr:pro>CCCC</mspr:pro></ContentProtection>"), "{mpd}");
+        assert!(mpd.contains("urn:uuid:e2719d58-a985-b3c9-781a-b030af78d30e\" value=\"ClearKey1.0\">"), "{mpd}");
+        // Clear renditions: no signalling at all.
+        v.protection = None;
+        let clear = dash_manifest(&[v.clone()], &[]);
+        assert!(!clear.contains("ContentProtection") && !clear.contains("xmlns:cenc"));
+        assert!(!media_playlist(&v).contains("EXT-X-KEY") && !master_playlist(&[v], &[]).contains("SESSION-KEY"));
     }
 }

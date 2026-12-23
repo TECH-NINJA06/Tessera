@@ -42,6 +42,16 @@ pub fn examples() -> Vec<Example> {
         "requested": {"start_s": 1.5, "end_s": 3.0}, "timeline": {"starts_at_s": 0.0, "parent_offset_s": 0.0}, "source": {"kind": "range"}, "state": "ready",
         "playback_id": "Qm7cV2xN9pL4rT8sK3wZ6bYd", "hls_url": "https://edge.example/Qm7cV2xN9pL4rT8sK3wZ6bYd.m3u8", "dash_url": "https://edge.example/Qm7cV2xN9pL4rT8sK3wZ6bYd.mpd",
         "playback_ids": [playback.clone()], "created_by": "session", "created_at": TS});
+    let live = json!({"id": UUID, "name": "Launch keynote", "connection_id": UUID, "ladder": ["1080p", "720p", "480p"], "latency_mode": "low", "dvr_window_s": 1800, "record": true,
+        "state": "idle", "stream_key": "lk_3f9a1c2b7d4e8f0a1b2c3d4e5f6a7b8c9d0e1f2a (shown once)", "stream_key_hint": "…1f2a", "key_rotated_at": TS,
+        "ingest": {"srt": {"url": "srt://live.example:9000?streamid=%23!::r=lk_…,m=publish", "stream_id": "#!::r=lk_…,m=publish"},
+                   "rtmp": {"url": "rtmp://live.example:1935/live/lk_…", "server": "rtmp://live.example:1935/live", "stream_key": "lk_…"},
+                   "whip": {"url": "https://live.example/whip", "bearer_token": "lk_…", "media": "unavailable"}},
+        "playback_id": "Lv7cQ2xN9pL4rT8sK3wZ6bYd", "hls_url": "https://edge.example/Lv7cQ2xN9pL4rT8sK3wZ6bYd.m3u8", "dash_url": "https://edge.example/Lv7cQ2xN9pL4rT8sK3wZ6bYd.mpd",
+        "playback_ids": [{"id": "Lv7cQ2xN9pL4rT8sK3wZ6bYd", "policy": "public", "allowed_origins": [], "hls_url": "https://edge.example/Lv7cQ2xN9pL4rT8sK3wZ6bYd.m3u8", "dash_url": "https://edge.example/Lv7cQ2xN9pL4rT8sK3wZ6bYd.mpd", "created_at": TS}],
+        "current_session": null, "sessions": [], "created_at": TS, "updated_at": TS});
+    let mut live_view = live.clone();
+    live_view.as_object_mut().unwrap().remove("stream_key");
     let p2p_off = json!({"type": "urn:tessera:problem:feature.not_enabled", "title": "Feature not enabled", "status": 403, "code": "feature.not_enabled", "feature": "p2p"});
     let mut v = vec![
         Example {
@@ -100,6 +110,7 @@ pub fn examples() -> Vec<Example> {
             ..ex("POST", "/v1/assets/{id}/rungs", &["asset"], Some(json!({"rungs": ["480p"]})), 202, json!({"asset_id": UUID, "revision_id": UUID, "job_id": UUID, "state": "queued", "rungs": ["480p"]}))
         },
         ex("POST", "/v1/assets/{id}/check-source", &["asset"], None, 200, json!({"changed": false})),
+        ex("GET", "/v1/assets/{id}/drm", &["asset"], None, 404, json!({"type": "urn:tessera:problem:drm.not_protected", "title": "Not protected", "status": 404, "code": "drm.not_protected", "detail": "the asset was created without drm"})),
         // Write-back is for Tier C (agent) assets; this one is on a bucket.
         ex("POST", "/v1/assets/{id}/writeback", &["asset"], None, 409,
             json!({"type": "urn:tessera:problem:writeback.not_agent", "title": "Not a Tier C asset", "status": 409, "code": "writeback.not_agent", "detail": "write-back copies the outputs of assets on agent connections to the agent's folder; other assets are written to their storage directly"})),
@@ -108,6 +119,10 @@ pub fn examples() -> Vec<Example> {
             ..ex("POST", "/v1/playback-ids", &[], Some(json!({"asset_id": "{asset}", "policy": "public"})), 201, playback.clone())
         },
         ex("GET", "/v1/playback-ids/{id}", &["pid"], None, 200, playback.clone()),
+        ex("GET", "/v1/playback-ids/{id}/device-url", &["pid"], None, 200, json!({"playback_id": "Xb3kT9qLmN2pR7sV4wY6zA1c", "policy": "public", "device": "other",
+            "token": "dv1.other.1797152400.q1Vw3yZ0aB4cD5eF6gH7iA", "expires_at": TS, "hls_url": "https://edge.example/Xb3kT9qLmN2pR7sV4wY6zA1c.m3u8?token=dv1.other.1797152400.q1Vw3yZ0aB4cD5eF6gH7iA",
+            "dash_url": "https://edge.example/Xb3kT9qLmN2pR7sV4wY6zA1c.mpd?token=dv1.other.1797152400.q1Vw3yZ0aB4cD5eF6gH7iA",
+            "thumbnail_url": "https://edge.example/Xb3kT9qLmN2pR7sV4wY6zA1c/thumbnail.jpg?token=dv1.other.1797152400.q1Vw3yZ0aB4cD5eF6gH7iA", "beacon_url": "https://edge.example/Xb3kT9qLmN2pR7sV4wY6zA1c/beacon"})),
         // P2P is a Phase 4 feature: operators enable it, then this answers {playback_id, enabled, epoch, updated_at}.
         ex("GET", "/v1/playback-ids/{id}/p2p", &["pid"], None, 403, p2p_off.clone()),
         ex("PUT", "/v1/playback-ids/{id}/p2p", &["pid"], Some(json!({"enabled": true})), 403, p2p_off.clone()),
@@ -203,7 +218,25 @@ pub fn examples() -> Vec<Example> {
         },
         ex("GET", "/v1/clips", &[], None, 200, list(clip.clone())),
         ex("GET", "/v1/clips/{id}", &["clip"], None, 200, clip),
+        // Phase 5: highlights of an indexed asset (here without saving clips; `create` defaults to true).
+        ex("POST", "/v1/assets/{id}/highlights", &["asset"], Some(json!({"queries": ["rocket launch", "crowd cheers"], "limit": 3, "create": false})), 200,
+            json!({"asset_id": UUID, "queries": ["rocket launch", "crowd cheers"], "data": [{"query": "rocket launch", "revision_id": UUID, "segment": 2, "start_s": 4.0, "end_s": 6.0, "score": 0.71, "snippet": "and the rocket launches from the pad", "clip": null}], "created": 0, "warnings": []})),
         ex("DELETE", "/v1/clips/{id}", &["clip"], None, 200, json!({"id": UUID, "asset_id": UUID, "deleted": true})),
+        // Phase 5: live streaming (the scenario's account has live on).
+        Example {
+            capture: &[("live", "/id")],
+            ..ex("POST", "/v1/live-streams", &[], Some(json!({"name": "Launch keynote", "connection_id": "{conn}", "ladder": ["1080p", "720p", "480p"], "latency_mode": "low", "dvr_window_s": 1800, "record": true})), 201, live.clone())
+        },
+        ex("GET", "/v1/live-streams", &[], None, 200, list(live_view.clone())),
+        ex("GET", "/v1/live-streams/{id}", &["live"], None, 200, live_view),
+        ex("POST", "/v1/live-streams/{id}/rotate-key", &["live"], None, 200, live),
+        ex("POST", "/v1/live-streams/{id}/playback-ids", &["live"], Some(json!({"policy": "signed"})), 201,
+            json!({"id": "Lv2sK8pQ4mN7rT1xW9zB3cYd", "policy": "signed", "allowed_origins": [], "hls_url": "https://edge.example/Lv2sK8pQ4mN7rT1xW9zB3cYd.m3u8", "dash_url": "https://edge.example/Lv2sK8pQ4mN7rT1xW9zB3cYd.mpd", "created_at": TS})),
+        // Phase 5: live clipping. Nothing is streaming in the scenario; while live this answers 201 with a Clip.
+        ex("POST", "/v1/live-streams/{id}/clips", &["live"], Some(json!({"last_s": 30, "title": "That goal"})), 409,
+            json!({"type": "urn:tessera:problem:live_clip.not_live", "title": "Not live", "status": 409, "code": "live_clip.not_live", "detail": "the stream has no session to clip yet"})),
+        ex("GET", "/v1/live-streams/{id}/clips", &["live"], None, 200, json!({"data": [], "next_cursor": null})),
+        ex("DELETE", "/v1/live-streams/{id}", &["live"], None, 200, json!({"id": UUID, "deleted": true})),
         ex("GET", "/v1/settings", &[], None, 200, json!({"tenant_id": UUID, "name": "Example Films", "superseded_grace_days": 7, "streaming_idle_days": null, "regions_allowed": []})),
         ex("PATCH", "/v1/settings", &[], Some(json!({"superseded_grace_days": 14, "streaming_idle_days": 60})), 200, json!({"tenant_id": UUID, "superseded_grace_days": 14, "streaming_idle_days": 60, "regions_allowed": []})),
         // With TESSERA_REGIONS=ap-south=ap-south-1;us-east=us-east-1 this lists both.
@@ -258,7 +291,7 @@ fn security_examples() -> Vec<Example> {
             e["previous_secret_expires_at"] = json!(TS);
             e
         }),
-        ex("POST", "/v1/account/rotate-data-key", &[], None, 200, json!({"rotated": true, "resealed": {"connections": 2, "webhook_secrets": 1, "cdn_keys": 0, "idempotent_responses": 0}})),
+        ex("POST", "/v1/account/rotate-data-key", &[], None, 200, json!({"rotated": true, "resealed": {"connections": 2, "webhook_secrets": 1, "cdn_keys": 0, "idempotent_responses": 0, "drm_keys": 0}})),
         ex("DELETE", "/v1/analytics/viewers/{viewer_id}", &["viewer"], None, 200, json!({"viewer_id": "3f9a1c2b7d4e8f0a1b2c3d4e5f6a7b8c", "sessions_deleted": 0, "deleted": true})),
         Example {
             capture: &[("deletion", "/deletion_id")],

@@ -111,6 +111,10 @@ class _PlaybackIds(_Resource):
     def disable(self, id: str) -> dict:
         return self._c.request("DELETE", f"/v1/playback-ids/{id}")
 
+    def device_url(self, id: str, ttl: Optional[int] = None, device: Optional[str] = None) -> dict:
+        """URLs with a short-lived device token, for TVs and casting receivers that cannot send headers."""
+        return self._c.request("GET", f"/v1/playback-ids/{id}/device-url" + _query({"ttl": ttl, "device": device}))
+
 
 class _Clips(_Resource):
     """Saved clips (semantic_clips feature): a snapped range of a revision with its own playback ID."""

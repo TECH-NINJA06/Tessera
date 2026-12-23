@@ -77,6 +77,30 @@ enum Cmd {
         #[arg(long, env = "TESSERA_VPC_CLIENT_CA")]
         vpc_client_ca: Option<PathBuf>,
     },
+    /// Phase 5: run a dedicated live worker (SRT, RTMP and WHIP ingest; the live ladder; recordings).
+    Live {
+        #[arg(long, env = "TESSERA_DATABASE_URL", default_value = DEV_APP_URL)]
+        database_url: String,
+        #[arg(long, env = "TESSERA_DEV")]
+        dev: bool,
+        /// UDP address for SRT; `none` to disable.
+        #[arg(long, env = "TESSERA_LIVE_SRT_LISTEN", default_value = "0.0.0.0:9000")]
+        srt_listen: String,
+        #[arg(long, env = "TESSERA_LIVE_RTMP_LISTEN", default_value = "0.0.0.0:1935")]
+        rtmp_listen: String,
+        /// WHIP signalling (media is not available yet: offers get 501).
+        #[arg(long, env = "TESSERA_LIVE_WHIP_LISTEN", default_value = "127.0.0.1:8090")]
+        whip_listen: String,
+        #[arg(long, env = "TESSERA_FFMPEG", default_value = "ffmpeg")]
+        ffmpeg: String,
+        /// `libx264`, or a hardware H.264 encoder this ffmpeg has (`h264_nvenc`).
+        #[arg(long, env = "TESSERA_LIVE_ENCODER", default_value = "libx264")]
+        encoder: String,
+        #[arg(long, env = "TESSERA_LIVE_PRESET", default_value = "veryfast")]
+        preset: String,
+        #[arg(long, env = "TESSERA_LIVE_MAX_SESSIONS", default_value_t = 4)]
+        max_sessions: usize,
+    },
     #[command(subcommand)]
     Admin(AdminCmd),
 }
@@ -172,13 +196,13 @@ enum AdminCmd {
     /// Status page incidents (Phase 3 week 35; runbook `incident-process`).
     #[command(subcommand)]
     Incident(IncidentCmd),
-    /// Turn a Phase 4 feature on or off for a tenant.
+    /// Turn a Phase 4 or 5 feature on or off for a tenant.
     Feature {
         #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
         owner_url: String,
         #[arg(long)]
         tenant: uuid::Uuid,
-        /// vpc_workers, ai_index, semantic_clips, p2p, hdr or per_title.
+        /// vpc_workers, ai_index, semantic_clips, p2p, hdr, per_title, drm or live.
         #[arg(long)]
         feature: String,
         /// Turn it off instead of on.
@@ -405,6 +429,8 @@ fn load_secrets_file() -> anyhow::Result<()> {
         "TESSERA_METRICS_KEY",
         "TESSERA_OPS_KEY",
         "TESSERA_NODE_ID",
+        // Phase 5: live ingest URLs and workers.
+        "TESSERA_LIVE_SRT_URL", "TESSERA_LIVE_RTMP_URL", "TESSERA_LIVE_WHIP_URL", "TESSERA_LIVE_ENCODER",
         // Phase 4: the AI index's local models.
         "TESSERA_AI_WHISPER_URL", "TESSERA_AI_WHISPER_MODEL", "TESSERA_ASR_CMD", "TESSERA_ASR_MODEL", "TESSERA_AI_EMBED_URL", "TESSERA_AI_EMBED_MODEL",
         "TESSERA_AI_EMBED_QUERY_PREFIX", "TESSERA_AI_CLIP_URL", "TESSERA_AI_CLIP_MODEL", "TESSERA_AI_LLM_URL", "TESSERA_AI_LLM_MODEL",
@@ -588,6 +614,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 metrics_key: std::env::var("TESSERA_METRICS_KEY").ok().filter(|k| !k.is_empty()).map(tessera_core::SecretString::new),
                 ops_key: std::env::var("TESSERA_OPS_KEY").ok().filter(|k| !k.is_empty()).map(tessera_core::SecretString::new),
                 p2p: tessera_api::p2p::P2pConfig::from_env(),
+                // Phase 5: TESSERA_DRM_CPIX_URL (vendor keys; else local) and the vendors' license URLs.
+                drm: tessera_drm::DrmConfig::from_env().map_err(anyhow::Error::msg)?,
                 ..Default::default()
             };
             if dev {
@@ -693,6 +721,34 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             {
                 tracing::warn!(error = %e, "QoE rows lost at shutdown");
             }
+        }
+        Cmd::Live { database_url, dev, srt_listen, rtmp_listen, whip_listen, ffmpeg, encoder, preset, max_sessions } => {
+            let keys = key_wrapper()?;
+            let db = Db::connect(&database_url, 16).await.context("connecting to Postgres as tessera_app")?;
+            tessera_connector::egress::guard_storage(!dev);
+            let config = ApiConfig {
+                dev_mode: dev,
+                edge_key: edge_key()?,
+                regions: tessera_core::region::Regions::from_env().map_err(anyhow::Error::msg)?,
+                shields: tessera_api::ShieldCluster::parse_map(&std::env::var("TESSERA_SHIELDS").unwrap_or_default(), std::env::var("TESSERA_SHIELD_KEY").ok())
+                    .map_err(anyhow::Error::msg)?,
+                ..Default::default()
+            };
+            let node = config.node_id.clone();
+            let state = AppState::new(db, keys, config, None);
+            let addr = |s: &str| -> anyhow::Result<Option<SocketAddr>> { if s == "none" { Ok(None) } else { Ok(Some(s.parse()?)) } };
+            let cfg = tessera_api::live::worker::WorkerConfig {
+                srt: addr(&srt_listen)?,
+                rtmp: addr(&rtmp_listen)?,
+                whip: addr(&whip_listen)?,
+                ffmpeg,
+                encoder: tessera_live::Encoder { name: encoder, preset },
+                max_sessions,
+                node,
+                ..Default::default()
+            };
+            let _running = tessera_api::live::worker::start(state, cfg).await?;
+            let _ = tokio::signal::ctrl_c().await;
         }
         Cmd::Admin(AdminCmd::GenMasterKey { save }) => {
             let key = MasterKey::generate_base64();
@@ -822,7 +878,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         }
         Cmd::Admin(AdminCmd::Feature { owner_url, tenant, feature, off }) => {
             let f = tessera_core::features::Feature::parse(&feature)
-                .ok_or_else(|| anyhow::anyhow!("unknown feature {feature:?}: vpc_workers, ai_index, semantic_clips, p2p, hdr or per_title"))?;
+                .ok_or_else(|| anyhow::anyhow!("unknown feature {feature:?}: vpc_workers, ai_index, semantic_clips, p2p, hdr, per_title, drm or live"))?;
             let pool = owner_pool(&owner_url).await?;
             let mut c = pool.acquire().await?;
             tessera_db::features::set(&mut c, tenant, f, !off).await?;

@@ -61,6 +61,8 @@ pub struct BeaconRow {
     pub p2p_bytes: u64,
     pub cdn_bytes: u64,
     pub p2p_rejected: u32,
+    /// Phase 5: a live player's distance behind the encoder (0: not live).
+    pub live_latency_ms: u32,
 }
 
 /// One media request that carried CMCD.

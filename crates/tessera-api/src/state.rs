@@ -61,6 +61,12 @@ pub struct ApiConfig {
     pub node_id: String,
     /// AI index models for queries (`TESSERA_AI_*`; Phase 4). Inline nodes use their workers' set.
     pub ai: tessera_index::Backends,
+    /// Cast receiver origins allowed on playback ids that have an origin list (Phase 5; [`crate::tv`]).
+    pub cast_receiver_origins: Vec<String>,
+    /// Phase 5 DRM: the key provider and vendor license servers (`TESSERA_DRM_*`).
+    pub drm: tessera_drm::DrmConfig,
+    /// Phase 5: the live workers' public ingest URLs.
+    pub live: crate::live::LiveConfig,
 }
 
 /// One region's shield cluster: any node routes a request to its owner.
@@ -180,6 +186,9 @@ impl Default for ApiConfig {
                 .or_else(|_| std::env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "api".into()),
             ai: tessera_index::Backends::from_env(),
+            cast_receiver_origins: crate::tv::receiver_origins_from_env(),
+            drm: Default::default(),
+            live: Default::default(),
         }
     }
 }

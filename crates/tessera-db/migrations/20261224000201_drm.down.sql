@@ -1,0 +1,1 @@
+DROP TABLE IF EXISTS drm_keys;

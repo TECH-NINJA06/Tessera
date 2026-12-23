@@ -65,7 +65,7 @@ pub fn document() -> Value {
         "security": [{"bearer": []}, {"basic": []}],
         "tags": [
             {"name": "connections"}, {"name": "assets"}, {"name": "uploads"}, {"name": "playback"}, {"name": "webhooks"}, {"name": "account"},
-            {"name": "keys"}, {"name": "account"}
+            {"name": "keys"}, {"name": "account"}, {"name": "live"}
         ],
         "paths": {
             "/v1/connections": {
@@ -102,6 +102,9 @@ pub fn document() -> Value {
             },
             "/v1/assets/{id}/rungs": {
                 "post": with_id(op("Force materialization of named rungs on the committed revision (a new tessera.json generation; new sessions see them)", "assets", Some("AddRungs"), json!({"200": {"description": "Already materialized"}, "202": {"description": "Materialization queued: `{job_id, rungs}`"}}), &[("404", "resource.not_found"), ("409", "asset.not_ready"), ("409", "rungs.busy"), ("422", "rungs.invalid"), ("503", "workflow.unavailable")], true)),
+            },
+            "/v1/assets/{id}/drm": {
+                "get": with_id(op("Phase 5 DRM: the asset's key id, scheme (cbcs), key provider and DRM systems, with whether each has a license server. Never the key: content keys stay sealed in Tessera's database and out of your bucket. Players get license URLs from the edge (`GET /{playback_id}/drm`).", "assets", None, json!({"200": {"description": "`{asset_id, kid, scheme, provider, systems: [{system, key_system, system_id, license_server}], signals}`"}}), &[("404", "resource.not_found"), ("404", "drm.not_protected")], false)),
             },
             "/v1/assets/{id}/writeback": {
                 "post": with_id(op("Tier C: copy the current revision's outputs to the agent's folder again (queued; runs when the agent is online; identical files are not resent)", "assets", None, json!({"202": {"description": "Queued: `{asset_id, revision_id, writeback: {state, generation, done_generation, attempts, files, bytes, error}}`"}}), &[("404", "resource.not_found"), ("409", "writeback.not_agent"), ("409", "asset.not_ready")], true)),
@@ -343,7 +346,10 @@ pub fn document() -> Value {
                     "demote_after_days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "Lazy and archive: delete rungs built on demand after this many days without plays."},
                     "codecs": {"type": "array", "items": {"enum": ["h264", "av1"]}, "default": ["h264"], "description": "Codec families. `av1` adds an AV1 twin (`av1_720p`) of every rung; H.264 always stays as the fallback, and players pick AV1 only where it decodes. AV1 rungs follow the storage policy like other non-anchor rungs: eager writes them at ingest, lazy builds them on demand, archive on first play."},
                     "auto_captions": {"type": "boolean", "default": false, "description": "Speech-recognition (Whisper) captions on the default audio track, labelled auto-generated. Needs a worker with TESSERA_ASR_CMD."},
-                    "ai_index": {"type": "boolean", "default": true, "description": "Phase 4: false keeps this asset out of the AI index when the account has the ai_index feature"}
+                    "ai_index": {"type": "boolean", "default": true, "description": "Phase 4: false keeps this asset out of the AI index when the account has the ai_index feature"},
+                    "drm": {"type": "object", "required": ["systems"], "additionalProperties": false, "description": "Phase 5 (tenant feature drm): encrypt the ladder with CENC cbcs, one segment set for every system. A content key is made by the key provider (a CPIX multi-DRM vendor, or locally) and kept sealed in Tessera's database, never in your bucket. H.264 only for now; captions and thumbnails stay clear. 403 feature.not_enabled without the feature; 502 drm.provider_failed when the key provider fails.", "properties": {
+                        "systems": {"type": "array", "minItems": 1, "items": {"enum": ["clearkey", "widevine", "playready", "fairplay"]}, "description": "clearkey is licensed by the edge itself (testing); widevine, playready and fairplay licenses come from the vendor configured on the edge"}
+                    }}
                 }},
                 "Signup": {"type": "object", "required": ["email", "password"], "additionalProperties": false, "properties": {
                     "email": {"type": "string", "format": "email"}, "password": {"type": "string", "minLength": 10, "writeOnly": true}, "organization": {"type": "string"}
@@ -392,6 +398,7 @@ pub fn document() -> Value {
                     "revisions": {"type": "array", "items": {"type": "object", "properties": {
                         "codecs": {"type": "array", "items": {"enum": ["h264", "av1"]}},
                         "auto_captions": {"type": "boolean"},
+                        "drm": {"type": ["object", "null"], "description": "Phase 5: `{systems, kid, scheme, provider}` when the asset is DRM-protected"},
                         "hdr": {"type": ["object", "null"], "description": "HDR ladder (Phase 4, `hdr` feature): set at probe time for HDR10 (PQ) and HLG sources. `rungs` are the HDR twins (`hdr_hevc_<rung>`, and `hdr_av1_<rung>` with AV1); every other rung stays SDR, tone-mapped with `tone_map`.", "properties": {
                             "transfer": {"enum": ["pq", "hlg"]}, "rungs": {"type": "array", "items": {"type": "string"}}, "tone_map": {"type": "string"}
                         }},
@@ -446,7 +453,7 @@ pub fn document() -> Value {
                     "totals": {"type": "object", "description": "`sessions`, `p2p_bytes`, `http_bytes`, `p2p_share` (null without data), `p2p_rejected` (peer segments that failed their hash)"},
                     "by_cdn": {"type": "array", "items": {"type": "object", "description": "The same per CDN the player last fetched from over HTTP (`edge`: the playback edge)"}}}},
                 "Features": {"type": "object", "properties": {"data": {"type": "array", "items": {"type": "object", "properties": {
-                    "feature": {"enum": ["vpc_workers", "ai_index", "semantic_clips", "p2p", "hdr", "per_title"]}, "enabled": {"type": "boolean"}
+                    "feature": {"enum": ["vpc_workers", "ai_index", "semantic_clips", "p2p", "hdr", "per_title", "drm", "live"]}, "enabled": {"type": "boolean"}
                 }}}}},
                 "VpcPools": {"type": "object", "properties": {"data": {"type": "array", "items": {"type": "object", "properties": {
                     "id": {"type": "string", "format": "uuid"}, "name": {"type": "string"}, "region": {"type": ["string", "null"]},
@@ -494,6 +501,9 @@ pub fn document() -> Value {
     security_paths(&mut doc, &with_id);
     ai_paths(&mut doc, &with_id);
     clip_paths(&mut doc, &with_id);
+    device_paths(&mut doc, &with_id);
+    live_paths(&mut doc, &with_id);
+    live_clip_paths(&mut doc, &with_id);
     attach_examples(&mut doc);
     doc
 }
@@ -685,11 +695,128 @@ fn clip_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
         "title": {"type": ["string", "null"]}, "start_s": {"type": "number"}, "end_s": {"type": "number"}, "duration_s": {"type": "number"}, "segments": {"type": "integer"},
         "requested": {"type": "object", "properties": {"start_s": {"type": "number"}, "end_s": {"type": "number"}}},
         "timeline": {"type": "object", "description": "Players start the clip at 0; parent time = clip time + parent_offset_s"},
-        "source": {"type": "object", "description": "`{kind: range}` or `{kind: search, query, segment, score, snippet}`"},
+        "source": {"type": "object", "description": "`{kind: range}`, `{kind: search, query, segment, score, snippet}`, `{kind: highlight, …}` or `{kind: live, live_stream_id, session_id, wallclock, waited_ms}`"},
+        "live_stream_id": {"type": ["string", "null"], "description": "Phase 5: the live stream a live clip was cut from"},
         "state": {"enum": ["ready", "revision_purged"]},
         "playback_id": {"type": "string"}, "hls_url": {"type": "string"}, "dash_url": {"type": "string"},
         "playback_ids": {"type": "array", "items": {"$ref": "#/components/schemas/PlaybackId"}},
         "created_by": {"type": "string"}, "created_at": {"type": "string", "format": "date-time"}
+    }});
+}
+
+/// Phase 5: playback URLs with an embedded device token, for TVs and casting receivers.
+fn device_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
+    let mut get = with_id(op("Playback URLs with an embedded, short-lived device token scoped to this playback ID, for TVs and casting receivers that cannot send headers or cookies (Chromecast, AirPlay, Roku, Tizen, webOS)", "playback", None, ok("200", "Device URLs", "DeviceUrl"), &[("404", "resource.not_found"), ("409", "playback_id.disabled"), ("422", "device_url.invalid")], false));
+    get["parameters"].as_array_mut().unwrap().extend([
+        json!({"name": "ttl", "in": "query", "schema": {"type": "integer", "minimum": crate::tv::MIN_TTL_S, "maximum": crate::tv::MAX_TTL_S, "default": crate::tv::DEFAULT_TTL_S}, "description": "Token lifetime in seconds; segments stay playable for the video's duration after it"}),
+        json!({"name": "device", "in": "query", "schema": {"enum": tessera_tokens::device::DEVICES, "default": "other"}}),
+    ]);
+    doc["paths"]["/v1/playback-ids/{id}/device-url"] = json!({"get": get});
+    doc["components"]["schemas"]["DeviceUrl"] = json!({"type": "object", "properties": {
+        "playback_id": {"type": "string"}, "policy": {"enum": ["public", "signed"]}, "device": {"type": "string"},
+        "token": {"type": "string", "description": "`dv1.…`; the edge takes it as `?token=` like a viewer token. Public IDs ignore it"},
+        "expires_at": {"type": "string", "format": "date-time"},
+        "hls_url": {"type": "string"}, "dash_url": {"type": "string"}, "thumbnail_url": {"type": "string"},
+        "beacon_url": {"type": "string", "description": "QoE beacons: POST text/plain JSON, no token needed"}
+    }});
+}
+
+/// Phase 5: live clipping (live DVR clips behind `live` and `semantic_clips`; highlights behind `ai_index` and `semantic_clips`).
+fn live_clip_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
+    let off = ("403", "feature.not_enabled");
+    let mut add = |path: &str, ops: Value| doc["paths"][path] = ops;
+    let mut l = with_id(list("Clips cut from the live stream, oldest first", "live", "Clip"));
+    l["responses"]["403"] = json!({"description": "feature.not_enabled", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}});
+    l["responses"]["404"] = json!({"description": "resource.not_found", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}});
+    add("/v1/live-streams/{id}/clips", json!({
+        "post": with_id(op("Clip the stream's newest session: a wall-clock range or offsets from the live edge inside the DVR window (or of its recording once recorded), snapped to segment boundaries, with its own playback ID. An end up to 30 s past the live edge waits for its segment. Plays the existing segments; no media is written", "live", Some("CreateLiveClip"), ok("201", "Created", "Clip"),
+            &[off, ("404", "resource.not_found"), ("409", "live_clip.not_live"), ("422", "live_clip.outside_dvr_window"), ("503", "live_clip.stalled")], true)),
+        "get": l,
+    }));
+    add("/v1/assets/{id}/highlights", json!({
+        "post": with_id(op("Highlights of an indexed asset (such as a live recording): the best search hits for each query, one per segment, the top `limit` saved as clips", "assets", Some("HighlightsRequest"), ok("200", "Highlights", "Highlights"),
+            &[off, ("404", "resource.not_found"), ("409", "highlights.not_indexed"), ("422", "highlights.invalid")], true)),
+    }));
+    let schemas = &mut doc["components"]["schemas"];
+    schemas["CreateLiveClip"] = json!({"type": "object", "additionalProperties": false, "description": "A start (start, start_offset_s or last_s) and optionally an end (end or end_offset_s; default the live edge)", "properties": {
+        "start": {"type": "string", "format": "date-time", "description": "Wall clock (the playlists' EXT-X-PROGRAM-DATE-TIME)"},
+        "end": {"type": "string", "format": "date-time", "description": "Wall clock, at most 30 s in the future"},
+        "start_offset_s": {"type": "number", "maximum": 0, "description": "Seconds from the live edge, e.g. -30"},
+        "end_offset_s": {"type": "number", "maximum": 0},
+        "last_s": {"type": "number", "exclusiveMinimum": 0, "maximum": crate::live::clips::MAX_CLIP_S, "description": "The last N seconds up to the live edge"},
+        "title": {"type": "string", "maxLength": 200},
+        "policy": {"enum": ["public", "signed"], "default": "public"},
+        "allowed_origins": {"type": "array", "items": {"type": "string"}, "maxItems": 50}
+    }});
+    schemas["HighlightsRequest"] = json!({"type": "object", "required": ["queries"], "additionalProperties": false, "properties": {
+        "queries": {"type": "array", "items": {"type": "string", "minLength": 1, "maxLength": 500}, "minItems": 1, "maxItems": 10},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5},
+        "min_score": {"type": "number", "minimum": 0, "maximum": 1},
+        "mode": {"enum": ["hybrid", "semantic", "keyword"]},
+        "padding_s": {"type": "number", "minimum": 0, "maximum": 60, "default": 0},
+        "create": {"type": "boolean", "default": true, "description": "Save each highlight as a clip"},
+        "policy": {"enum": ["public", "signed"], "default": "public"},
+        "allowed_origins": {"type": "array", "items": {"type": "string"}, "maxItems": 50}
+    }});
+    schemas["Highlights"] = json!({"type": "object", "properties": {
+        "asset_id": {"type": "string"}, "queries": {"type": "array", "items": {"type": "string"}},
+        "data": {"type": "array", "items": {"type": "object", "properties": {
+            "query": {"type": "string"}, "revision_id": {"type": "string"}, "segment": {"type": "integer"}, "start_s": {"type": "number"}, "end_s": {"type": "number"},
+            "score": {"type": "number"}, "snippet": {"type": ["string", "null"]}, "clip": {"oneOf": [{"$ref": "#/components/schemas/Clip"}, {"type": "null"}]}
+        }}},
+        "created": {"type": "integer"}, "warnings": {"type": "array"}
+    }});
+}
+
+/// Phase 5: live streaming (behind the `live` feature).
+fn live_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
+    let off = ("403", "feature.not_enabled");
+    let mut add = |path: &str, ops: Value| doc["paths"][path] = ops;
+    let mut l = list("Live streams, oldest first", "live", "LiveStream");
+    l["responses"]["403"] = json!({"description": "feature.not_enabled", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}});
+    add("/v1/live-streams", json!({
+        "post": op("Create a live stream: its stream key (shown once), SRT, RTMP and WHIP ingest URLs and a playback ID. Segments and the recording are written to your connection's bucket", "live", Some("CreateLiveStream"), ok("201", "Created", "LiveStream"), &[off, ("422", "live_stream.invalid")], true),
+        "get": l,
+    }));
+    add("/v1/live-streams/{id}", json!({
+        "get": with_id(op("Get a live stream: state, playback IDs and its last ten sessions with their recordings", "live", None, ok("200", "The stream", "LiveStream"), &[off, ("404", "resource.not_found")], false)),
+        "delete": with_id(op("Delete a live stream and its playback IDs; a connected encoder is cut off. Recordings stay as assets", "live", None, json!({"200": {"description": "Deleted: `{id, deleted}`"}}), &[off, ("404", "resource.not_found")], true)),
+    }));
+    add("/v1/live-streams/{id}/rotate-key", json!({
+        "post": with_id(op("Replace the stream key (returned once); the old key stops authenticating new connections at once", "live", None, ok("200", "The stream with its new key", "LiveStream"), &[off, ("404", "resource.not_found")], true)),
+    }));
+    add("/v1/live-streams/{id}/playback-ids", json!({
+        "post": with_id(op("Add a playback ID (public or signed, with viewer tokens as for assets) to the stream", "live", Some("CreateLivePlaybackId"), ok("201", "Created", "LivePlaybackId"), &[off, ("404", "resource.not_found"), ("422", "playback_id.invalid")], true)),
+    }));
+    let schemas = &mut doc["components"]["schemas"];
+    schemas["CreateLiveStream"] = json!({"type": "object", "required": ["name", "connection_id"], "additionalProperties": false, "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 200},
+        "connection_id": {"type": "string", "format": "uuid", "description": "An active object-storage (Tier A) connection: segments and recordings go to its bucket"},
+        "ladder": {"type": "array", "items": {"enum": ["1080p", "720p", "480p", "360p", "240p"]}, "minItems": 1, "maxItems": 5, "default": ["1080p", "720p", "480p"], "description": "H.264 rungs; none taller than the source is encoded"},
+        "latency_mode": {"enum": ["low", "standard"], "default": "low", "description": "low: LL-HLS (0.5 s parts, 2 s segments) and LL-DASH; standard: 4 s segments"},
+        "dvr_window_s": {"type": "integer", "minimum": 30, "maximum": 21600, "default": 1800, "description": "How far back viewers can seek"},
+        "record": {"type": "boolean", "default": true, "description": "Each session becomes an asset with a committed revision when it ends"},
+        "policy": {"enum": ["public", "signed"], "default": "public"},
+        "allowed_origins": {"type": "array", "items": {"type": "string"}, "maxItems": 50}
+    }});
+    schemas["CreateLivePlaybackId"] = json!({"type": "object", "required": ["policy"], "additionalProperties": false, "properties": {
+        "policy": {"enum": ["public", "signed"]}, "allowed_origins": {"type": "array", "items": {"type": "string"}, "maxItems": 50}
+    }});
+    schemas["LivePlaybackId"] = json!({"type": "object", "properties": {
+        "id": {"type": "string"}, "policy": {"type": "string"}, "allowed_origins": {"type": "array"}, "hls_url": {"type": "string"}, "dash_url": {"type": "string"}, "created_at": {"type": "string"}
+    }});
+    schemas["LiveStream"] = json!({"type": "object", "properties": {
+        "id": {"type": "string", "format": "uuid"}, "name": {"type": "string"}, "connection_id": {"type": "string"},
+        "ladder": {"type": "array", "items": {"type": "string"}}, "latency_mode": {"type": "string"}, "dvr_window_s": {"type": "integer"}, "record": {"type": "boolean"},
+        "state": {"enum": ["idle", "connected", "live", "ended"]},
+        "stream_key": {"type": "string", "description": "Create and rotate-key answers only: shown once, stored hashed"},
+        "stream_key_hint": {"type": "string"}, "key_rotated_at": {"type": "string"},
+        "ingest": {"type": "object", "description": "`srt` {url, stream_id}, `rtmp` {url, server, stream_key}, `whip` {url, bearer_token, media}; the key is filled in only when it is shown"},
+        "playback_id": {"type": ["string", "null"]}, "hls_url": {"type": ["string", "null"]}, "dash_url": {"type": ["string", "null"]},
+        "playback_ids": {"type": "array", "items": {"$ref": "#/components/schemas/LivePlaybackId"}},
+        "current_session": {"type": ["object", "null"]},
+        "sessions": {"type": "array", "items": {"type": "object", "description": "{id, state (connected, live, ended, recorded, failed), protocol, started_at, live_at, ended_at, duration_s, recording: {asset_id, revision_id, state, recorded_at}, stats, error}"}},
+        "created_at": {"type": "string"}, "updated_at": {"type": "string"}
     }});
 }
 

@@ -101,6 +101,22 @@ async fn start(origin_url: &str, n: usize, extra: &[&str]) -> Cluster {
         }
         assert!(up, "{u} did not start");
     }
+    // Wait until every node's health loop sees all peers, or ownership routes around a slow starter.
+    for u in &urls {
+        let mut ready = false;
+        for _ in 0..100 {
+            let r = http.get(format!("{u}/_stats")).bearer_auth(KEY).send().await;
+            if let Ok(r) = r
+                && let Ok(v) = r.json::<serde_json::Value>().await
+                && v["peers"].as_array().is_some_and(|p| p.iter().all(|p| p["healthy"] == true))
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(ready, "{u} never saw all peers healthy");
+    }
     Cluster { urls, procs }
 }
 

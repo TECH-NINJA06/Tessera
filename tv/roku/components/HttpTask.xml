@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<component name="HttpTask" extends="Task">
+  <interface>
+    <field id="url" type="string" />
+    <field id="query" type="assocarray" />
+    <field id="method" type="string" value="GET" />
+    <field id="body" type="string" />
+    <field id="status" type="integer" />
+    <field id="response" type="string" />
+  </interface>
+  <script type="text/brightscript" uri="pkg:/components/HttpTask.brs" />
+</component>

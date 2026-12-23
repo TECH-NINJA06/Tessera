@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Tessera Player</string>
+    <string name="playback_id">Playback ID</string>
+    <string name="edge">Edge URL</string>
+    <string name="token">Viewer token (signed playback IDs)</string>
+    <string name="play">Play</string>
+    <string name="download">Download</string>
+    <string name="remove">Remove download</string>
+    <string name="idle">Enter a playback ID and press Play.</string>
+</resources>

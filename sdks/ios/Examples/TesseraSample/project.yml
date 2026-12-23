@@ -1,0 +1,39 @@
+# Generate the Xcode project on a Mac: `brew install xcodegen && xcodegen generate`, then open TesseraSample.xcodeproj.
+name: TesseraSample
+options:
+  bundleIdPrefix: dev.tessera
+  deploymentTarget:
+    iOS: "15.0"
+packages:
+  TesseraPlayer:
+    path: ../..
+targets:
+  TesseraSample:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    dependencies:
+      - package: TesseraPlayer
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.tessera.sample
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        # Set your Apple Developer team ID; Xcode then manages signing and provisioning.
+        DEVELOPMENT_TEAM: ""
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        INFOPLIST_KEY_CFBundleDisplayName: Tessera Player
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+    info:
+      path: Sources/Info.plist
+      properties:
+        UIBackgroundModes: [audio]
+        TesseraDefaultEdge: https://play.example.com
+        # Optional: your backend endpoint returning {"token": "..."} for the signed-in viewer.
+        TesseraTokenURL: ""

@@ -1,0 +1,733 @@
+{
+ "about": "QoE beacon spec shared by the web player (player/test.mjs), Android and iOS SDK tests. Steps advance a clock by `wait` ms, call a tracker method (`do`, `args`; `emits` is its event, `body` the beacon sent for it), set a counter, or `send` a beacon; bodies omit `player`, which is `players[platform]`.",
+ "heartbeat_every_ms": 10000,
+ "players": {
+  "web": "tessera-player/0.1",
+  "android": "tessera-android/0.1",
+  "ios": "tessera-ios/0.1"
+ },
+ "sessions": [
+  {
+   "name": "startup, rebuffer, rendition switch, pause, error, end",
+   "session_id": "sess-0123456789",
+   "clock": 1000,
+   "context": {
+    "format": "hls",
+    "viewer_id": "viewer-42"
+   },
+   "steps": [
+    {
+     "do": "requested",
+     "emits": null
+    },
+    {
+     "wait": 850,
+     "do": "playing",
+     "emits": "start",
+     "body": {
+      "session_id": "sess-0123456789",
+      "event": "start",
+      "watch_ms": 0,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "hls",
+      "viewer_id": "viewer-42",
+      "startup_ms": 850
+     }
+    },
+    {
+     "do": "switched",
+     "args": [
+      800000,
+      "360p"
+     ],
+     "emits": null
+    },
+    {
+     "wait": 10000,
+     "do": "waiting",
+     "emits": "rebuffer",
+     "body": {
+      "session_id": "sess-0123456789",
+      "event": "rebuffer",
+      "watch_ms": 10000,
+      "rebuffer_count": 1,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "hls",
+      "viewer_id": "viewer-42",
+      "startup_ms": 850,
+      "bitrate": 800000,
+      "rung": "360p"
+     }
+    },
+    {
+     "wait": 1500,
+     "do": "playing",
+     "emits": null
+    },
+    {
+     "do": "switched",
+     "args": [
+      3000000,
+      "720p"
+     ],
+     "emits": "bitrate",
+     "body": {
+      "session_id": "sess-0123456789",
+      "event": "bitrate",
+      "watch_ms": 10000,
+      "rebuffer_count": 1,
+      "rebuffer_ms": 1500,
+      "bitrate_switches": 1,
+      "dropped_frames": 0,
+      "format": "hls",
+      "viewer_id": "viewer-42",
+      "startup_ms": 850,
+      "bitrate": 3000000,
+      "rung": "720p"
+     }
+    },
+    {
+     "wait": 5000,
+     "send": "heartbeat",
+     "extra": {
+      "position_s": 15
+     },
+     "body": {
+      "session_id": "sess-0123456789",
+      "event": "heartbeat",
+      "watch_ms": 15000,
+      "rebuffer_count": 1,
+      "rebuffer_ms": 1500,
+      "bitrate_switches": 1,
+      "dropped_frames": 0,
+      "format": "hls",
+      "viewer_id": "viewer-42",
+      "position_s": 15,
+      "startup_ms": 850,
+      "bitrate": 3000000,
+      "rung": "720p"
+     }
+    },
+    {
+     "do": "paused",
+     "emits": null
+    },
+    {
+     "wait": 60000,
+     "send": "heartbeat",
+     "extra": {
+      "position_s": 15
+     },
+     "body": {
+      "session_id": "sess-0123456789",
+      "event": "heartbeat",
+      "watch_ms": 15000,
+      "rebuffer_count": 1,
+      "rebuffer_ms": 1500,
+      "bitrate_switches": 1,
+      "dropped_frames": 0,
+      "format": "hls",
+      "viewer_id": "viewer-42",
+      "position_s": 15,
+      "startup_ms": 850,
+      "bitrate": 3000000,
+      "rung": "720p"
+     }
+    },
+    {
+     "do": "waiting",
+     "emits": "rebuffer",
+     "body": {
+      "session_id": "sess-0123456789",
+      "event": "rebuffer",
+      "watch_ms": 15000,
+      "rebuffer_count": 2,
+      "rebuffer_ms": 1500,
+      "bitrate_switches": 1,
+      "dropped_frames": 0,
+      "format": "hls",
+      "viewer_id": "viewer-42",
+      "startup_ms": 850,
+      "bitrate": 3000000,
+      "rung": "720p"
+     }
+    },
+    {
+     "wait": 2000,
+     "set": "dropped_frames",
+     "value": 7
+    },
+    {
+     "send": "heartbeat",
+     "extra": {
+      "position_s": 15
+     },
+     "body": {
+      "session_id": "sess-0123456789",
+      "event": "heartbeat",
+      "watch_ms": 15000,
+      "rebuffer_count": 2,
+      "rebuffer_ms": 3500,
+      "bitrate_switches": 1,
+      "dropped_frames": 7,
+      "format": "hls",
+      "viewer_id": "viewer-42",
+      "position_s": 15,
+      "startup_ms": 850,
+      "bitrate": 3000000,
+      "rung": "720p"
+     }
+    },
+    {
+     "do": "playing",
+     "emits": null
+    },
+    {
+     "wait": 3000,
+     "do": "failed",
+     "args": [
+      "network"
+     ],
+     "emits": "error",
+     "body": {
+      "session_id": "sess-0123456789",
+      "event": "error",
+      "watch_ms": 18000,
+      "rebuffer_count": 2,
+      "rebuffer_ms": 3500,
+      "bitrate_switches": 1,
+      "dropped_frames": 7,
+      "format": "hls",
+      "viewer_id": "viewer-42",
+      "startup_ms": 850,
+      "bitrate": 3000000,
+      "rung": "720p",
+      "error": "network"
+     }
+    },
+    {
+     "do": "paused",
+     "emits": null
+    },
+    {
+     "send": "end",
+     "body": {
+      "session_id": "sess-0123456789",
+      "event": "end",
+      "watch_ms": 18000,
+      "rebuffer_count": 2,
+      "rebuffer_ms": 3500,
+      "bitrate_switches": 1,
+      "dropped_frames": 7,
+      "format": "hls",
+      "viewer_id": "viewer-42",
+      "startup_ms": 850,
+      "bitrate": 3000000,
+      "rung": "720p"
+     }
+    }
+   ]
+  },
+  {
+   "name": "nothing before startup",
+   "session_id": "sess-before-start",
+   "clock": 0,
+   "context": {
+    "format": "hls"
+   },
+   "steps": [
+    {
+     "do": "waiting",
+     "emits": null
+    },
+    {
+     "do": "switched",
+     "args": [
+      800000,
+      "360p"
+     ],
+     "emits": null
+    },
+    {
+     "do": "served",
+     "args": [
+      "cdn-a"
+     ],
+     "emits": null
+    },
+    {
+     "send": "end",
+     "body": {
+      "session_id": "sess-before-start",
+      "event": "end",
+      "watch_ms": 0,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "hls",
+      "bitrate": 800000,
+      "rung": "360p",
+      "cdn": "cdn-a"
+     }
+    }
+   ]
+  },
+  {
+   "name": "CDN attribution and a pathway switch",
+   "session_id": "sess-steering-01",
+   "clock": 0,
+   "context": {
+    "format": "hls"
+   },
+   "steps": [
+    {
+     "do": "served",
+     "args": [
+      "cdn-a"
+     ],
+     "emits": null
+    },
+    {
+     "do": "requested",
+     "emits": null
+    },
+    {
+     "wait": 400,
+     "do": "playing",
+     "emits": "start",
+     "body": {
+      "session_id": "sess-steering-01",
+      "event": "start",
+      "watch_ms": 0,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "hls",
+      "startup_ms": 400,
+      "cdn": "cdn-a"
+     }
+    },
+    {
+     "wait": 4000,
+     "do": "served",
+     "args": [
+      "cdn-a"
+     ],
+     "emits": null
+    },
+    {
+     "do": "served",
+     "args": [
+      "cdn-b"
+     ],
+     "emits": "heartbeat",
+     "body": {
+      "session_id": "sess-steering-01",
+      "event": "heartbeat",
+      "watch_ms": 4000,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "hls",
+      "startup_ms": 400,
+      "cdn": "cdn-b"
+     }
+    },
+    {
+     "wait": 1000,
+     "do": "served",
+     "args": [
+      "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+     ],
+     "emits": "heartbeat",
+     "body": {
+      "session_id": "sess-steering-01",
+      "event": "heartbeat",
+      "watch_ms": 5000,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "hls",
+      "startup_ms": 400,
+      "cdn": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+     }
+    },
+    {
+     "do": "served",
+     "args": [
+      ""
+     ],
+     "emits": null
+    }
+   ]
+  },
+  {
+   "name": "P2P byte shares",
+   "session_id": "sess-p2p-000001",
+   "clock": 0,
+   "context": {
+    "format": "hls"
+   },
+   "steps": [
+    {
+     "do": "requested",
+     "emits": null
+    },
+    {
+     "wait": 1200,
+     "do": "playing",
+     "emits": "start",
+     "body": {
+      "session_id": "sess-p2p-000001",
+      "event": "start",
+      "watch_ms": 0,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "hls",
+      "startup_ms": 1200
+     }
+    },
+    {
+     "wait": 1000,
+     "send": "heartbeat",
+     "extra": {
+      "position_s": 1
+     },
+     "body": {
+      "session_id": "sess-p2p-000001",
+      "event": "heartbeat",
+      "watch_ms": 1000,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "hls",
+      "position_s": 1,
+      "startup_ms": 1200
+     }
+    },
+    {
+     "do": "delivered",
+     "args": [
+      3000,
+      "http"
+     ],
+     "emits": null
+    },
+    {
+     "do": "delivered",
+     "args": [
+      7000,
+      "p2p"
+     ],
+     "emits": null
+    },
+    {
+     "do": "delivered",
+     "args": [
+      -1,
+      "p2p"
+     ],
+     "emits": null
+    },
+    {
+     "set": "p2p_rejected",
+     "value": 2
+    },
+    {
+     "wait": 9000,
+     "send": "heartbeat",
+     "extra": {
+      "position_s": 10
+     },
+     "body": {
+      "session_id": "sess-p2p-000001",
+      "event": "heartbeat",
+      "watch_ms": 10000,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "hls",
+      "position_s": 10,
+      "startup_ms": 1200,
+      "p2p_bytes": 7000,
+      "cdn_bytes": 3000,
+      "p2p_rejected": 2
+     }
+    }
+   ]
+  },
+  {
+   "name": "DASH, a long viewer id and a long error",
+   "session_id": "sess-dash-000001",
+   "clock": 5000,
+   "context": {
+    "format": "dash",
+    "viewer_id": "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv"
+   },
+   "steps": [
+    {
+     "do": "requested",
+     "emits": null
+    },
+    {
+     "wait": 2000,
+     "do": "playing",
+     "emits": "start",
+     "body": {
+      "session_id": "sess-dash-000001",
+      "event": "start",
+      "watch_ms": 0,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 0,
+      "dropped_frames": 0,
+      "format": "dash",
+      "viewer_id": "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv",
+      "startup_ms": 2000
+     }
+    },
+    {
+     "do": "switched",
+     "args": [
+      1500000,
+      "av1_720p"
+     ],
+     "emits": null
+    },
+    {
+     "do": "switched",
+     "args": [
+      1500000,
+      "av1_720p"
+     ],
+     "emits": null
+    },
+    {
+     "do": "switched",
+     "args": [
+      450000,
+      "av1_360p"
+     ],
+     "emits": "bitrate",
+     "body": {
+      "session_id": "sess-dash-000001",
+      "event": "bitrate",
+      "watch_ms": 0,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 1,
+      "dropped_frames": 0,
+      "format": "dash",
+      "viewer_id": "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv",
+      "startup_ms": 2000,
+      "bitrate": 450000,
+      "rung": "av1_360p"
+     }
+    },
+    {
+     "wait": 500,
+     "do": "failed",
+     "args": [
+      "decode: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     ],
+     "emits": "error",
+     "body": {
+      "session_id": "sess-dash-000001",
+      "event": "error",
+      "watch_ms": 500,
+      "rebuffer_count": 0,
+      "rebuffer_ms": 0,
+      "bitrate_switches": 1,
+      "dropped_frames": 0,
+      "format": "dash",
+      "viewer_id": "vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv",
+      "startup_ms": 2000,
+      "bitrate": 450000,
+      "rung": "av1_360p",
+      "error": "decode: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+     }
+    }
+   ]
+  }
+ ],
+ "codec_family": [
+  [
+   "av01.0.04M.08,mp4a.40.2",
+   "av1"
+  ],
+  [
+   "hvc1.2.4.L63.90",
+   "hevc"
+  ],
+  [
+   "hev1.1.6.L93.B0",
+   "hevc"
+  ],
+  [
+   "avc1.64001e,mp4a.40.2",
+   "h264"
+  ],
+  [
+   "",
+   "h264"
+  ],
+  [
+   "AV01.0.01M.08",
+   "av1"
+  ]
+ ],
+ "rung_label": [
+  [
+   "hevc",
+   "PQ",
+   720,
+   "hdr_hevc_720p"
+  ],
+  [
+   "av1",
+   "HLG",
+   360,
+   "hdr_av1_360p"
+  ],
+  [
+   "av1",
+   "SDR",
+   360,
+   "av1_360p"
+  ],
+  [
+   "h264",
+   "SDR",
+   1080,
+   "1080p"
+  ],
+  [
+   "h264",
+   null,
+   240,
+   "240p"
+  ],
+  [
+   "hevc",
+   "SDR",
+   2160,
+   "2160p"
+  ]
+ ],
+ "cdn_of": {
+  "edge": "https://edge.example",
+  "cases": [
+   [
+    "https://a.example/PID/cmaf/360p/seg_00001.m4s?t=D&cdn=cdn-a&cat=X",
+    "cdn-a"
+   ],
+   [
+    "/PID/cmaf/360p/seg_00001.m4s?t=D",
+    "edge"
+   ],
+   [
+    "https://edge.example/PID/cmaf/720p/seg_00002.m4s?t=D",
+    "edge"
+   ],
+   [
+    "https://d111.cloudfront.net/tessera/A/R/cmaf/x.m4s?t=D",
+    "d111.cloudfront.net"
+   ],
+   [
+    "http://[",
+    null
+   ]
+  ]
+ },
+ "master_variants": {
+  "text": "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=450000,CODECS=\"av01.0.01M.08,mp4a.40.2\",RESOLUTION=640x360,VIDEO-RANGE=SDR,AUDIO=\"128k\"\nav1_360p/media.m3u8?t=D\n#EXT-X-STREAM-INF:BANDWIDTH=520000,CODECS=\"av01.0.01M.10,mp4a.40.2\",RESOLUTION=640x360,VIDEO-RANGE=PQ,AUDIO=\"128k\"\nhdr_av1_360p/media.m3u8?t=D\n#EXT-X-STREAM-INF:BANDWIDTH=700000,CODECS=\"hvc1.2.4.L63.90,mp4a.40.2\",RESOLUTION=1280x720,VIDEO-RANGE=PQ,AUDIO=\"128k\"\nhdr_hevc_720p/media.m3u8?t=D\n#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS=\"avc1.64001e,mp4a.40.2\",RESOLUTION=640x360,AUDIO=\"128k\"\n360p/media.m3u8?t=D\n",
+  "variants": [
+   {
+    "uri": "av1_360p/media.m3u8?t=D",
+    "bandwidth": 450000,
+    "codecs": "av01.0.01M.08,mp4a.40.2",
+    "width": 640,
+    "height": 360,
+    "range": "SDR"
+   },
+   {
+    "uri": "hdr_av1_360p/media.m3u8?t=D",
+    "bandwidth": 520000,
+    "codecs": "av01.0.01M.10,mp4a.40.2",
+    "width": 640,
+    "height": 360,
+    "range": "PQ"
+   },
+   {
+    "uri": "hdr_hevc_720p/media.m3u8?t=D",
+    "bandwidth": 700000,
+    "codecs": "hvc1.2.4.L63.90,mp4a.40.2",
+    "width": 1280,
+    "height": 720,
+    "range": "PQ"
+   },
+   {
+    "uri": "360p/media.m3u8?t=D",
+    "bandwidth": 900000,
+    "codecs": "avc1.64001e,mp4a.40.2",
+    "width": 640,
+    "height": 360,
+    "range": "SDR"
+   }
+  ]
+ },
+ "decode_health": {
+  "max_ratio": 0.1,
+  "min_frames": 120,
+  "samples": [
+   [
+    0,
+    0,
+    null
+   ],
+   [
+    250,
+    5,
+    null
+   ],
+   [
+    500,
+    70,
+    "fallback"
+   ],
+   [
+    560,
+    70,
+    null
+   ],
+   [
+    700,
+    71,
+    null
+   ],
+   [
+    100,
+    0,
+    null
+   ],
+   [
+    400,
+    100,
+    "fallback"
+   ]
+  ]
+ }
+}

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 pub mod d1;
 pub mod d3;
+pub mod drm;
 pub mod grants;
 pub mod hdr;
 pub mod index;

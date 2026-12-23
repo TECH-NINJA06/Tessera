@@ -209,6 +209,7 @@ mod tests {
             default_track: !video,
             init: ObjectRef { path: manifest::init_path(id), size: 700, sha256: "i".into() },
             segments,
+            protection: None,
         }
     }
 

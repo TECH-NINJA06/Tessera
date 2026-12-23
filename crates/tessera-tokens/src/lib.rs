@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub mod cat;
 pub mod cbor;
+pub mod device;
 pub mod p2p;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -196,6 +197,38 @@ pub fn check_derived_full(
     Ok((revision, exp))
 }
 
+fn license_mac(edge_key: &[u8], playback_id: &str, revision: Uuid, kid: &str, exp: i64) -> Vec<u8> {
+    let mut m = HmacSha256::new_from_slice(edge_key).expect("HMAC takes any key length");
+    m.update(format!("license|{playback_id}|{revision}|{kid}|{exp}").as_bytes());
+    m.finalize().into_bytes()[..16].to_vec()
+}
+
+/// Phase 5 DRM: a license token `<revision>.<kid hex>.<exp>.<mac>`, for one playback id, revision and key id.
+pub fn derive_license(edge_key: &[u8], playback_id: &str, revision: Uuid, kid: &[u8; 16], exp: i64) -> String {
+    let k = hex::encode(kid);
+    format!("{revision}.{k}.{exp}.{}", B64.encode(license_mac(edge_key, playback_id, revision, &k, exp)))
+}
+
+/// Check a license token for `playback_id`: (revision, key id, expiry).
+pub fn check_license(edge_key: &[u8], playback_id: &str, token: &str, now: i64) -> Result<(Uuid, [u8; 16], i64), TokenError> {
+    let mut parts = token.split('.');
+    let (Some(r), Some(k), Some(e), Some(m), None) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err(TokenError::Malformed);
+    };
+    let revision = Uuid::parse_str(r).map_err(|_| TokenError::Malformed)?;
+    let kid: [u8; 16] = hex::decode(k).ok().and_then(|b| b.try_into().ok()).ok_or(TokenError::Malformed)?;
+    let exp: i64 = e.parse().map_err(|_| TokenError::Malformed)?;
+    let got = B64.decode(m).map_err(|_| TokenError::Malformed)?;
+    let want = license_mac(edge_key, playback_id, revision, k, exp);
+    if got.len() != want.len() || got.iter().zip(&want).fold(0u8, |a, (x, y)| a | (x ^ y)) != 0 {
+        return Err(TokenError::BadSignature);
+    }
+    if exp <= now {
+        return Err(TokenError::Expired);
+    }
+    Ok((revision, kid, exp))
+}
+
 /// Folders under a revision that the CDN serves (immutable media objects).
 pub const CDN_FOLDERS: &[&str] = &["/cmaf/", "/thumbs/", "/captions/"];
 
@@ -300,6 +333,10 @@ pub fn resolve(base: &str, rel: &str) -> Option<String> {
 pub fn rewrite_playlist(text: &str, playlist_path: &str, url_prefix: &str, token: &str) -> String {
     let base = playlist_path.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
     let url = |rel: &str| {
+        // `data:` and `skd:` key URIs (DRM) are not objects.
+        if rel.contains(':') {
+            return None;
+        }
         resolve(base, rel).map(|p| format!("{url_prefix}/{p}?t={token}"))
     };
     let mut out = String::with_capacity(text.len() + 256);
@@ -461,5 +498,22 @@ mod cdn_function {
         let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
         let want: Vec<&str> = cases.iter().map(|c| c.2).collect();
         assert_eq!(got, want.join(","), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn license_tokens_bind_playback_id_revision_and_kid() {
+        let (key, rev, kid) = (b"edge-key", Uuid::now_v7(), [7u8; 16]);
+        let t = derive_license(key, "pid1", rev, &kid, 1_000);
+        assert_eq!(check_license(key, "pid1", &t, 999), Ok((rev, kid, 1_000)));
+        assert_eq!(check_license(key, "pid1", &t, 1_000), Err(TokenError::Expired));
+        assert_eq!(check_license(key, "pid2", &t, 999), Err(TokenError::BadSignature), "another playback id");
+        let other_kid = t.replacen(&hex::encode(kid), &hex::encode([8u8; 16]), 1);
+        assert_eq!(check_license(key, "pid1", &other_kid, 999), Err(TokenError::BadSignature));
+        assert_eq!(check_license(key, "pid1", &derive(key, "pid1", rev, 1_000), 999), Err(TokenError::Malformed), "a segment token is not a license token");
+        // DRM key URIs survive playlist rewriting untouched.
+        let pl = "#EXTM3U\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"data:text/plain;base64,AAAA/BB+\",KEYFORMAT=\"x\"\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://abc\"\n#EXT-X-MAP:URI=\"../../cmaf/360p/init.mp4\"\n";
+        let out = rewrite_playlist(pl, "hls/360p/media.m3u8", "/p", "T");
+        assert!(out.contains("URI=\"data:text/plain;base64,AAAA/BB+\"") && out.contains("URI=\"skd://abc\""), "{out}");
+        assert!(out.contains("URI=\"/p/cmaf/360p/init.mp4?t=T\""));
     }
 }

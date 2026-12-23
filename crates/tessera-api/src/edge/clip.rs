@@ -31,7 +31,12 @@ pub(super) async fn row(state: &AppState, tenant: Uuid, id: Uuid) -> Result<tess
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let row = tessera_db::clips::get(&mut tx, tenant, id).await?;
     tx.commit().await?;
-    row.ok_or_else(|| Problem::not_found("playback ID"))
+    let row = row.ok_or_else(|| Problem::not_found("playback ID"))?;
+    // Phase 5: a live clip also needs live streaming on.
+    if row.segment_index.is_some() {
+        crate::features::require(state, tenant, tessera_core::features::Feature::Live).await?;
+    }
+    Ok(row)
 }
 
 fn window_of(c: &tessera_db::clips::ClipRow) -> Window {
@@ -44,6 +49,8 @@ pub(super) fn playable(t: &Target) -> Result<Uuid, Problem> {
         Some(r) if r.purged_at.is_some() => Err(Problem::new(StatusCode::GONE, "clip.revision_purged", "Clip revision deleted")
             .detail("the revision this clip was cut from was deleted by retention; create the clip again from the current revision")),
         Some(r) if r.commit_generation >= 1 && (r.state().is_some_and(RevisionState::is_playable) || r.state == "superseded") => Ok(r.id),
+        // Phase 5: a live clip plays its segment table while the session's recording is still pending.
+        Some(r) if r.state == "pending" && t.clip.as_ref().is_some_and(|c| c.segment_index.is_some()) => Ok(r.id),
         _ => Err(Problem::new(StatusCode::CONFLICT, "playback.not_ready", "Not ready").detail("the clip's revision is not playable")),
     }
 }
@@ -67,9 +74,19 @@ async fn view(state: &AppState, t: &Target, rev: Uuid, span: &tracing::Span) -> 
     if let Some(v) = VIEWS.lock().unwrap().get(&key) {
         return Ok(v.clone());
     }
-    let full = read_index(state, t, rev, span).await?;
     let window = window_of(c);
-    let index = pc::trim(&full, &window);
+    let (full, index) = match &c.segment_index {
+        // Phase 5: a live clip's own table (already trimmed); its segments are the recording's objects.
+        Some(ix) => {
+            let ix: Index = serde_json::from_value(ix.0.clone()).map_err(|e| Problem::internal(format!("segment_index: {e}")))?;
+            (ix.clone(), ix)
+        }
+        None => {
+            let full = read_index(state, t, rev, span).await?;
+            let index = pc::trim(&full, &window);
+            (full, index)
+        }
+    };
     if index.renditions.is_empty() {
         return Err(Problem::new(StatusCode::GONE, "clip.out_of_range", "Clip out of range").detail("the revision has no segments in the clip's range"));
     }

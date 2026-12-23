@@ -87,6 +87,10 @@ pub(super) async fn config(
     let exp = viewer(&state, &t, &pid, q.get("token"), "v").await?;
     let rev = playable(&t)?;
     let off = |reason: &str| json_response(json!({"enabled": false, "reason": reason}), cors.clone());
+    // TVs and casting receivers never join swarms (Phase 5).
+    if q.get("token").is_some_and(|t| tessera_tokens::device::is_device_token(t)) {
+        return Ok(off("p2p.device"));
+    }
     let cfg = &state.config.p2p;
     let Some(key) = cfg.key() else { return Ok(off("p2p.not_configured")) };
     let Some(epoch) = live_epoch(&state, &t, &pid).await? else { return Ok(off("p2p.not_enabled")) };

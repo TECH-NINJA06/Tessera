@@ -120,6 +120,12 @@ export class QoeTracker {
   }
 }
 
+/** What `send` posts: the tracker's totals plus the player's format and viewer id. Native SDKs match it field for field
+ * (`player/fixtures/beacons.json`). */
+export function beaconBody(qoe, event, { format, viewerId } = {}, extra = {}) {
+  return qoe.beacon(event, { format, ...(viewerId ? { viewer_id: String(viewerId).slice(0, 128) } : {}), ...extra });
+}
+
 /** The codec family of an HLS CODECS attribute or a DASH codecs string. */
 export function codecFamily(codecs) {
   const c = String(codecs || "").toLowerCase();
@@ -364,6 +370,120 @@ export function parentTime(clipOffset, t) {
   return Number.isFinite(off) && off > 0 ? t + off : t;
 }
 
+// ---- Phase 5: smart TV and casting ----
+const CAST_SENDER_JS = "https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1";
+
+/** Whether `ua` is a TV, set-top box or casting receiver: P2P stays off there and remote keys are on. */
+export function isTvDevice(ua) {
+  return /CrKey|SMART-TV|SmartTV|Tizen|Web0S|webOS|NetCast|HbbTV|Roku|AppleTV|GoogleTV|Android TV|AFT[A-Z]|BRAVIA|Viera|Hisense|VIDAA/i.test(String(ua || ""));
+}
+
+/** Remote-control keys by `keyCode` (Tizen, webOS and browsers), for TVs that send no `key` name. */
+export const TV_KEY_CODES = {
+  37: "left", 38: "up", 39: "right", 40: "down", 13: "ok",
+  8: "back", 27: "back", 461: "back", 10009: "back",
+  415: "play", 19: "pause", 10252: "playpause", 179: "playpause", 413: "stop", 417: "ff", 412: "rw",
+};
+const TV_KEY_NAMES = {
+  ArrowLeft: "left", ArrowUp: "up", ArrowRight: "right", ArrowDown: "down", Enter: "ok", " ": "playpause",
+  Backspace: "back", Escape: "back", GoBack: "back", BrowserBack: "back", XF86Back: "back",
+  MediaPlay: "play", MediaPause: "pause", MediaPlayPause: "playpause", MediaStop: "stop", MediaFastForward: "ff", MediaRewind: "rw",
+};
+
+/** The action of a keydown: `left`, `ok`, `back`, `playpause`, ... or null. */
+export function tvKeyAction(e) {
+  return TV_KEY_NAMES[e?.key] || TV_KEY_CODES[e?.keyCode] || null;
+}
+
+/** What a TV action does to playback: `{seek}` (seconds), `{play}`, `{pause}`, `{toggle}`, `{controls}` or `{back}`. */
+export function tvCommand(action, current, duration, step = 10) {
+  const clamp = (t) => Math.max(0, Number.isFinite(duration) && duration > 0 ? Math.min(t, duration - 0.5) : t);
+  switch (action) {
+    case "left": return { seek: clamp(current - step) };
+    case "right": return { seek: clamp(current + step) };
+    case "rw": return { seek: clamp(current - 3 * step) };
+    case "ff": return { seek: clamp(current + 3 * step) };
+    case "ok": case "playpause": return { toggle: true };
+    case "play": return { play: true };
+    case "pause": return { pause: true };
+    case "stop": return { pause: true, seek: 0 };
+    case "up": case "down": return { controls: true };
+    case "back": return { back: true };
+    default: return null;
+  }
+}
+
+/** The HLS engine: native where AirPlay or no MSE needs it (Safari, Apple TV, TVs' own HLS), else hls.js. */
+export function engineFor({ format, nativeHls, mse, airplay }) {
+  if (format === "dash") return "shaka";
+  return nativeHls && (!mse || airplay) ? "native" : "hlsjs";
+}
+
+/** A Cast LOAD request for a playback ID: plain JSON the sender copies into `chrome.cast.media` objects. */
+export function castLoadRequest({ edge, playbackId, token, format = "hls", title, poster, position = 0 }) {
+  const dash = format === "dash";
+  const q = token ? `?token=${encodeURIComponent(token)}` : "";
+  const url = `${edge}/${playbackId}.${dash ? "mpd" : "m3u8"}${q}`;
+  const media = {
+    contentId: url,
+    contentUrl: url,
+    contentType: dash ? "application/dash+xml" : "application/vnd.apple.mpegurl",
+    streamType: "BUFFERED",
+    customData: { tessera: 1, playbackId, edge, format: dash ? "dash" : "hls", ...(token ? { token } : {}) },
+    metadata: { metadataType: 0, title: title || "", images: poster ? [{ url: poster }] : [] },
+  };
+  // Tessera's HLS is CMAF (fMP4); CAF assumes MPEG-TS unless told.
+  if (!dash) Object.assign(media, { hlsSegmentFormat: "fmp4", hlsVideoSegmentFormat: "fmp4" });
+  return { media, currentTime: Math.max(0, Number(position) || 0), autoplay: true };
+}
+
+/** The receiver's view of a LOAD: a full URL built from `customData` when the sender sent only the playback ID. */
+export function receiverMedia(media) {
+  const m = { ...(media || {}) };
+  const c = m.customData || {};
+  if (!m.contentUrl && c.playbackId && c.edge) {
+    m.contentUrl = castLoadRequest({ edge: c.edge, playbackId: c.playbackId, token: c.token, format: c.format }).media.contentUrl;
+  }
+  m.contentUrl = m.contentUrl || m.contentId;
+  if (!/^https?:\/\//.test(String(m.contentUrl || ""))) throw new Error("LOAD needs an http(s) contentUrl or customData.playbackId and edge");
+  const dash = new URL(m.contentUrl).pathname.endsWith(".mpd") || c.format === "dash";
+  m.contentType = dash ? "application/dash+xml" : "application/vnd.apple.mpegurl";
+  if (!dash) Object.assign(m, { hlsSegmentFormat: "fmp4", hlsVideoSegmentFormat: "fmp4" });
+  return m;
+}
+
+/** The playback ID and edge of a receiver's content URL (`https://edge/<id>.m3u8?token=`), for its beacons. */
+export function castBeaconTarget(contentUrl) {
+  try {
+    const u = new URL(contentUrl);
+    const m = u.pathname.match(/\/([A-Za-z0-9]+)\.(m3u8|mpd)$/);
+    return m ? { edge: u.origin + u.pathname.slice(0, m.index), playbackId: m[1] } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The sender's cast state, from Cast's `CastState` (NO_DEVICES_AVAILABLE, NOT_CONNECTED, CONNECTING, CONNECTED).
+ * `update` returns what to do: `{load, position, playing}` on connecting, `{resume, position}` on leaving.
+ */
+export class CastState {
+  constructor() {
+    this.state = "unavailable";
+  }
+  update(castState, { localTime = 0, localPlaying = false, remoteTime = 0 } = {}) {
+    const next = { NO_DEVICES_AVAILABLE: "unavailable", NOT_CONNECTED: "available", CONNECTING: "connecting", CONNECTED: "connected" }[castState] || this.state;
+    const was = this.state;
+    this.state = next;
+    if (next === "connected" && was !== "connected") return { load: true, position: localTime, playing: localPlaying };
+    if (was === "connected" && next !== "connected") return { resume: true, position: remoteTime };
+    return null;
+  }
+  get buttonVisible() {
+    return this.state !== "unavailable";
+  }
+}
+
 const Base = typeof HTMLElement === "undefined" ? class {} : HTMLElement;
 
 /** The VIDEO-RANGE of an hls.js level (`SDR` when the playlist does not say). */
@@ -377,9 +497,84 @@ export function rungLabel(family, range, height) {
   return `${family === "av1" ? "av1_" : ""}${height}p`;
 }
 
+/** Phase 5 DRM: the edge's per-session key systems and license URLs (`/{playback_id}/drm`). */
+export function drmConfigUrl(edge, playbackId, token) {
+  return `${edge}/${playbackId}/drm${token ? `?token=${encodeURIComponent(token)}` : ""}`;
+}
+
+/** Key systems the edge can license, in the order players should try them (FairPlay, Widevine, PlayReady, ClearKey). */
+export function drmKeySystems(drm) {
+  const order = ["com.apple.fps", "com.widevine.alpha", "com.microsoft.playready", "org.w3.clearkey"];
+  const ks = Object.entries(drm?.key_systems ?? {}).filter(([, s]) => s.available && s.license_url);
+  return ks.sort(([a], [b]) => order.indexOf(a) - order.indexOf(b));
+}
+
+/** hls.js EME settings (`emeEnabled`, `drmSystems`); `{}` without DRM. */
+export function hlsDrmConfig(drm) {
+  const drmSystems = {};
+  for (const [ks, s] of drmKeySystems(drm)) {
+    drmSystems[ks] = { licenseUrl: s.license_url };
+    if (s.certificate_url) drmSystems[ks].serverCertificateUrl = s.certificate_url;
+  }
+  return Object.keys(drmSystems).length ? { emeEnabled: true, drmSystems } : {};
+}
+
+/** Shaka `drm` settings (`servers`, and FairPlay's certificate); `null` without DRM. */
+export function shakaDrmConfig(drm) {
+  const ks = drmKeySystems(drm);
+  if (!ks.length) return null;
+  const out = { servers: {}, advanced: {} };
+  for (const [k, s] of ks) {
+    out.servers[k] = s.license_url;
+    if (s.certificate_url) out.advanced[k] = { serverCertificateUri: s.certificate_url };
+  }
+  return out;
+}
+
+/** FairPlay on Safari's own player: the `skd://` URI in an `encrypted` event's init data (UTF-8 or UTF-16LE). */
+export function skdUri(initData) {
+  const b = new Uint8Array(initData instanceof ArrayBuffer ? initData : initData.buffer ?? initData);
+  const utf16 = b.length > 1 && b[1] === 0;
+  const text = new TextDecoder(utf16 ? "utf-16le" : "utf-8").decode(b);
+  const at = text.indexOf("skd://");
+  return at < 0 ? null : text.slice(at).replace(/\0+$/, "");
+}
+
+/** The EME configuration Safari is asked for when its own player meets FairPlay content. */
+export function fairplayAccessConfig(initDataType) {
+  return [{ initDataTypes: [initDataType], videoCapabilities: [{ contentType: "application/vnd.apple.mpegurl", robustness: "" }], distinctiveIdentifier: "not-allowed", persistentState: "not-allowed", sessionTypes: ["temporary"] }];
+}
+
+/** Phase 5: what a media playlist says about live playback (no ENDLIST: live; PART-INF: low latency). */
+export function liveInfo(playlist) {
+  const live = !/#EXT-X-ENDLIST/.test(playlist) && !/#EXT-X-PLAYLIST-TYPE:VOD/.test(playlist);
+  const part = playlist.match(/#EXT-X-PART-INF:PART-TARGET=([\d.]+)/);
+  const hold = playlist.match(/PART-HOLD-BACK=([\d.]+)/);
+  return { live, lowLatency: live && !!part, partTarget: part ? Number(part[1]) : null, holdBackS: hold ? Number(hold[1]) : null };
+}
+
+/** How far behind the encoder the picture is: now minus the program date of the frame on screen. */
+export function liveLatencyMs(playingDateMs, nowMs = Date.now()) {
+  if (!Number.isFinite(playingDateMs) || playingDateMs <= 0) return null;
+  return Math.max(0, Math.round(nowMs - playingDateMs));
+}
+
+/** The live edge indicator: at the edge while within `slackS` of where the player would sync to. */
+export function liveEdge(currentTime, syncPosition, slackS = 3) {
+  if (!Number.isFinite(syncPosition)) return { atEdge: false, behindS: null };
+  const behind = Math.max(0, syncPosition - currentTime);
+  return { atEdge: behind <= slackS, behindS: Math.round(behind * 10) / 10 };
+}
+
+/** DVR seek: `secondsBehind` the live edge, kept inside the window (never past the sync position). */
+export function dvrTarget(seekableStart, syncPosition, secondsBehind) {
+  if (!Number.isFinite(seekableStart) || !Number.isFinite(syncPosition)) return null;
+  return Math.min(syncPosition, Math.max(seekableStart, syncPosition - Math.max(0, secondsBehind)));
+}
+
 export class TesseraPlayer extends Base {
   static get observedAttributes() {
-    return ["playback-id", "token", "edge", "format", "p2p-consent"];
+    return ["playback-id", "token", "edge", "format", "p2p-consent", "device-token", "drm"];
   }
 
   connectedCallback() {
@@ -391,23 +586,30 @@ export class TesseraPlayer extends Base {
     this.video = document.createElement("video");
     this.video.controls = true;
     this.video.playsInline = true;
+    // AirPlay: Safari offers the route; Apple TV then fetches every URL itself (tokens are in them).
+    this.video.setAttribute("x-webkit-airplay", "allow");
+    this.video.disableRemotePlayback = false;
     this.video.style.width = "100%";
     this.video.setAttribute("aria-label", this.getAttribute("label") || "Video player");
     for (const a of ["autoplay", "muted", "loop"]) if (this.hasAttribute(a)) this.video[a] = true;
     this.appendChild(this.video);
     this.wireQoe();
+    if (this.tvMode) this.wireTvKeys();
+    if (this.getAttribute("cast-app-id")) this.wireCast().catch(() => {});
     this.load().catch((e) => this.fail(e));
   }
 
   disconnectedCallback() {
     this.send("end");
     clearInterval(this.timer);
+    if (this.onTvKey) document.removeEventListener("keydown", this.onTvKey);
+    clearInterval(this.liveTimer);
     this.engine?.destroy?.();
   }
 
   attributeChangedCallback(name, old, value) {
     const p2p = name === "p2p-consent" && old !== value;
-    if (this.video && (p2p || (old !== null && old !== value && name !== "token"))) this.load(this.video.currentTime).catch((e) => this.fail(e));
+    if (this.video && (p2p || (old !== null && old !== value && name !== "token" && name !== "device-token"))) this.load(this.video.currentTime).catch((e) => this.fail(e));
   }
 
   get edge() {
@@ -419,6 +621,10 @@ export class TesseraPlayer extends Base {
   /** The position in the parent asset (equals `currentTime` unless this is a clip with `clip-offset`). */
   get parentTime() {
     return parentTime(this.getAttribute("clip-offset"), this.video?.currentTime ?? 0);
+  }
+  /** TVs and set-top boxes (`tv` attribute or the user agent): remote keys on, P2P off. */
+  get tvMode() {
+    return this.hasAttribute("tv") || (typeof navigator !== "undefined" && isTvDevice(navigator.userAgent));
   }
   get format() {
     return this.getAttribute("format") === "dash" ? "dash" : "hls";
@@ -439,6 +645,8 @@ export class TesseraPlayer extends Base {
       v.poster = `${this.edge}/${this.playbackId}/thumbnail.jpg${token ? `?token=${encodeURIComponent(token)}` : ""}`;
     }
     const cmcd = { sessionId: this.session, contentId: this.playbackId };
+    // DRM assets (`drm` attribute): this session's license URLs from the edge.
+    const drm = this.hasAttribute("drm") ? await this.drmConfig() : null;
     if (this.format === "dash") {
       await loadScript(SHAKA_JS);
       const player = new window.shaka.Player();
@@ -451,6 +659,8 @@ export class TesseraPlayer extends Base {
       if (hdr) preferred.splice(-1, 0, "hvc1");
       this.range = hdr ? null : "SDR";
       player.configure({ cmcd: { enabled: true, ...cmcd }, preferredVideoCodecs: preferred, preferredVideoHdrLevel: hdr ? "AUTO" : "SDR" });
+      const shakaDrm = shakaDrmConfig(drm);
+      if (shakaDrm) player.configure({ drm: shakaDrm });
       player.addEventListener("adaptation", () => {
         const t = player.getVariantTracks().find((x) => x.active);
         if (t) {
@@ -474,7 +684,8 @@ export class TesseraPlayer extends Base {
       });
       this.engine = player;
       await player.load(this.url(), position);
-    } else if (v.canPlayType("application/vnd.apple.mpegurl") && !window.MediaSource) {
+    } else if (engineFor({ format: "hls", nativeHls: !!v.canPlayType("application/vnd.apple.mpegurl"), mse: !!window.MediaSource, airplay: this.airplay }) === "native") {
+      if (drm) this.fairplay(v, drm);
       v.src = this.url();
       if (position) v.currentTime = position;
     } else {
@@ -483,7 +694,8 @@ export class TesseraPlayer extends Base {
       const p2p = await this.p2pSetup().catch(() => null);
       // hls.js reads VIDEO-RANGE too: HDR levels only for HDR screens.
       const videoPreference = hdrDisplay() ? { preferHDR: true } : { allowedVideoRanges: ["SDR"] };
-      const config = { cmcd, startPosition: position || -1, videoPreference };
+      // LL-HLS when the playlists have parts (blocking reload, preload hints); no effect on VOD.
+      const config = { cmcd, startPosition: position || -1, videoPreference, lowLatencyMode: true, backBufferLength: 90, ...hlsDrmConfig(drm) };
       const HlsClass = p2p ? window.p2pml.hlsjs.HlsJsP2PEngine.injectMixin(Hls) : Hls;
       if (p2p) config.p2p = { core: p2p.core, onHlsJsCreated: (h) => this.wireP2p(h.p2pEngine) };
       const hls = new HlsClass(config);
@@ -520,15 +732,93 @@ export class TesseraPlayer extends Base {
       hls.on(Hls.Events.ERROR, (_, d) => {
         if (d.fatal) this.onFatal(d);
       });
+      hls.on(Hls.Events.LEVEL_LOADED, (_, d) => this.setLive(!!d.details?.live));
       hls.loadSource(this.url());
       hls.attachMedia(v);
       this.engine = hls;
     }
   }
 
+  /** The edge's DRM config for this session, or null (no DRM, or the edge refused). */
+  async drmConfig() {
+    const r = await fetch(drmConfigUrl(this.edge, this.playbackId, this.getAttribute("token")));
+    return r.ok ? r.json() : null;
+  }
+
+  /** FairPlay through WebKit's EME on Safari's own player: certificate, then one license per key request. */
+  fairplay(v, drm) {
+    const fp = drm?.key_systems?.["com.apple.fps"];
+    if (!fp?.available || v.tesseraFairplay) return;
+    v.tesseraFairplay = true;
+    v.addEventListener("encrypted", async (e) => {
+      try {
+        if (!v.mediaKeys) {
+          const access = await navigator.requestMediaKeySystemAccess("com.apple.fps", fairplayAccessConfig(e.initDataType));
+          const keys = await access.createMediaKeys();
+          const cert = await fetch(fp.certificate_url);
+          if (!cert.ok) throw new Error(`FairPlay certificate: HTTP ${cert.status}`);
+          await keys.setServerCertificate(await cert.arrayBuffer());
+          await v.setMediaKeys(keys);
+        }
+        const session = v.mediaKeys.createSession();
+        session.addEventListener("message", async (m) => {
+          const r = await fetch(fp.license_url, { method: "POST", headers: { "content-type": "application/octet-stream" }, body: m.message });
+          if (!r.ok) return this.fail(new Error(`FairPlay license: HTTP ${r.status}`));
+          await session.update(await r.arrayBuffer());
+        });
+        await session.generateRequest(e.initDataType, e.initData);
+      } catch (err) {
+        this.fail(err);
+      }
+    });
+  }
+
+  /** Live: show the edge indicator (click to go back to the live edge). */
+  setLive(live) {
+    this.live = live;
+    if (!live || this.liveBadge) return;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "tessera-live";
+    b.textContent = "● LIVE";
+    b.setAttribute("aria-label", "Go to the live edge");
+    b.style.cssText = "border:0;border-radius:3px;padding:2px 8px;margin:4px 0;font:600 12px system-ui;color:#fff;cursor:pointer";
+    b.addEventListener("click", () => this.goLive());
+    this.appendChild(b);
+    this.liveBadge = b;
+    this.liveTimer = setInterval(() => this.updateLiveBadge(), 1000);
+  }
+
+  get syncPosition() {
+    return this.engine?.liveSyncPosition ?? this.video?.seekable?.end?.(this.video.seekable.length - 1);
+  }
+
+  updateLiveBadge() {
+    const { atEdge, behindS } = liveEdge(this.video.currentTime, this.syncPosition);
+    this.liveBadge.style.background = atEdge ? "#d00" : "#666";
+    this.liveBadge.title = atEdge ? "Live" : `${behindS}s behind live`;
+  }
+
+  goLive() {
+    const t = this.syncPosition;
+    if (Number.isFinite(t)) this.video.currentTime = t;
+  }
+
+  /** DVR: play from `secondsBehind` the live edge (within the stream's window). */
+  seekLive(secondsBehind) {
+    const s = this.video.seekable;
+    const t = dvrTarget(s.length ? s.start(0) : NaN, this.syncPosition, secondsBehind);
+    if (t !== null) this.video.currentTime = t;
+  }
+
+  /** The live latency for beacons (hls.js knows the program date of the frame on screen). */
+  liveLatency() {
+    return this.live ? liveLatencyMs(this.engine?.playingDate?.getTime?.()) : null;
+  }
+
   /** The edge's P2P config if the page consents, WebRTC exists and the edge says P2P is on; else null. */
   async p2pSetup() {
-    if (typeof RTCPeerConnection === "undefined" || !(await consentGiven(this.getAttribute("p2p-consent"), this.p2pConsent))) return null;
+    if (this.tvMode || typeof RTCPeerConnection === "undefined" || !(await consentGiven(this.getAttribute("p2p-consent"), this.p2pConsent))) return null;
     const token = this.getAttribute("token");
     const r = await fetch(`${this.edge}/${this.playbackId}/p2p${token ? `?token=${encodeURIComponent(token)}` : ""}`);
     const cfg = r.ok ? await r.json() : null;
@@ -555,6 +845,75 @@ export class TesseraPlayer extends Base {
       const playing = !this.video.paused;
       this.load(this.video.currentTime).then(() => playing && this.video.play().catch(() => {}), (e) => this.fail(e));
     });
+  }
+
+  /** Safari with AirPlay (unless `airplay="off"`): native HLS, since an MSE stream cannot be handed to an Apple TV. */
+  get airplay() {
+    return this.getAttribute("airplay") !== "off" && typeof window !== "undefined" && "WebKitPlaybackTargetAvailabilityEvent" in window;
+  }
+
+  /** Remote-control keys (arrows seek, OK toggles, back raises `tessera-back` for the app). */
+  wireTvKeys() {
+    const v = this.video;
+    const step = Number(this.getAttribute("seek-step")) || 10;
+    this.onTvKey = (e) => {
+      const c = tvCommand(tvKeyAction(e), v.currentTime, v.duration, step);
+      if (!c) return;
+      e.preventDefault?.();
+      if (c.back) return this.dispatchEvent(new CustomEvent("tessera-back", { cancelable: true }));
+      if (c.controls) v.controls = true;
+      if (c.seek !== undefined) v.currentTime = c.seek;
+      if (c.pause) v.pause();
+      if (c.play || (c.toggle && v.paused)) v.play().catch(() => {});
+      else if (c.toggle) v.pause();
+    };
+    document.addEventListener("keydown", this.onTvKey);
+  }
+
+  /** Chromecast sender: a cast button; connecting loads this playback ID on the receiver with a URL token. */
+  async wireCast() {
+    if (!window.chrome) return;
+    await new Promise((ok, fail) => {
+      if (window.cast?.framework) return ok();
+      const prev = window.__onGCastApiAvailable;
+      window.__onGCastApiAvailable = (available) => {
+        prev?.(available);
+        if (available) ok(); else fail(new Error("Cast unavailable"));
+      };
+      loadScript(CAST_SENDER_JS).catch(fail);
+    });
+    const { framework } = window.cast;
+    const ctx = framework.CastContext.getInstance();
+    ctx.setOptions({ receiverApplicationId: this.getAttribute("cast-app-id"), autoJoinPolicy: window.chrome.cast.AutoJoinPolicy.ORIGIN_SCOPED });
+    const button = document.createElement("google-cast-launcher");
+    button.setAttribute("aria-label", "Cast");
+    button.style.cssText = "display:none;width:32px;height:32px;cursor:pointer";
+    this.appendChild(button);
+    const remote = new framework.RemotePlayer();
+    new framework.RemotePlayerController(remote);
+    this.cast = new CastState();
+    ctx.addEventListener(framework.CastContextEventType.CAST_STATE_CHANGED, (e) => {
+      const v = this.video;
+      const act = this.cast.update(e.castState, { localTime: v.currentTime, localPlaying: !v.paused, remoteTime: remote.currentTime });
+      button.style.display = this.cast.buttonVisible ? "inline-block" : "none";
+      if (act?.load) this.castLoad(ctx.getCurrentSession(), act).catch((err) => this.fail(err));
+      if (act?.resume) {
+        v.currentTime = act.position;
+        v.play().catch(() => {});
+      }
+    });
+  }
+
+  async castLoad(session, { position }) {
+    const { media: m, currentTime, autoplay } = castLoadRequest({
+      edge: this.edge, playbackId: this.playbackId, token: this.getAttribute("device-token") || this.getAttribute("token"),
+      format: this.format, title: this.getAttribute("label") || "", poster: this.getAttribute("poster") || undefined, position,
+    });
+    const info = Object.assign(new window.chrome.cast.media.MediaInfo(m.contentId, m.contentType), m);
+    const req = Object.assign(new window.chrome.cast.media.LoadRequest(info), { currentTime, autoplay });
+    this.video.pause();
+    this.send("heartbeat", { position_s: Math.round(position) });
+    await session.loadMedia(req);
   }
 
   /** A rung label for QoE: `720p`, `av1_720p` on the AV1 ladder, `hdr_hevc_720p` on an HDR one. */
@@ -618,7 +977,8 @@ export class TesseraPlayer extends Base {
         this.qoe.droppedFrames = q.droppedVideoFrames;
         if (this.health.sample(q.totalVideoFrames, q.droppedVideoFrames) === "fallback") this.codecFallback().catch((e) => this.fail(e));
       }
-      this.send("heartbeat", { position_s: Math.round(v.currentTime) });
+      const latency = this.liveLatency();
+      this.send("heartbeat", { position_s: Math.round(v.currentTime), ...(latency !== null ? { live_latency_ms: latency } : {}) });
     }, BEACON_EVERY_MS);
   }
 
@@ -628,8 +988,7 @@ export class TesseraPlayer extends Base {
 
   send(event, extra) {
     if (this.getAttribute("beacons") === "off" || !this.playbackId) return;
-    const viewer = this.getAttribute("viewer-id");
-    const body = JSON.stringify(this.qoe.beacon(event, { format: this.format, ...(viewer ? { viewer_id: viewer.slice(0, 128) } : {}), ...extra }));
+    const body = JSON.stringify(beaconBody(this.qoe, event, { format: this.format, viewerId: this.getAttribute("viewer-id") }, extra));
     const url = `${this.edge}/${this.playbackId}/beacon`;
     // text/plain: no CORS preflight; sendBeacon survives page unload.
     if (!(navigator.sendBeacon && navigator.sendBeacon(url, new Blob([body], { type: "text/plain" })))) {

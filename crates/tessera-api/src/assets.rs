@@ -48,6 +48,9 @@ pub struct CreateAsset {
     /// Phase 4: `false` keeps this asset out of the AI index even when the account has it on.
     #[serde(default)]
     pub ai_index: Option<bool>,
+    /// Phase 5: CENC cbcs encryption for these DRM systems (tenant feature `drm`).
+    #[serde(default)]
+    pub drm: Option<crate::drm::DrmRequest>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,6 +144,7 @@ fn revision_view(r: &RevisionRow, jobs: Option<&[jobs::JobRow]>) -> Value {
         "auto_captions": r.ladder_spec.0["auto_captions"].as_bool().unwrap_or(false),
         "hdr": r.ladder_spec.0.get("hdr").cloned().unwrap_or(Value::Null),
         "per_title": r.ladder_spec.0.get("per_title").cloned().unwrap_or(Value::Null),
+        "drm": r.ladder_spec.0.get("drm").cloned().unwrap_or(Value::Null),
         "rungs_materialized": r.rungs_materialized,
         "commit_generation": r.commit_generation,
         "error": r.error.as_ref().map(|e| crate::origin::error_view(&e.0)),
@@ -280,9 +284,17 @@ pub async fn create(
     if !errs.is_empty() {
         return Err(Problem::invalid("asset.invalid", errs));
     }
+    // Phase 5: the content key is made before the asset exists, and stored with it.
+    let drm = match &req.drm {
+        Some(d) => Some(crate::drm::plan(&state, tenant, d, &spec).await?),
+        None => None,
+    };
+    if let Some(d) = &drm {
+        spec["drm"] = d.spec();
+    }
 
     let (asset, rev) =
-        register(&state, tenant, req.connection_id, &path, req.storage_policy, req.demote_after_days, &spec).await?;
+        register_with(&state, tenant, req.connection_id, &path, req.storage_policy, req.demote_after_days, &spec, drm.as_ref()).await?;
     let asset_id = asset.id;
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(&format!("/v1/assets/{asset_id}")) {
@@ -319,6 +331,21 @@ pub async fn register(
     policy: Option<StoragePolicy>,
     demote_after_days: Option<i32>,
     spec: &Value,
+) -> Result<(AssetRow, RevisionRow), Problem> {
+    register_with(state, tenant, connection_id, path, policy, demote_after_days, spec, None).await
+}
+
+/// [`register`], for an asset with a DRM content key planned ([`crate::drm::plan`]).
+#[allow(clippy::too_many_arguments)]
+pub async fn register_with(
+    state: &AppState,
+    tenant: Uuid,
+    connection_id: Uuid,
+    path: &str,
+    policy: Option<StoragePolicy>,
+    demote_after_days: Option<i32>,
+    spec: &Value,
+    drm: Option<&crate::drm::Planned>,
 ) -> Result<(AssetRow, RevisionRow), Problem> {
     let orchestrator = engine(state)?;
     crate::accounts::require_verified(state, tenant).await?;
@@ -392,8 +419,12 @@ pub async fn register(
     if conn.customer_held() && policy.is_some_and(|p| p != StoragePolicy::Eager) {
         return Err(invalid("storage_policy", "customer-VPC connections make every rung at ingest: only eager"));
     }
+    if drm.is_some() && conn.customer_held() {
+        return Err(Problem::new(StatusCode::CONFLICT, "drm.vpc_unsupported", "DRM not available here")
+            .detail("customer-VPC workers do not receive content keys yet: DRM assets need a Tessera-run connection"));
+    }
     let policy = if conn.customer_held() { StoragePolicy::Eager } else { policy.unwrap_or_else(|| StoragePolicy::default_for(tier)) };
-    let (asset_id, revision_id) = (ids::new_id(), ids::new_id());
+    let (asset_id, revision_id) = (drm.map_or_else(ids::new_id, |d| d.asset_id), ids::new_id());
     let mut asset = assets::insert(
         &mut tx,
         &NewAsset {
@@ -412,6 +443,9 @@ pub async fn register(
     }
     let rev = revisions::insert(&mut tx, revision_id, tenant, asset_id, spec).await?;
     assets::set_current_revision(&mut tx, tenant, asset_id, revision_id).await?;
+    if let Some(d) = drm {
+        crate::drm::store(state, &mut tx, tenant, d).await?;
+    }
     tessera_db::webhooks::emit(
         &mut tx,
         tenant,
@@ -562,6 +596,11 @@ pub async fn add_rungs(
             Problem::new(StatusCode::CONFLICT, "asset.not_ready", "Asset not ready")
                 .detail("rungs can be added once the asset's revision is committed")
         })?;
+    if tessera_workflow::drm::wanted(&rev.ladder_spec.0)
+        && let Some(r) = req.rungs.iter().find(|r| ladder::codec_of(r) != ladder::VideoCodec::H264)
+    {
+        return Err(Problem::invalid("rungs.invalid", vec![FieldError::new("rungs", format!("{r:?}: DRM assets are H.264 only for now"))]));
+    }
     let mut tx = state.db.tenant_read_tx(tenant).await?;
     let conn = connections::get(&mut tx, tenant, asset.connection_id).await?;
     tx.commit().await?;

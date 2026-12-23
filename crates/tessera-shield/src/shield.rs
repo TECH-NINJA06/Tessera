@@ -210,6 +210,18 @@ impl Shield {
         }
     }
 
+    /// Phase 5 live: an object written by a live worker, cached as if just fetched (fresh playlists, DVR window).
+    pub fn push(&self, path: &str, data: Bytes) {
+        let path: Arc<str> = Arc::from(path);
+        let total = data.len() as u64;
+        let ss = self.cfg.slice_size.max(1);
+        let slices = total.div_ceil(ss).max(1);
+        for idx in 0..slices {
+            let (a, b) = ((idx * ss) as usize, ((idx + 1) * ss).min(total) as usize);
+            self.cache.put((path.clone(), idx), Slice { data: data.slice(a..b), total, fetched_at: Instant::now() });
+        }
+    }
+
     /// Install the cluster's prefetch router (once; later calls are ignored).
     pub fn set_prefetch_router(&self, r: PrefetchRouter) {
         let _ = self.prefetch_router.set(r);

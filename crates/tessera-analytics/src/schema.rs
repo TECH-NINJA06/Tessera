@@ -206,6 +206,10 @@ const MIGRATIONS: &[(u32, &str, &[&str])] = &[(
         FROM beacons
         GROUP BY tenant_id, asset_id, session_id",
     ],
+), (
+    3,
+    "live latency",
+    &["ALTER TABLE beacons ADD COLUMN IF NOT EXISTS live_latency_ms UInt32 DEFAULT 0"],
 )];
 
 /// Create the database and apply pending migrations. Safe to run from several

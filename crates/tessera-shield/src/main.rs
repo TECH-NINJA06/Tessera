@@ -131,6 +131,21 @@ impl ProxyHttp for ShieldService {
                 get(tessera_telemetry::TRACEPARENT),
             )
         };
+        // Phase 5 live: workers push parts, segments and playlists.
+        if method == "PUT" {
+            let mut body = bytes::BytesMut::new();
+            while let Some(chunk) = session.read_request_body().await? {
+                body.extend_from_slice(&chunk);
+            }
+            let r = self.node.push(&path, auth.as_deref(), fwd.as_deref(), body.freeze()).await;
+            let mut h = ResponseHeader::build(r.status, Some(1))?;
+            h.insert_header("content-length", r.body.len().to_string())?;
+            session.write_response_header(Box::new(h), r.body.is_empty()).await?;
+            if !r.body.is_empty() {
+                session.write_response_body(Some(r.body), true).await?;
+            }
+            return Ok(true);
+        }
         let r = self
             .node
             .handle(NodeRequest {

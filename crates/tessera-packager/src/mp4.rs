@@ -389,6 +389,17 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
     // stsd: version/flags (4) + entry_count (4), then sample entries.
     let entries = children(d, stsd.body + 8, stsd.end)?;
     let entry = entries.first().ok_or(Mp4Error::Missing("sample entry"))?;
+    // CENC: the original format is in sinf/frma.
+    let skip = if handler == b"vide" { 78 } else { 28 };
+    let tag: [u8; 4] = match &entry.kind {
+        b"encv" | b"enca" => children(d, entry.body + skip, entry.end)?
+            .into_iter()
+            .find(|b| &b.kind == b"sinf")
+            .and_then(|s| children(d, s.body, s.end).ok()?.into_iter().find(|b| &b.kind == b"frma"))
+            .and_then(|f| d.get(f.body..f.body + 4)?.try_into().ok())
+            .ok_or(Mp4Error::Missing("sinf/frma"))?,
+        k => *k,
+    };
     match handler {
         b"vide" => {
             let width = be_u16(d, entry.start + 32)? as u32;
@@ -396,7 +407,7 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
             // VisualSampleEntry is 78 bytes of payload before its child boxes.
             let boxes = children(d, entry.body + 78, entry.end)?;
             let color = boxes.iter().find(|b| &b.kind == b"colr").and_then(|c| nclx(&d[c.body..c.end]));
-            let codec = match &entry.kind {
+            let codec = match &tag {
                 b"avc1" | b"avc3" => {
                     let avcc = children(d, entry.body + 78, entry.end)?
                         .into_iter()
@@ -408,7 +419,7 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
                     }
                     format!(
                         "{}.{:02x}{:02x}{:02x}",
-                        String::from_utf8_lossy(&entry.kind),
+                        String::from_utf8_lossy(&tag),
                         p[1],
                         p[2],
                         p[3]
@@ -423,7 +434,7 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
                 }
                 b"hvc1" | b"hev1" => {
                     let hvcc = boxes.iter().find(|b| &b.kind == b"hvcC").ok_or(Mp4Error::Missing("hvcC"))?;
-                    let tag = String::from_utf8_lossy(&entry.kind).into_owned();
+                    let tag = String::from_utf8_lossy(&tag).into_owned();
                     hevc_codec(&tag, &d[hvcc.body..hvcc.end]).ok_or(Mp4Error::Malformed(hvcc.start))?
                 }
                 other => {
@@ -446,10 +457,10 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
             })
         }
         b"soun" => {
-            if &entry.kind != b"mp4a" {
+            if &tag != b"mp4a" {
                 return Err(Mp4Error::Unsupported(format!(
                     "audio sample entry {:?}",
-                    String::from_utf8_lossy(&entry.kind)
+                    String::from_utf8_lossy(&tag)
                 )));
             }
             let channels = be_u16(d, entry.start + 24)? as u32;

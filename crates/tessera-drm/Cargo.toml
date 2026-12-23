@@ -1,0 +1,27 @@
+[package]
+name = "tessera-drm"
+description = "Phase 5 DRM: content keys from a key provider (CPIX or local), DRM system signalling, ClearKey licenses."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+tessera-core.workspace = true
+tessera-packager = { path = "../tessera-packager" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+rand.workspace = true
+base64.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+quick-xml = "0.42"
+
+[dev-dependencies]
+tokio.workspace = true
+axum.workspace = true

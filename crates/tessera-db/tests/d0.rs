@@ -412,3 +412,47 @@ async fn vpc_pools_are_tenant_scoped_and_certs_resolve_across_tenants() {
     assert!(tessera_db::vpc::lookup_cert(&mut c, &[8u8; 32]).await.unwrap().is_none());
     t.cleanup().await;
 }
+
+/// Phase 5: live streams are tenant-scoped; workers find a key's tenant only through the lookup; one open session
+/// per stream; live revisions stay out of job recovery.
+#[tokio::test]
+async fn live_streams_keys_and_sessions() {
+    use tessera_db::live;
+    let Some(t) = TestDb::create().await else { return };
+    let (a, b) = (tenant(&t, "a").await, tenant(&t, "b").await);
+    let conn = connection(&t, a, "media").await;
+    let (id, hash) = (Uuid::now_v7(), [7u8; 32]);
+    let ladder = vec!["720p".to_string()];
+    let mut tx = t.db.tenant_tx(a).await.unwrap();
+    let new = live::NewLiveStream { id, tenant_id: a, name: "s", connection_id: conn, ladder: &ladder, latency_mode: "low", dvr_window_s: 60, record: true, key_hash: &hash, key_hint: "abcd" };
+    live::insert(&mut tx, &new).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = t.db.tenant_tx(b).await.unwrap();
+    assert!(live::get(&mut tx, b, id).await.unwrap().is_none(), "RLS hides a's stream from b");
+    assert!(live::list(&mut tx, b, None, 10).await.unwrap().is_empty());
+    tx.commit().await.unwrap();
+    let mut c = t.db.pool().acquire().await.unwrap();
+    assert_eq!(live::lookup_key(&mut c, &hash).await.unwrap(), Some((a, id)));
+    assert_eq!(live::lookup_key(&mut c, &[8u8; 32]).await.unwrap(), None);
+    drop(c);
+    let mut tx = t.db.tenant_tx(a).await.unwrap();
+    let session = |sid: Uuid| {
+        let (asset, rev) = (Uuid::now_v7(), Uuid::now_v7());
+        (sid, asset, rev)
+    };
+    let both = [session(Uuid::now_v7()), session(Uuid::now_v7())];
+    for (i, (sid, asset, rev)) in both.into_iter().enumerate() {
+        let path = format!("live/{sid}");
+        tessera_db::assets::insert(&mut tx, &tessera_db::assets::NewAsset { id: asset, tenant_id: a, connection_id: conn, source_path: &path, storage_policy: "eager", ladder: None }).await.unwrap();
+        tessera_db::revisions::insert(&mut tx, rev, a, asset, &json!({})).await.unwrap();
+        let s = live::NewSession { id: sid, tenant_id: a, live_stream_id: id, asset_id: asset, revision_id: rev, protocol: "srt", worker: "w1", record: true };
+        assert_eq!(live::open_session(&mut tx, &s).await.unwrap().is_some(), i == 0, "one open session per stream");
+    }
+    tx.commit().await.unwrap();
+    let mut c = t.db.pool().acquire().await.unwrap();
+    let in_flight: Vec<Uuid> = tessera_db::revisions::in_flight(&mut c).await.unwrap().into_iter().map(|r| r.2).collect();
+    assert!(!in_flight.contains(&both[0].2), "the live revision is the worker's, not the job graph's");
+    assert!(in_flight.contains(&both[1].2), "a revision without a session is still recovered");
+    assert_eq!(live::sessions_of_worker(&mut c, "w1").await.unwrap().len(), 1);
+    t.cleanup().await;
+}

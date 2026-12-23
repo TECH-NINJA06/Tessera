@@ -21,6 +21,8 @@ tessera-encode = { path = "../tessera-encode" }
 tessera-workflow = { path = "../tessera-workflow" }
 tessera-index.workspace = true
 tessera-packager = { path = "../tessera-packager" }
+tessera-drm = { path = "../tessera-drm" }
+tessera-live = { path = "../tessera-live" }
 tessera-rangeproxy = { path = "../tessera-rangeproxy" }
 tessera-tokens = { path = "../tessera-tokens" }
 tessera-analytics = { path = "../tessera-analytics" }

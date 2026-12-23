@@ -33,6 +33,7 @@ tessera-connector.workspace = true
 tessera-encode = { path = "../tessera-encode" }
 tessera-rangeproxy = { path = "../tessera-rangeproxy" }
 tessera-packager = { path = "../tessera-packager" }
+tessera-drm = { path = "../tessera-drm" }
 tessera-index.workspace = true
 tessera-telemetry = { path = "../tessera-telemetry" }
 tessera-metrics = { path = "../tessera-metrics" }

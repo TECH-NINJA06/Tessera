@@ -98,6 +98,9 @@ export class Tessera {
     create: (body: Obj) => this.request("POST", "/v1/playback-ids", body),
     get: (id: string) => this.request("GET", `/v1/playback-ids/${id}`),
     disable: (id: string) => this.request("DELETE", `/v1/playback-ids/${id}`),
+    /** URLs with a short-lived device token, for TVs and casting receivers that cannot send headers (`ttl` in seconds). */
+    deviceUrl: (id: string, params: { ttl?: number; device?: "cast" | "airplay" | "roku" | "tizen" | "webos" | "other" } = {}) =>
+      this.request("GET", `/v1/playback-ids/${id}/device-url${query(params)}`),
   };
 
   /** Saved clips (semantic_clips feature): a snapped range of a revision with its own playback ID; no media is written. */

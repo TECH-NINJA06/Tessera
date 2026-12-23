@@ -20,17 +20,27 @@ use crate::problem::Problem;
 use crate::state::AppState;
 
 pub(crate) mod clip;
+mod device;
+mod drm;
+
+// Phase 5: live playback ids.
+pub(crate) mod live;
+// Phase 5: live clipping (the DVR window as a segment table).
+pub(crate) mod live_clip;
 mod p2p;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/_health", get(|| async { "ok" }))
-        .route("/{name}", get(entry_logged))
+        .route("/{name}", get(entry_logged).options(device::entry_preflight))
         .route("/{pid}/steering", get(steering))
         .route("/{pid}/p2p", get(p2p::config))
         .route("/{pid}/p2p/{rung}", get(p2p::hashes))
         .route("/{pid}/beacon", axum::routing::post(beacon).options(beacon_preflight))
-        .route("/{pid}/{*path}", get(object_logged))
+        .route("/{pid}/drm", get(drm::config))
+        .route("/{pid}/drm/fairplay/certificate", get(drm::fairplay_certificate))
+        .route("/{pid}/drm/{system}", axum::routing::post(drm::license).options(drm::preflight))
+        .route("/{pid}/{*path}", get(object_logged).options(device::object_preflight))
         .fallback(|| async { Problem::not_found("route") })
         .layer(axum::middleware::from_fn(crate::metrics::edge_layer))
         .with_state(state)
@@ -146,7 +156,8 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
         Some(id) => Some(clip::row(state, p.tenant_id, id).await?),
         None => None,
     };
-    open_target(state, p.tenant_id, p.asset_id, p.policy == "signed", p.allowed_origins, clip).await
+    let origins = device::with_receivers(&state.config, p.allowed_origins);
+    open_target(state, p.tenant_id, p.asset_id, p.policy == "signed", origins, clip).await
 }
 
 /// The asset's media location and current revision (a clip's: its pinned revision).
@@ -253,6 +264,10 @@ async fn viewer(state: &AppState, t: &Target, pid: &str, token: Option<&String>,
         Problem::new(StatusCode::FORBIDDEN, "token.missing", "Playback not allowed")
             .detail("this playback ID is signed: pass ?token=<viewer token>")
     })?;
+    // Phase 5: a Tessera-minted device token (`GET /v1/playback-ids/{id}/device-url`) for receivers without headers.
+    if tessera_tokens::device::is_device_token(token) {
+        return crate::tv::check_device(&state.config, pid, token, now()).map(|(_, exp)| exp + tail).map_err(forbidden);
+    }
     let kid = tessera_tokens::key_id(token).map_err(forbidden)?;
     let mut tx = state.db.tenant_read_tx(t.tenant).await?;
     let key = playback::get_signing_key(&mut tx, t.tenant, &kid).await?;
@@ -324,6 +339,8 @@ fn respond(body: Vec<u8>, path: &str, immutable: bool, cors: Option<HeaderValue>
     );
     if let Some(o) = cors {
         h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, o);
+        // Cast receivers (Shaka) read these on byte-range media.
+        h.insert(header::ACCESS_CONTROL_EXPOSE_HEADERS, HeaderValue::from_static(device::EXPOSE_HEADERS));
     }
     r
 }
@@ -459,6 +476,8 @@ async fn read(state: &AppState, t: &Target, revision: Uuid, path: &str, span: &t
 const BEACON_FIELDS: &[&str] = &[
     "startup_ms", "watch_ms", "rebuffer_count", "rebuffer_ms", "bitrate", "bitrate_switches", "rung",
     "dropped_frames", "error", "cdn", "position_s", "player", "format", "width", "height", "p2p_bytes", "cdn_bytes", "p2p_rejected",
+    // Phase 5: live players report how far behind the encoder they play.
+    "live_latency_ms",
 ];
 const BEACONS_PER_SESSION_MINUTE: u32 = 30;
 
@@ -470,7 +489,10 @@ async fn beacon(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, Problem> {
-    let t = target(&state, &pid).await?;
+    let t = match target(&state, &pid).await {
+        Err(p) if p.status == StatusCode::NOT_FOUND => live::target(&state, &pid).await?.t.clone(),
+        r => r?,
+    };
     let cors = cors(&t, &headers)?;
     let bad = |m: &str| Problem::new(StatusCode::BAD_REQUEST, "beacon.invalid", "Invalid beacon").detail(m.to_string());
     if body.len() > 8192 {
@@ -596,6 +618,7 @@ fn beacon_row(
         p2p_bytes: num("p2p_bytes").unwrap_or(0.0) as u64,
         cdn_bytes: num("cdn_bytes").unwrap_or(0.0) as u64,
         p2p_rejected: num("p2p_rejected").unwrap_or(0.0) as u32,
+        live_latency_ms: num("live_latency_ms").unwrap_or(0.0) as u32,
     }
 }
 
@@ -796,7 +819,10 @@ async fn entry(state: &AppState, name: &str, q: &HashMap<String, String>, header
         Some((p, "mpd")) => (p.to_string(), "dash"),
         _ => return Err(Problem::not_found("route")),
     };
-    let t = target(&state, &pid).await?;
+    let t = match target(&state, &pid).await {
+        Err(p) if p.status == StatusCode::NOT_FOUND => return live::entry(&state, &pid, kind, q, headers).await,
+        r => r?,
+    };
     let cors = cors(&t, headers)?;
     let exp = viewer(&state, &t, &pid, q.get("token"), "v").await?;
     crate::billing::check_delivery(&state, t.tenant).await?;
@@ -812,6 +838,11 @@ async fn entry(state: &AppState, name: &str, q: &HashMap<String, String>, header
     let text = match &t.clip {
         Some(_) => clip::entry(&state, &t, rev, kind, &span).await?,
         None => String::from_utf8_lossy(&read(&state, &t, rev, file, &span).await?).into_owned(),
+    };
+    // DRM (DASH): license URLs bound to this session in each ContentProtection.
+    let text = match (kind, drm::manifest_license_token(&state, &pid, rev, exp, &text)) {
+        ("dash", Some(lt)) => drm::with_license_urls(&text, &drm::public_base(&state, headers), &pid, &lt),
+        _ => text,
     };
     let (path, body) = if !cdns.is_empty() {
         (if kind == "hls" { "master.m3u8" } else { "manifest.mpd" }, steered(&state, &cdns, &pid, kind, &text, &token, exp))
@@ -944,7 +975,10 @@ async fn object(
     headers: &HeaderMap,
 ) -> Result<Response, Problem> {
     let (state, pid, path) = (state.clone(), pid.to_string(), path.to_string());
-    let t = target(&state, &pid).await?;
+    let t = match target(&state, &pid).await {
+        Err(p) if p.status == StatusCode::NOT_FOUND => return live::object(&state, &pid, &path, q, headers).await,
+        r => r?,
+    };
     let cors = cors(&t, headers)?;
     let span = edge_span(&state, &t, q.get("t").or(q.get("token")).map(String::as_str).unwrap_or(&pid));
     // Thumbnail entry points take the viewer token directly.
@@ -980,10 +1014,11 @@ async fn object(
         let mut tx = state.db.tenant_read_tx(t.tenant).await?;
         let r = revisions::get(&mut tx, t.tenant, rev).await?;
         tx.commit().await?;
+        let live_clip = t.clip.as_ref().is_some_and(|c| c.segment_index.is_some());
         let ok = r.is_some_and(|r| {
             r.asset_id == t.asset
                 && r.purged_at.is_none()
-                && (r.state().is_some_and(RevisionState::is_playable) || r.state == "superseded")
+                && (r.state().is_some_and(RevisionState::is_playable) || r.state == "superseded" || (live_clip && r.state == "pending"))
         });
         if !ok {
             return Err(Problem::not_found("object"));

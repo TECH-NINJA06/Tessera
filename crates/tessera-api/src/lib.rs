@@ -27,6 +27,7 @@ pub mod connections;
 pub mod d3;
 pub mod deletion;
 pub mod demand;
+pub mod drm;
 pub mod edge;
 pub mod examples;
 pub mod extract;
@@ -34,6 +35,7 @@ pub mod grants;
 pub mod idempotency;
 pub mod incidents;
 pub mod janitor;
+pub mod live;
 pub mod metrics;
 pub mod oauth;
 pub mod openapi;
@@ -49,6 +51,7 @@ pub mod status;
 pub mod features;
 pub mod readiness;
 pub mod steering;
+pub mod tv;
 pub mod uploads;
 pub mod verify;
 pub mod vpc;
@@ -80,6 +83,7 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/{id}", get(assets::get).delete(janitor::delete_asset))
         .route("/assets/{id}/check-source", post(assets::check_source))
         .route("/assets/{id}/rungs", post(assets::add_rungs))
+        .route("/assets/{id}/drm", get(drm::get))
         .route("/assets/{id}/writeback", post(assets::writeback))
         // Phase 4: the AI index.
         .route("/assets/search", post(ai::search))
@@ -87,6 +91,14 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/{id}/clips", post(clips::create))
         .route("/clips", get(clips::list))
         .route("/clips/{id}", get(clips::get).delete(clips::delete))
+        // Phase 5: live streaming.
+        .route("/live-streams", post(live::create).get(live::list))
+        .route("/live-streams/{id}", get(live::get).delete(live::delete))
+        .route("/live-streams/{id}/rotate-key", post(live::rotate_key))
+        .route("/live-streams/{id}/playback-ids", post(live::create_playback_id))
+        // Phase 5: live clipping.
+        .route("/live-streams/{id}/clips", post(live::clips::create).get(live::clips::list))
+        .route("/assets/{id}/highlights", post(live::clips::highlights))
         .route("/index", get(ai::library))
         .route("/index/backfill", post(ai::backfill))
         .route("/usage", get(janitor::get_usage))
@@ -113,6 +125,8 @@ pub fn router(state: AppState) -> Router {
         .route("/playback-ids/{id}", get(playback::get).delete(playback::disable))
         .route("/playback-ids/{id}/p2p", get(p2p::get).put(p2p::set))
         .route("/playback-ids/{id}/p2p/rotate", post(p2p::rotate))
+        // Phase 5: URL-token playback for TVs and casting receivers.
+        .route("/playback-ids/{id}/device-url", get(tv::device_url))
         .route(
             "/signing-keys",
             post(playback::create_signing_key).get(playback::list_signing_keys),
@@ -151,6 +165,8 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/dashboard", get(dashboard))
         .route("/player.js", get(player_js))
+        .route("/cast/receiver.html", get(tv::receiver_html))
+        .route("/cast/receiver.js", get(tv::receiver_js))
         .route("/status", get(status::status_page))
         .route("/status.json", get(status::status_json))
         .route("/docs", get(status::docs_page))

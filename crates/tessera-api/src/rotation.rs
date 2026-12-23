@@ -63,6 +63,8 @@ pub struct RotateReport {
     pub webhook_secrets: usize,
     pub cdn_keys: usize,
     pub idempotent_responses: usize,
+    /// Phase 5: DRM content keys.
+    pub drm_keys: usize,
 }
 
 /// A new data key for `tenant`; every value sealed with the old one is re-sealed in the same transaction, which holds
@@ -93,6 +95,11 @@ pub async fn rotate_tenant_dek(db: &Db, keys: &KeyWrapper, tenant: Uuid) -> Resu
         let v = reseal(&crate::cdns::key_aad(tenant, &kid), &sealed)?;
         keys::set_cdn_key(&mut tx, tenant, &kid, &v).await?;
         report.cdn_keys += 1;
+    }
+    for (asset, kid, sealed) in tessera_db::drm::sealed(&mut tx, tenant).await? {
+        let v = reseal(&tessera_drm::key_aad(tenant, asset, kid), &sealed)?;
+        tessera_db::drm::set_sealed(&mut tx, tenant, asset, &v).await?;
+        report.drm_keys += 1;
     }
     for (key, body) in idempotency::sealed_bodies(&mut tx, tenant).await? {
         let v = reseal(&crate::idempotency::aad(tenant, &key), &body)?;

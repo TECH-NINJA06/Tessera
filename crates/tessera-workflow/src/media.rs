@@ -216,9 +216,15 @@ fn rendition_from(
     language: Option<String>,
     default_track: bool,
     layout: Layout,
-) -> (Rendition, Vec<(String, Bytes)>) {
-    let (refs, seg_files) = pack(id, segments.to_vec(), layout);
-    let mut files = vec![(init_path(id), Bytes::from(fmp4.init.to_vec()))];
+    drm: Option<&crate::drm::RevisionDrm>,
+) -> Result<(Rendition, Vec<(String, Bytes)>), StepError> {
+    // DRM: init and segments are encrypted before anything is written.
+    let (init, segments) = match drm {
+        Some(d) => d.track(&fmp4.init, segments.to_vec())?,
+        None => (Bytes::from(fmp4.init.to_vec()), segments.to_vec()),
+    };
+    let (refs, seg_files) = pack(id, segments, layout);
+    let mut files = vec![(init_path(id), init.clone())];
     files.extend(seg_files);
     let r = Rendition {
         id: id.into(),
@@ -229,12 +235,13 @@ fn rendition_from(
         default_track,
         init: ObjectRef {
             path: init_path(id),
-            size: fmp4.init.len() as u64,
-            sha256: sha256_hex(&fmp4.init),
+            size: init.len() as u64,
+            sha256: sha256_hex(&init),
         },
         segments: refs,
+        protection: drm.map(|d| d.protection.clone()),
     };
-    (r, files)
+    Ok((r, files))
 }
 
 /// Write `files` under `prefix` (recorded for the commit verifier), and to the
@@ -620,6 +627,7 @@ pub async fn fast_start_media(
         });
     }
     let encode_s = started.elapsed().as_secs_f64();
+    let drm = crate::drm::load(deps, l).await?;
 
     // Package.
     let mut warnings: Vec<String> = vec![];
@@ -656,14 +664,15 @@ pub async fn fast_start_media(
             None,
             false,
             Layout::for_connection(deps, &l.conn),
-        );
+            drm.as_deref(),
+        )?;
         renditions.push(r);
         files.extend(fl);
     }
     for (id, o, language, is_default) in &audio_outs {
         let f = Fmp4::parse(Bytes::from(std::fs::read(&o.path).map_err(retry)?)).map_err(retry)?;
         let segs = cut_audio(&f).map_err(retry)?;
-        let (r, fl) = rendition_from(id, &f, &segs, None, None, language.clone(), *is_default, Layout::for_connection(deps, &l.conn));
+        let (r, fl) = rendition_from(id, &f, &segs, None, None, language.clone(), *is_default, Layout::for_connection(deps, &l.conn), drm.as_deref())?;
         renditions.push(r);
         files.extend(fl);
     }
@@ -766,6 +775,8 @@ struct ChunkEnv {
     scratch: PathBuf,
     timeout: Duration,
     last_index: u64,
+    /// Phase 5: the revision's content key (segments are encrypted in the chunk).
+    drm: Option<Arc<crate::drm::RevisionDrm>>,
 }
 
 async fn encode_chunk(env: Arc<ChunkEnv>, c: plan::ChunkSpec, attempt: u32) -> Result<ChunkOut, StepError> {
@@ -795,7 +806,12 @@ async fn encode_chunk(env: Arc<ChunkEnv>, c: plan::ChunkSpec, attempt: u32) -> R
         let f = Fmp4::parse(Bytes::from(std::fs::read(&o.path).map_err(retry)?)).map_err(retry)?;
         let cut = cut_video(&f, c.warmup_frames, keep, c.first_frame, env.frames_per_segment, env.frame_duration)
             .map_err(|e| retry(format!("chunk {}: {id}: {e}", c.index)))?;
-        rungs.push((id.clone(), Bytes::from(tessera_packager::mp4::stable_init(&f.init)), f.track.clone(), cut.segments));
+        let init = tessera_packager::mp4::stable_init(&f.init);
+        let (init, segments) = match &env.drm {
+            Some(d) => d.track(&init, cut.segments)?,
+            None => (Bytes::from(init), cut.segments),
+        };
+        rungs.push((id.clone(), init, f.track.clone(), segments));
     }
     Ok(ChunkOut { rungs, encode_s })
 }
@@ -1078,6 +1094,7 @@ async fn add_rungs(
     let t = l.rev.tenant_id;
     let prefix = l.revision_prefix();
     let outputs = if precomputed.is_some() { outputs } else { encodable(deps, outputs).await };
+    let drm = crate::drm::load(deps, l).await?;
     let (grid, frame_duration) = grid_for(info, &deps.media.plan);
     let frames_per_segment = grid.gop_frames * deps.media.plan.gops_per_segment;
     // Every policy writes the fast-start rung, so it fixes the frame count.
@@ -1132,6 +1149,7 @@ async fn add_rungs(
                     scratch: scratch.0.clone(),
                     timeout: chunk_timeout(deps),
                     last_index: chunk_plan.chunks.last().map(|c| c.index).unwrap_or(0),
+                    drm: drm.clone(),
                 });
                 let conn = l.conn.clone();
                 let mirror_all = l.mirror.clone();
@@ -1231,6 +1249,7 @@ async fn add_rungs(
                 sha256: sha256_hex(&init),
             },
             segments: segs,
+            protection: drm.as_ref().map(|d| d.protection.clone()),
         });
     }
     drop_unused_low_audio(&mut renditions);
@@ -1618,6 +1637,27 @@ pub async fn ladder_media(
     chunk_rows: bool,
 ) -> Result<LadderDone, StepError> {
     let prefix = l.revision_prefix();
+    // A retry after its own commit landed but D0 never heard: finish from storage, don't re-encode.
+    if let commit::CommitRead::Committed(done) = commit::read_commit(&l.conn, &prefix).await.map_err(retry)?
+        && done["generation"].as_u64().is_some_and(|g| g >= 2)
+    {
+        mirror_commit(deps, l, &done).await?;
+        let (index, _) = read_index(l).await?;
+        return Ok(LadderDone {
+            checksum: sha256_hex(&commit::seal(&done)),
+            rungs: video_rungs(&index.renditions),
+            encoded: 0,
+            written: 0,
+            chunks: 0,
+            speculative: 0,
+            chunk_times: vec![],
+            captions_added: vec![],
+            extras_s: 0.0,
+            warnings: vec!["generation 2 was already committed: finished from storage".into()],
+            av1_encoder: Value::Null,
+            elapsed_s: 0.0,
+        });
+    }
     let (gen1, _) = read_index(l).await?;
     let policy = policy_of(&l.asset);
 
@@ -1830,6 +1870,7 @@ pub async fn rung_chunk(deps: &Deps, task: &ChunkTask) -> Result<ChunkDone, Step
         scratch: scratch.0.clone(),
         timeout: chunk_timeout(deps),
         last_index: task.last_index,
+        drm: crate::drm::load(deps, &l).await?,
     });
     let out = encode_chunk(env, task.chunk, 0).await;
     proxy.shutdown().await;

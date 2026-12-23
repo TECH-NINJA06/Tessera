@@ -21,6 +21,10 @@ pub struct ClipRow {
     pub source: Json<Value>,
     pub created_by: String,
     pub created_at: OffsetDateTime,
+    /// Phase 5: the live stream a live clip was cut from.
+    pub live_stream_id: Option<Uuid>,
+    /// Phase 5: a live clip's trimmed segment table (`tessera_packager::manifest::Index`), served instead of index.json.
+    pub segment_index: Option<Json<Value>>,
     /// Retention deleted the pinned revision (reads only).
     #[sqlx(default)]
     pub revision_purged: bool,
@@ -37,12 +41,14 @@ pub struct NewClip<'a> {
     pub segments: i32,
     pub source: &'a Value,
     pub created_by: &'a str,
+    pub live_stream_id: Option<Uuid>,
+    pub segment_index: Option<&'a Value>,
 }
 
 pub async fn insert(conn: &mut PgConnection, c: &NewClip<'_>) -> Result<ClipRow, sqlx::Error> {
     sqlx::query_as(
-        "INSERT INTO clips (id, tenant_id, asset_id, revision_id, title, requested_start_s, requested_end_s, start_s, end_s, segments, source, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *",
+        "INSERT INTO clips (id, tenant_id, asset_id, revision_id, title, requested_start_s, requested_end_s, start_s, end_s, segments, source, created_by, live_stream_id, segment_index)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *",
     )
     .bind(c.id)
     .bind(c.tenant_id)
@@ -56,6 +62,8 @@ pub async fn insert(conn: &mut PgConnection, c: &NewClip<'_>) -> Result<ClipRow,
     .bind(c.segments)
     .bind(Json(c.source))
     .bind(c.created_by)
+    .bind(c.live_stream_id)
+    .bind(c.segment_index.map(Json))
     .fetch_one(conn)
     .await
 }
@@ -83,6 +91,22 @@ pub async fn list(conn: &mut PgConnection, tenant: Uuid, asset: Option<Uuid>, af
     )
     .bind(tenant)
     .bind(asset)
+    .bind(after)
+    .bind(limit)
+    .fetch_all(conn)
+    .await
+}
+
+/// Phase 5: clips cut from a live stream, by id; deleted recordings' clips are gone.
+pub async fn list_live(conn: &mut PgConnection, tenant: Uuid, stream: Uuid, after: Option<Uuid>, limit: i64) -> Result<Vec<ClipRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.*, r.purged_at IS NOT NULL AS revision_purged
+         FROM clips c JOIN assets a ON a.id = c.asset_id JOIN revisions r ON r.id = c.revision_id
+         WHERE c.tenant_id = $1 AND c.live_stream_id = $2 AND a.deleted_at IS NULL AND ($3::uuid IS NULL OR c.id > $3)
+         ORDER BY c.id LIMIT $4",
+    )
+    .bind(tenant)
+    .bind(stream)
     .bind(after)
     .bind(limit)
     .fetch_all(conn)

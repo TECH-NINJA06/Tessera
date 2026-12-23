@@ -255,6 +255,33 @@ impl Node {
         }
     }
 
+    /// Phase 5 live: `PUT` an object into the cache of the node that owns its path (cluster key only, not CATs).
+    pub async fn push(&self, path: &str, auth: Option<&str>, forwarded_by: Option<&str>, body: Bytes) -> NodeResponse {
+        if self.key.is_some() && !self.key_ok(auth) {
+            return NodeResponse::text(401, "pushes need the cluster key");
+        }
+        if !path.starts_with("/t/") || path.contains("/../") || body.len() > 64 << 20 {
+            return NodeResponse::text(400, "push /t/<tenant>/<connection>/<path>, at most 64 MiB");
+        }
+        if forwarded_by.is_none() {
+            for peer in self.ring.candidates(&route_key(path, 0)) {
+                if self.ring.is_self(&peer) {
+                    break;
+                }
+                let mut r = self.http.put(format!("{}{path}", peer.url)).header(FORWARDED_HEADER, self.ring.self_id.as_str()).body(body.clone());
+                if let Some(k) = &self.key {
+                    r = r.header(AUTH_HEADER, k.as_str());
+                }
+                match r.send().await {
+                    Ok(resp) => return NodeResponse::text(resp.status().as_u16(), ""),
+                    Err(_) => peer.set_healthy(false),
+                }
+            }
+        }
+        self.shield.push(path, body);
+        NodeResponse { status: 204, headers: vec![], body: Bytes::new() }
+    }
+
     /// Forward to the owner. A connection failure is an `Err` (fail over); any HTTP
     /// answer, even an error status, is the owner's answer.
     async fn forward(&self, base: &str, req: &NodeRequest<'_>, span: &tracing::Span) -> Result<NodeResponse, reqwest::Error> {
@@ -383,10 +410,12 @@ pub async fn health_loop(ring: Arc<Ring>, every: Duration) {
 /// on Pingora, `tessera-shield`).
 pub fn router(node: Arc<Node>) -> axum::Router {
     use axum::http::{HeaderMap, Method, Uri};
-    async fn serve(axum::extract::State(node): axum::extract::State<Arc<Node>>, method: Method, uri: Uri, h: HeaderMap) -> axum::response::Response {
+    async fn serve(axum::extract::State(node): axum::extract::State<Arc<Node>>, method: Method, uri: Uri, h: HeaderMap, body: Bytes) -> axum::response::Response {
         let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
-        let r = node
-            .handle(NodeRequest {
+        let r = if method == Method::PUT {
+            node.push(uri.path(), get(AUTH_HEADER), get(FORWARDED_HEADER), body).await
+        } else {
+            node.handle(NodeRequest {
                 method: method.as_str(),
                 path: uri.path(),
                 range: get("range"),
@@ -396,7 +425,8 @@ pub fn router(node: Arc<Node>) -> axum::Router {
                 cat: tessera_tokens::cat::from_request(uri.query(), get(tessera_tokens::cat::HEADER)).into_iter().collect(),
                 traceparent: get(tessera_telemetry::TRACEPARENT),
             })
-            .await;
+            .await
+        };
         let mut resp = axum::response::Response::new(axum::body::Body::from(r.body));
         *resp.status_mut() = axum::http::StatusCode::from_u16(r.status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
         for (k, v) in r.headers {
@@ -406,7 +436,7 @@ pub fn router(node: Arc<Node>) -> axum::Router {
         }
         resp
     }
-    axum::Router::new().fallback(serve).with_state(node)
+    axum::Router::new().fallback(serve).layer(axum::extract::DefaultBodyLimit::max(64 << 20)).with_state(node)
 }
 
 #[cfg(test)]
@@ -504,5 +534,37 @@ mod tests {
         let node = Node::new(shield, ring, Some("new-key".into()));
         assert_eq!(node.handle(req("GET", t1, Some("old-key"))).await.status, 401);
         assert_eq!(node.handle(req("GET", t1, Some("new-key"))).await.status, 200);
+    }
+
+    struct Missing;
+
+    #[async_trait::async_trait]
+    impl Origin for Missing {
+        async fn read(&self, _path: &str, _start: u64, _len: u64, _m: bool) -> Result<(Bytes, u64), FetchError> {
+            Err(FetchError::NotFound)
+        }
+    }
+
+    /// Phase 5: a live worker pushes objects into the cache before storage has them; playlists are replaced in place.
+    #[tokio::test]
+    async fn live_pushes_are_served_from_cache() {
+        let shield = crate::Shield::new(ShieldConfig { slice_size: 1 << 20, ..ShieldConfig::default() }, Arc::new(Missing)).unwrap();
+        let node = Node::new(shield, Arc::new(Ring::single("s1", "http://127.0.0.1:1")), Some("k".into()));
+        let get = |path: &'static str, range: Option<&'static str>| NodeRequest { method: "GET", path, range, auth: Some("k"), forwarded_by: None, prefetch: false, cat: vec![], traceparent: None };
+        let seg = "/t/0193c0de-0000-7000-8000-000000000001/c/root/a/r/cmaf/1080p/seg_00001.m4s";
+        assert_eq!(node.handle(get(seg, None)).await.status, 404);
+        let data: Vec<u8> = (0..(5 << 19)).map(|i| (i % 251) as u8).collect();
+        assert_eq!(node.push(seg, Some("bad"), None, Bytes::from(data.clone())).await.status, 401);
+        assert_eq!(node.push("/elsewhere", Some("k"), None, Bytes::new()).await.status, 400);
+        assert_eq!(node.push(seg, Some("k"), None, Bytes::from(data.clone())).await.status, 204);
+        let r = node.handle(get(seg, None)).await;
+        assert_eq!((r.status, r.body.len()), (200, data.len()));
+        assert_eq!(&r.body[..], &data[..]);
+        let r = node.handle(get(seg, Some("bytes=1048570-1048580"))).await;
+        assert_eq!((r.status, &r.body[..]), (206, &data[1_048_570..=1_048_580]));
+        let pl = "/t/0193c0de-0000-7000-8000-000000000001/c/root/a/r/live/1080p.m3u8";
+        node.push(pl, Some("k"), None, Bytes::from_static(b"#EXTM3U\n1")).await;
+        node.push(pl, Some("k"), None, Bytes::from_static(b"#EXTM3U\n2")).await;
+        assert_eq!(&node.handle(get(pl, None)).await.body[..], b"#EXTM3U\n2");
     }
 }

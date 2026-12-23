@@ -19,7 +19,8 @@ pub async fn complete_metadata(cmd: &ProbeCommand, input: &str, info: &mut Media
 
 /// When the tenant has HDR on and the source is HDR, add the HDR rungs to the revision's spec. Returns the new spec.
 pub async fn plan(conn: &mut PgConnection, tenant: Uuid, revision: Uuid, spec: &Value, info: &MediaInfo) -> Result<Option<Value>, sqlx::Error> {
-    if info.video.as_ref().and_then(|v| v.hdr).is_none() || spec.get("hdr").is_some() {
+    // DRM assets are H.264 only (cbcs subsamples for HEVC are not made yet).
+    if info.video.as_ref().and_then(|v| v.hdr).is_none() || spec.get("hdr").is_some() || crate::drm::wanted(spec) {
         return Ok(None);
     }
     if !tessera_db::features::enabled(conn, tenant, Feature::Hdr).await? {
