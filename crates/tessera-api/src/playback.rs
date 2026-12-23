@@ -41,7 +41,25 @@ pub fn playback_view(state: &AppState, p: &PlaybackIdRow) -> Value {
         "storyboard_url": format!("{base}/{}/storyboard.vtt", p.id),
         "created_at": ts(p.created_at),
         "disabled_at": p.disabled_at.map(ts),
+        "clip_id": p.clip_id,
     })
+}
+
+/// `allowed_origins` must be at most 50 origins like `https://example.com`.
+pub fn origin_errors(origins: &[String]) -> Vec<FieldError> {
+    let mut errs = vec![];
+    for o in origins {
+        let ok = url::Url::parse(o).is_ok_and(|u| {
+            matches!(u.scheme(), "https" | "http") && u.path() == "/" && !o.ends_with('/')
+        });
+        if !ok {
+            errs.push(FieldError::new("allowed_origins", format!("{o:?} is not an origin like https://example.com")));
+        }
+    }
+    if origins.len() > 50 {
+        errs.push(FieldError::new("allowed_origins", "at most 50"));
+    }
+    errs
 }
 
 #[derive(Debug, Deserialize)]
@@ -58,18 +76,7 @@ pub async fn create(
     auth: AuthContext,
     ApiJson(req): ApiJson<CreatePlaybackId>,
 ) -> Result<impl IntoResponse, Problem> {
-    let mut errs = vec![];
-    for o in &req.allowed_origins {
-        let ok = url::Url::parse(o).is_ok_and(|u| {
-            matches!(u.scheme(), "https" | "http") && u.path() == "/" && !o.ends_with('/')
-        });
-        if !ok {
-            errs.push(FieldError::new("allowed_origins", format!("{o:?} is not an origin like https://example.com")));
-        }
-    }
-    if req.allowed_origins.len() > 50 {
-        errs.push(FieldError::new("allowed_origins", "at most 50"));
-    }
+    let errs = origin_errors(&req.allowed_origins);
     if !errs.is_empty() {
         return Err(Problem::invalid("playback_id.invalid", errs));
     }

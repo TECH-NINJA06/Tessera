@@ -62,6 +62,10 @@ pub async fn traced<T>(
 /// Region pinning (spec: "a tenant can restrict workers, shields and D3 to chosen regions; jobs never leave them"): a
 /// worker outside the tenant's allowed regions never works on its media, whatever routed the task here.
 pub async fn in_region(deps: &Deps, job: &AssetJob) -> Result<(), StepError> {
+    in_region_with(deps, job, true).await
+}
+
+async fn in_region_with(deps: &Deps, job: &AssetJob, fail_revision: bool) -> Result<(), StepError> {
     let t = job.tenant_id;
     let mut tx = deps.db.tenant_read_tx(t).await.map_err(retry)?;
     let allowed = tenants::get(&mut tx, t).await.map_err(retry)?.map(|r| r.regions_allowed).unwrap_or_default();
@@ -72,7 +76,15 @@ pub async fn in_region(deps: &Deps, job: &AssetJob) -> Result<(), StepError> {
     }
     tracing::error!(tenant = %t, revision = %job.revision_id, region = here, "job outside the tenant's regions refused");
     let detail = format!("worker region {here:?} is not one of the tenant's allowed regions ({})", allowed.join(", "));
-    Err(fatal(deps, job, "region.not_allowed", detail).await)
+    Err(refuse(deps, job, fail_revision, "region.not_allowed", detail).await)
+}
+
+/// A fatal error; it also fails the revision unless the caller only reads it (the AI index).
+async fn refuse(deps: &Deps, job: &AssetJob, fail_revision: bool, code: &str, detail: String) -> StepError {
+    match fail_revision {
+        true => fatal(deps, job, code, detail).await,
+        false => StepError::Fatal { code: code.into(), detail },
+    }
 }
 
 /// A second copy of everything a revision writes (Tier B: the customer's streaming
@@ -96,6 +108,8 @@ pub struct Loaded {
     /// The asset's connection tier and provider, recorded in commit records.
     pub tier: String,
     pub provider: String,
+    /// Customer-VPC mode: the pool whose workers hold the credentials; `conn` is then a placeholder never used for I/O.
+    pub vpc: Option<Uuid>,
 }
 
 impl Loaded {
@@ -107,7 +121,16 @@ impl Loaded {
 
 /// Load the revision, its asset and its (active) connection, opened.
 pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> {
-    in_region(deps, job).await?;
+    load(deps, job, true).await
+}
+
+/// [`load_job`] for steps that only read a committed revision: a refusal never fails it.
+pub async fn load_committed(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> {
+    load(deps, job, false).await
+}
+
+async fn load(deps: &Deps, job: &AssetJob, fail_revision: bool) -> Result<Loaded, StepError> {
+    in_region_with(deps, job, fail_revision).await?;
     let t = job.tenant_id;
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
     let rev = revisions::get(&mut tx, t, job.revision_id)
@@ -119,7 +142,7 @@ pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> 
         })?;
     let Some(asset) = assets::get(&mut tx, t, job.asset_id).await.map_err(retry)? else {
         drop(tx);
-        return Err(fatal(deps, job, "asset.not_found", "the asset was deleted".into()).await);
+        return Err(refuse(deps, job, fail_revision, "asset.not_found", "the asset was deleted".into()).await);
     };
     let conn_row = connections::get(&mut tx, t, asset.connection_id)
         .await
@@ -127,8 +150,14 @@ pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> 
         .filter(|c| c.state == ConnectionState::Active.as_str());
     let Some(conn_row) = conn_row else {
         drop(tx);
-        return Err(fatal(deps, job, "connection.not_active", "the asset's connection is not active".into()).await);
+        return Err(refuse(deps, job, fail_revision, "connection.not_active", "the asset's connection is not active".into()).await);
     };
+    if conn_row.customer_held() {
+        tx.commit().await.map_err(retry)?;
+        let conn = crate::vpc::placeholder(&conn_row).map_err(retry)?;
+        let (root, tier, provider, vpc) = (conn_row.root, conn_row.tier, conn_row.provider, conn_row.vpc_pool_id);
+        return Ok(Loaded { rev, asset, conn: Arc::new(conn), root, mirror: None, tier, provider, vpc });
+    }
     // Drives and agents stream from the customer's own bucket.
     let store = match tessera_core::model::read_once(&conn_row.provider, &conn_row.tier) {
         true => Some(crate::d3::store(&mut tx, &deps.creds, job.revision_id, &conn_row).await.map_err(retry)?),
@@ -139,11 +168,11 @@ pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> 
     let opened = match opened {
         Ok(c) => Ok((c, ())),
         Err(crate::grants::OpenFailure::Retry(e)) => return Err(StepError::Retryable(e)),
-        Err(crate::grants::OpenFailure::Refused(e)) => return Err(fatal(deps, job, "grant.refused", e).await),
+        Err(crate::grants::OpenFailure::Refused(e)) => return Err(refuse(deps, job, fail_revision, "grant.refused", e).await),
         Err(crate::grants::OpenFailure::Invalid(e)) => Err(e),
     };
     let store = match store {
-        Some(Err(why)) => return Err(fatal(deps, job, "connection.streaming_required", why).await),
+        Some(Err(why)) => return Err(refuse(deps, job, fail_revision, "connection.streaming_required", why).await),
         Some(Ok(s)) => Some(s),
         None => None,
     };
@@ -152,13 +181,13 @@ pub async fn load_job(deps: &Deps, job: &AssetJob) -> Result<Loaded, StepError> 
         // Tier C through the agent: sources come through the agent and every output goes to the streaming bucket
         // first, so delivery never needs the agent;
         (Ok((c, _)), Some(d3)) if c.agent().is_some() => {
-            Ok(Loaded { conn: Arc::new(c.with_output_store(&d3.conn)), root: d3.root, rev, asset, mirror: None, tier, provider })
+            Ok(Loaded { conn: Arc::new(c.with_output_store(&d3.conn)), root: d3.root, rev, asset, mirror: None, tier, provider, vpc: None })
         }
         (Ok((c, _)), store) => {
             let mirror = store.map(|d3| Mirror { prefix: d3.revision_prefix(asset.id, rev.id), conn: d3.conn });
-            Ok(Loaded { rev, asset, conn: Arc::new(c), root: conn_row.root, mirror, tier, provider })
+            Ok(Loaded { rev, asset, conn: Arc::new(c), root: conn_row.root, mirror, tier, provider, vpc: None })
         }
-        (Err(e), _) => Err(fatal(deps, job, "connection.invalid", e).await),
+        (Err(e), _) => Err(refuse(deps, job, fail_revision, "connection.invalid", e).await),
     }
 }
 
@@ -412,80 +441,33 @@ pub async fn probe(
     let job_row = jobs::start(&mut tx, t, rev.id, JobKind::Probe, 0, &deps.worker_id, workflow_id)
         .await
         .map_err(retry)?;
-    let opened = deps.creds.open(&mut tx, rev.id, &conn_row).await;
+    let opened = match conn_row.customer_held() {
+        false => Some(deps.creds.open(&mut tx, rev.id, &conn_row).await),
+        true => None,
+    };
     tx.commit().await.map_err(retry)?;
-    let conn = match opened {
-        Ok(c) => Arc::new(c),
-        Err(crate::grants::OpenFailure::Retry(e)) => return Err(StepError::Retryable(e)),
-        Err(crate::grants::OpenFailure::Refused(e)) => return Err(fatal(deps, job, "grant.refused", e).await),
-        Err(crate::grants::OpenFailure::Invalid(e)) => return Err(fatal(deps, job, "connection.invalid", e).await),
+    let probed = match opened {
+        None => crate::vpc::probe(deps, job, &conn_row, &asset).await,
+        Some(opened) => {
+            let conn = match opened {
+                Ok(c) => Arc::new(c),
+                Err(crate::grants::OpenFailure::Retry(e)) => return Err(StepError::Retryable(e)),
+                Err(crate::grants::OpenFailure::Refused(e)) => return Err(fatal(deps, job, "grant.refused", e).await),
+                Err(crate::grants::OpenFailure::Invalid(e)) => return Err(fatal(deps, job, "connection.invalid", e).await),
+            };
+            probe_media(deps, t, rev.id, &conn, &asset.source_path, workflow_id).await
+        }
     };
-
-    let started = Instant::now();
-    let meta = match conn.stat(&asset.source_path).await {
+    let ProbeMedia { source_version, size, analyzed, origin_bytes, requests, elapsed_ms } = match probed {
         Ok(m) => m,
-        Err(ConnectorError::NotFound(_)) => {
-            return Err(fatal(
-                deps,
-                job,
-                "asset.source_not_found",
-                format!("no object at {:?}", asset.source_path),
-            )
-            .await);
-        }
-        Err(ConnectorError::PermissionDenied(_)) => {
-            return Err(fatal(
-                deps,
-                job,
-                "connection.permission_denied",
-                "the connection's credentials cannot read the source".into(),
-            )
-            .await);
-        }
-        Err(e @ ConnectorError::AgentOffline(_)) => {
-            let paused = crate::d1::classify(e);
-            note_pause(deps, t, job.revision_id, Some(&paused)).await;
-            return Err(paused);
-        }
-        Err(e) => return Err(retry(e)),
+        Err(StepError::Fatal { code, detail }) => return Err(fatal(deps, job, &code, detail).await),
+        Err(e) => return Err(e),
     };
-    let source_version = source_version(&conn, &asset.source_path, &meta).await?;
-    let size = meta.content_length();
-
-    let (analyzed, origin_bytes, requests) = if size == 0 {
-        (
-            Err(Rejection {
-                code: "media.empty".into(),
-                detail: "the source is an empty file".into(),
-            }),
-            0,
-            0,
-        )
-    } else {
-        // Tier B: the one full read happens here, into D1; the probe reads the copy.
-        let (src_conn, src_path) = crate::d1::source(deps, t, rev.id, &conn, &asset.source_path, workflow_id).await?;
-        let proxy = RangeProxy::start(src_conn, &src_path, deps.proxy.clone(), 0)
-            .await
-            .map_err(retry)?;
-        let mut cmd = deps.probe.clone();
-        let mut opts = deps.proxy.ffmpeg_input_options();
-        opts.extend(cmd.input_options);
-        cmd.input_options = opts;
-        let ran = run_ffprobe(&cmd, &proxy.url()).await;
-        let stats = proxy.stats();
-        proxy.shutdown().await;
-        let analyzed = match ran.map_err(retry)? {
-            Ok(json) => analyze(&json),
-            Err(rejection) => Err(rejection),
-        };
-        (analyzed, stats.origin_bytes, stats.requests)
-    };
-
     let detail = json!({
         "source_bytes": size,
         "origin_bytes": origin_bytes,
         "proxy_requests": requests,
-        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "elapsed_ms": elapsed_ms,
     });
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
     let outcome = match &analyzed {
@@ -497,6 +479,7 @@ pub async fn probe(
             revisions::set_source_version(&mut tx, t, rev.id, &source_version)
                 .await
                 .map_err(retry)?;
+            crate::hdr::plan(&mut tx, t, rev.id, &rev.ladder_spec.0, info).await.map_err(retry)?;
             jobs::finish(&mut tx, t, job_row.id, JobState::Succeeded, Some(&detail), None)
                 .await
                 .map_err(retry)?;
@@ -542,6 +525,83 @@ pub async fn probe(
         "probe finished"
     );
     Ok(outcome)
+}
+
+/// What probing the source found; runs where the storage is (a customer-VPC worker, for VPC tenants).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeMedia {
+    pub source_version: Value,
+    pub size: u64,
+    pub analyzed: Result<MediaInfo, Rejection>,
+    pub origin_bytes: u64,
+    pub requests: u64,
+    pub elapsed_ms: u64,
+}
+
+/// The media part of the probe: stat, version token and ffprobe through the range proxy. No D0 writes.
+pub async fn probe_media(
+    deps: &Deps,
+    t: Uuid,
+    revision: Uuid,
+    conn: &Arc<Connection>,
+    source_path: &str,
+    workflow_id: Option<&str>,
+) -> Result<ProbeMedia, StepError> {
+    let started = Instant::now();
+    let meta = match conn.stat(source_path).await {
+        Ok(m) => m,
+        Err(ConnectorError::NotFound(_)) => {
+            return Err(StepError::Fatal { code: "asset.source_not_found".into(), detail: format!("no object at {source_path:?}") });
+        }
+        Err(ConnectorError::PermissionDenied(_)) => {
+            return Err(StepError::Fatal {
+                code: "connection.permission_denied".into(),
+                detail: "the connection's credentials cannot read the source".into(),
+            });
+        }
+        Err(e @ ConnectorError::AgentOffline(_)) => {
+            let paused = crate::d1::classify(e);
+            note_pause(deps, t, revision, Some(&paused)).await;
+            return Err(paused);
+        }
+        Err(e) => return Err(retry(e)),
+    };
+    let source_version = source_version(conn, source_path, &meta).await?;
+    let size = meta.content_length();
+
+    let (analyzed, origin_bytes, requests) = if size == 0 {
+        (
+            Err(Rejection {
+                code: "media.empty".into(),
+                detail: "the source is an empty file".into(),
+            }),
+            0,
+            0,
+        )
+    } else {
+        // Tier B: the one full read happens here, into D1; the probe reads the copy.
+        let (src_conn, src_path) = crate::d1::source(deps, t, revision, conn, source_path, workflow_id).await?;
+        let proxy = RangeProxy::start(src_conn, &src_path, deps.proxy.clone(), 0)
+            .await
+            .map_err(retry)?;
+        let mut cmd = deps.probe.clone();
+        let mut opts = deps.proxy.ffmpeg_input_options();
+        opts.extend(cmd.input_options);
+        cmd.input_options = opts;
+        let ran = run_ffprobe(&cmd, &proxy.url()).await;
+        let mut analyzed = match ran.map_err(retry)? {
+            Ok(json) => analyze(&json),
+            Err(rejection) => Err(rejection),
+        };
+        if let Ok(info) = analyzed.as_mut() {
+            crate::hdr::complete_metadata(&cmd, &proxy.url(), info).await;
+        }
+        let stats = proxy.stats();
+        proxy.shutdown().await;
+        (analyzed, stats.origin_bytes, stats.requests)
+    };
+
+    Ok(ProbeMedia { source_version, size, analyzed, origin_bytes, requests, elapsed_ms: started.elapsed().as_millis() as u64 })
 }
 
 fn accepted(info: &MediaInfo, origin_bytes: u64, size: u64) -> ProbeOutcome {

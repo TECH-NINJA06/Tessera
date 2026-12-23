@@ -198,3 +198,48 @@ pub async fn get_export(
     )
         .into_response())
 }
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryQuery {
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub asset_id: Option<Uuid>,
+}
+
+/// `GET /v1/analytics/delivery?from=&to=&asset_id=`: bytes players got from peers and over HTTP, per CDN (P2P share).
+pub async fn get_delivery(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    ApiQuery(q): ApiQuery<DeliveryQuery>,
+) -> Result<Json<Value>, Problem> {
+    let (from, to) = window(&q.from, &q.to, 7, MAX_WINDOW_DAYS)?;
+    let (source, rows): (&str, Vec<tessera_analytics::Delivery>) = match &state.config.analytics {
+        Some(a) => {
+            let filter = ViewsFilter { asset: q.asset_id, ..ViewsFilter::new(auth.tenant_id, from, to) };
+            ("raw", a.delivery(&filter).await.map_err(analytics_error)?)
+        }
+        None => {
+            let mut tx = state.db.replica_read_tx(auth.tenant_id).await?;
+            let rows = tessera_db::qoe::delivery(&mut tx, auth.tenant_id, q.asset_id, from, to).await?;
+            tx.commit().await?;
+            let rows = rows
+                .into_iter()
+                .map(|r| tessera_analytics::Delivery { cdn: r.cdn, sessions: r.sessions, p2p_bytes: r.p2p_bytes as u64, http_bytes: r.http_bytes as u64, p2p_rejected: r.p2p_rejected as u64 })
+                .collect();
+            ("postgres", rows)
+        }
+    };
+    let share = |p2p: u64, http: u64| if p2p + http == 0 { None } else { Some(p2p as f64 / (p2p + http) as f64) };
+    let (p2p, http) = rows.iter().fold((0, 0), |(p, h), r| (p + r.p2p_bytes, h + r.http_bytes));
+    let by_cdn: Vec<Value> = rows
+        .iter()
+        .map(|r| json!({"cdn": r.cdn, "sessions": r.sessions, "p2p_bytes": r.p2p_bytes, "http_bytes": r.http_bytes, "p2p_share": share(r.p2p_bytes, r.http_bytes), "p2p_rejected": r.p2p_rejected}))
+        .collect();
+    Ok(Json(json!({
+        "from": crate::ts(from), "to": crate::ts(to), "asset_id": q.asset_id, "source": source,
+        "totals": {"sessions": rows.iter().map(|r| r.sessions).sum::<i64>(), "p2p_bytes": p2p, "http_bytes": http, "p2p_share": share(p2p, http),
+                   "p2p_rejected": rows.iter().map(|r| r.p2p_rejected).sum::<u64>()},
+        "by_cdn": by_cdn,
+    })))
+}

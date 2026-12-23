@@ -475,6 +475,7 @@ async fn rebuild_asset(
                 allowed_origins: serde_json::from_value(p["allowed_origins"].clone()).unwrap_or_default(),
                 created_at: from_ms(&p["created_at"]).unwrap_or_else(OffsetDateTime::now_utc),
                 disabled_at: from_ms(&p["disabled_at"]),
+                clip_id: None,
             };
             if tessera_db::recovery::insert_playback_id(&mut tx, tenant, &pid).await? {
                 report.playback_ids += 1;

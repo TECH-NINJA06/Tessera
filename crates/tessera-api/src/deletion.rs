@@ -210,6 +210,10 @@ async fn storage_folders(state: &AppState, tenant: Uuid) -> Result<Value, Proble
             out.push(json!({"connection_id": row.id, "status": "skipped", "detail": format!("{}: Tessera writes no folders there (renditions live in the streaming bucket)", row.provider)}));
             continue;
         }
+        if row.customer_held() {
+            out.push(json!({"connection_id": row.id, "status": "skipped", "detail": "customer-held: Tessera cannot open it; delete the folders from your account"}));
+            continue;
+        }
         let conn = match crate::verify::open_row(&row, &dek, false) {
             Ok((c, _)) => c,
             Err(p) => {

@@ -172,6 +172,40 @@ const MIGRATIONS: &[(u32, &str, &[&str])] = &[(
         ) ENGINE = ReplacingMergeTree(rolled_at)
         ORDER BY (tenant_id, asset_id, day, device, country, cdn)",
     ],
+),
+(
+    2,
+    "p2p delivery bytes",
+    &[
+        "ALTER TABLE beacons ADD COLUMN IF NOT EXISTS p2p_bytes UInt64 DEFAULT 0",
+        "ALTER TABLE beacons ADD COLUMN IF NOT EXISTS cdn_bytes UInt64 DEFAULT 0",
+        "ALTER TABLE beacons ADD COLUMN IF NOT EXISTS p2p_rejected UInt32 DEFAULT 0",
+        // Per session: players send running totals, so max() is exact.
+        r"CREATE TABLE IF NOT EXISTS delivery (
+            tenant_id      UUID,
+            asset_id       UUID,
+            session_id     String,
+            first_seen     SimpleAggregateFunction(min, DateTime64(3, 'UTC')),
+            cdn            SimpleAggregateFunction(max, String),
+            p2p_bytes      SimpleAggregateFunction(max, UInt64),
+            cdn_bytes      SimpleAggregateFunction(max, UInt64),
+            p2p_rejected   SimpleAggregateFunction(max, UInt32),
+            retention_days SimpleAggregateFunction(max, UInt16)
+        ) ENGINE = AggregatingMergeTree
+        PARTITION BY toYYYYMM(first_seen)
+        ORDER BY (tenant_id, asset_id, session_id)
+        TTL toDateTime(first_seen) + toIntervalDay(retention_days)",
+        r"CREATE MATERIALIZED VIEW IF NOT EXISTS delivery_mv TO delivery AS
+        SELECT tenant_id, asset_id, session_id,
+               min(received_at) AS first_seen,
+               max(toString(cdn)) AS cdn,
+               max(p2p_bytes) AS p2p_bytes,
+               max(cdn_bytes) AS cdn_bytes,
+               max(p2p_rejected) AS p2p_rejected,
+               max(retention_days) AS retention_days
+        FROM beacons
+        GROUP BY tenant_id, asset_id, session_id",
+    ],
 )];
 
 /// Create the database and apply pending migrations. Safe to run from several

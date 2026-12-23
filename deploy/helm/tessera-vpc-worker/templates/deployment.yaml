@@ -1,0 +1,92 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-tessera-vpc-worker
+  labels:
+    app.kubernetes.io/name: tessera-vpc-worker
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tessera-vpc-worker
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tessera-vpc-worker
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      terminationGracePeriodSeconds: 600
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--vpc"]
+          env:
+            - name: TESSERA_VPC
+              value: "true"
+            - name: TESSERA_VPC_GATEWAY
+              value: {{ .Values.gateway.address | quote }}
+            - name: TESSERA_VPC_SERVER_NAME
+              value: {{ .Values.gateway.serverName | quote }}
+            - name: TESSERA_VPC_CA_FILE
+              value: /run/tessera/pool/ca.pem
+            - name: TESSERA_VPC_CERT_FILE
+              value: /run/tessera/pool/worker.pem
+            - name: TESSERA_VPC_KEY_FILE
+              value: /run/tessera/pool/worker.key
+            - name: TESSERA_VPC_SLOTS
+              value: {{ .Values.slots | quote }}
+            - name: TESSERA_VPC_AMBIENT_CREDENTIALS
+              value: {{ .Values.credentials.ambient | quote }}
+            - name: TESSERA_VPC_CREDENTIALS_DIR
+              value: /run/tessera/credentials
+            - name: TESSERA_SCRATCH_DIR
+              value: /scratch
+          resources:
+            requests:
+              cpu: {{ .Values.resources.requests.cpu | quote }}
+              memory: {{ .Values.resources.requests.memory }}
+            limits:
+              cpu: {{ .Values.resources.limits.cpu | quote }}
+              memory: {{ .Values.resources.limits.memory }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: pool-cert
+              mountPath: /run/tessera/pool
+              readOnly: true
+            - name: credentials
+              mountPath: /run/tessera/credentials
+              readOnly: true
+            - name: scratch
+              mountPath: /scratch
+      volumes:
+        - name: pool-cert
+          secret:
+            secretName: {{ .Values.poolCertSecret }}
+            defaultMode: 0400
+        - name: credentials
+          secret:
+            secretName: {{ .Values.credentials.secretName | default "tessera-vpc-no-credentials" }}
+            optional: true
+            defaultMode: 0400
+        - name: scratch
+          emptyDir:
+            sizeLimit: {{ .Values.scratch.sizeLimit }}

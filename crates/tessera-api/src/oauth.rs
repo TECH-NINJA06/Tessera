@@ -213,6 +213,8 @@ pub async fn callback(State(state): State<AppState>, Query(q): Query<Callback>) 
         home_region: None,
         // Chosen after the connect flow: PATCH /v1/connections/{id}.
         streaming_connection_id: None,
+        credentials_location: None,
+        vpc_pool_id: None,
         credentials: Credentials {
             refresh_token: Some(refresh),
             client_id: Some(SecretString::new(client_id)),

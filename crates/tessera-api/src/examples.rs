@@ -38,6 +38,11 @@ pub fn examples() -> Vec<Example> {
     let endpoint = json!({"id": UUID, "url": "https://example.com/tessera-webhooks", "event_types": [], "state": "active", "created_at": TS});
     let watch = json!({"id": UUID, "connection_id": UUID, "path": "incoming", "feed": "listing", "recursive": true, "settle_seconds": 10, "state": "active"});
     let list = |item: Value| json!({"data": [item], "next_cursor": null});
+    let clip = json!({"id": UUID, "asset_id": UUID, "revision_id": UUID, "title": "Opening", "start_s": 0.0, "end_s": 4.0, "duration_s": 4.0, "segments": 1,
+        "requested": {"start_s": 1.5, "end_s": 3.0}, "timeline": {"starts_at_s": 0.0, "parent_offset_s": 0.0}, "source": {"kind": "range"}, "state": "ready",
+        "playback_id": "Qm7cV2xN9pL4rT8sK3wZ6bYd", "hls_url": "https://edge.example/Qm7cV2xN9pL4rT8sK3wZ6bYd.m3u8", "dash_url": "https://edge.example/Qm7cV2xN9pL4rT8sK3wZ6bYd.mpd",
+        "playback_ids": [playback.clone()], "created_by": "session", "created_at": TS});
+    let p2p_off = json!({"type": "urn:tessera:problem:feature.not_enabled", "title": "Feature not enabled", "status": 403, "code": "feature.not_enabled", "feature": "p2p"});
     let mut v = vec![
         Example {
             capture: &[("session", "/session/token"), ("api_key", "/api_key/secret")],
@@ -87,7 +92,9 @@ pub fn examples() -> Vec<Example> {
             ..ex("POST", "/v1/assets", &[], Some(json!({"connection_id": "{conn}", "path": "in/intro.mp4", "storage_policy": "lazy", "codecs": ["h264"], "auto_captions": false})), 201, asset.clone())
         },
         ex("GET", "/v1/assets", &[], None, 200, list(asset.clone())),
-        ex("GET", "/v1/assets/{id}", &["asset"], None, 200, json!({"id": UUID, "state": "committed", "rungs_materialized": ["360p", "720p"], "rungs_pending": ["240p", "480p"], "revisions": [], "playback_ids": []})),
+        ex("GET", "/v1/assets/{id}", &["asset"], None, 200, json!({"id": UUID, "state": "committed", "rungs_materialized": ["360p", "720p"], "rungs_pending": ["240p", "480p"], "revisions": [{"id": UUID, "state": "committed", "codecs": ["h264"], "hdr": {"transfer": "pq", "rungs": ["hdr_hevc_360p", "hdr_hevc_720p"], "tone_map": "hable"}, "per_title": {"version": 1, "status": "planned", "dropped": ["1080p"], "tolerance": 1.0,
+                "rungs": {"720p": {"crf_offset": 3.5, "est_kbps": 610, "est_vmaf": 95.1, "default_kbps": 905, "default_vmaf": 95.9}},
+                "analysis": {"windows": 3, "sampled_s": 6.0, "elapsed_s": 4.2, "reference": [1920, 1080]}}}], "playback_ids": []})),
         Example {
             wait: Some(("/v1/assets/{id}", &["asset"], "/rungs_materialized/1", json!("480p"))),
             ..ex("POST", "/v1/assets/{id}/rungs", &["asset"], Some(json!({"rungs": ["480p"]})), 202, json!({"asset_id": UUID, "revision_id": UUID, "job_id": UUID, "state": "queued", "rungs": ["480p"]}))
@@ -101,6 +108,10 @@ pub fn examples() -> Vec<Example> {
             ..ex("POST", "/v1/playback-ids", &[], Some(json!({"asset_id": "{asset}", "policy": "public"})), 201, playback.clone())
         },
         ex("GET", "/v1/playback-ids/{id}", &["pid"], None, 200, playback.clone()),
+        // P2P is a Phase 4 feature: operators enable it, then this answers {playback_id, enabled, epoch, updated_at}.
+        ex("GET", "/v1/playback-ids/{id}/p2p", &["pid"], None, 403, p2p_off.clone()),
+        ex("PUT", "/v1/playback-ids/{id}/p2p", &["pid"], Some(json!({"enabled": true})), 403, p2p_off.clone()),
+        ex("POST", "/v1/playback-ids/{id}/p2p/rotate", &["pid"], None, 403, p2p_off),
         Example {
             capture: &[("sk", "/id")],
             ..ex("POST", "/v1/signing-keys", &[], None, 201, {
@@ -169,6 +180,30 @@ pub fn examples() -> Vec<Example> {
         ex("GET", "/v1/usage", &[], None, 200, json!({"from": TS, "to": TS, "usage": [{"kind": "encode.source_minutes", "quantity": 0.1, "events": 1}],
             "streaming_copies": {"bytes": 0, "objects": 0, "revisions": 0, "evicted_revisions": 0, "idle_days": null}})),
         ex("GET", "/v1/features", &[], None, 200, json!({"data": [{"feature": "vpc_workers", "enabled": false}, {"feature": "ai_index", "enabled": false}]})),
+        // Phase 4: the AI index (the scenario's account has ai_index on). Backfill waits until the asset is indexed.
+        Example {
+            wait: Some(("/v1/assets/{id}", &["asset"], "/ai_index/state", json!("ready"))),
+            ..ex("POST", "/v1/index/backfill", &[], Some(json!({"force": false})), 202, json!({"queued": 1, "asset_ids": [UUID], "force": false}))
+        },
+        ex("GET", "/v1/index", &[], None, 200, list(json!({"asset_id": UUID, "title": "intro.mp4", "duration_s": 6.0, "state": "ready", "revision_id": UUID, "index_version": 1,
+            "segments": 2, "models": {"transcriber": "ggml-base.en@whisper.cpp", "text": "bge-small-en-v1.5@openai-embeddings", "frames": null}, "transcript_source": "asr", "indexed_at": TS}))),
+        ex("POST", "/v1/assets/search", &[], Some(json!({"query": "rocket launch", "limit": 5})), 200, json!({"query": "rocket launch", "expanded_query": null, "mode": "hybrid",
+            "data": [{"asset_id": UUID, "revision_id": UUID, "title": "intro.mp4", "segment": 2, "start_s": 4.0, "end_s": 6.0, "score": 0.71,
+                      "scores": {"semantic": 0.82, "keyword": 0.6, "visual": null}, "snippet": "and the rocket launches from the pad", "matched_terms": ["rocket", "launch"],
+                      "thumbnail": "thumbs/sprite_001.jpg#xywh=160,0,160,90", "clip": {"asset_id": UUID, "revision_id": UUID, "start_s": 4.0, "end_s": 6.0}}],
+            "assets_searched": 1, "segments_searched": 2, "truncated": false, "warnings": [], "took_ms": 3})),
+        ex("GET", "/v1/assets/{id}/transcript", &["asset"], None, 200, json!({"asset_id": UUID, "revision_id": UUID, "index_version": 1, "source": "asr",
+            "models": {"transcriber": "ggml-base.en@whisper.cpp"}, "cues": [{"start_s": 4.2, "end_s": 6.0, "text": "and the rocket launches from the pad"}]})),
+        // Off until an operator enables vpc_workers; then {"data": [{"id", "name", "state", "connected_workers", "certificates"}]}.
+        ex("GET", "/v1/vpc/pools", &[], None, 403, json!({"code": "feature.not_enabled", "title": "Feature not enabled", "status": 403, "feature": "vpc_workers"})),
+        // Phase 4: semantic clips (the scenario's account has semantic_clips on).
+        Example {
+            capture: &[("clip", "/id")],
+            ..ex("POST", "/v1/assets/{id}/clips", &["asset"], Some(json!({"start_s": 1.5, "end_s": 3.0, "padding_s": 0.5, "title": "Opening"})), 201, clip.clone())
+        },
+        ex("GET", "/v1/clips", &[], None, 200, list(clip.clone())),
+        ex("GET", "/v1/clips/{id}", &["clip"], None, 200, clip),
+        ex("DELETE", "/v1/clips/{id}", &["clip"], None, 200, json!({"id": UUID, "asset_id": UUID, "deleted": true})),
         ex("GET", "/v1/settings", &[], None, 200, json!({"tenant_id": UUID, "name": "Example Films", "superseded_grace_days": 7, "streaming_idle_days": null, "regions_allowed": []})),
         ex("PATCH", "/v1/settings", &[], Some(json!({"superseded_grace_days": 14, "streaming_idle_days": 60})), 200, json!({"tenant_id": UUID, "superseded_grace_days": 14, "streaming_idle_days": 60, "regions_allowed": []})),
         // With TESSERA_REGIONS=ap-south=ap-south-1;us-east=us-east-1 this lists both.
@@ -176,6 +211,7 @@ pub fn examples() -> Vec<Example> {
         ex("GET", "/v1/origin-outages", &[], None, 200, json!({"data": [{"id": UUID, "connection_id": UUID, "provider": "s3", "source": "customer_storage", "state": "open",
             "provider_error": {"code": "connection.permission_denied", "message": "PermissionDenied (persistent) at read => S3Error { code: \"AccessDenied\" }"},
             "errors": 42, "started_at": TS, "last_seen_at": TS, "resolved_at": null}], "next_cursor": null})),
+        ex("GET", "/v1/analytics/delivery", &[], None, 200, json!({"from": TS, "to": TS, "source": "postgres", "totals": {"sessions": 0, "p2p_bytes": 0, "http_bytes": 0, "p2p_share": null, "p2p_rejected": 0}, "by_cdn": []})),
         ex("GET", "/v1/analytics/views", &[], None, 200, json!({"from": TS, "to": TS, "source": "postgres", "views": {"sessions": 0, "watch_seconds": 0.0, "rebuffer_seconds": 0.0, "sessions_with_errors": 0}})),
         // The examples run without ClickHouse; with it this streams NDJSON rows such as
         // {"asset_id": "…", "session_id": "…", "started": "2026-12-13 09:00:00.000", "startup_ms": 640, …}.

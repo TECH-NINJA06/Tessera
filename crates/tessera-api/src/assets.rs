@@ -45,6 +45,9 @@ pub struct CreateAsset {
     /// Speech-recognition captions (spec: "Whisper captions, opt-in").
     #[serde(default)]
     pub auto_captions: Option<bool>,
+    /// Phase 4: `false` keeps this asset out of the AI index even when the account has it on.
+    #[serde(default)]
+    pub ai_index: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +100,9 @@ pub(crate) fn ladder_spec_with(rungs: Option<&[String]>, codecs: Option<&[String
                 return Err(FieldError::new("rungs", "must not be empty"));
             }
             for n in list {
+                if tessera_encode::hdr::is_hdr_rung(n) {
+                    return Err(FieldError::new("rungs", format!("{n:?}: HDR rungs are added for HDR sources when the hdr feature is on")));
+                }
                 if ladder::by_name(n).is_none() {
                     return Err(FieldError::new("rungs", format!("unknown rung {n:?}")));
                 }
@@ -133,6 +139,8 @@ fn revision_view(r: &RevisionRow, jobs: Option<&[jobs::JobRow]>) -> Value {
         "rungs_requested": r.ladder_spec.0["rungs"],
         "codecs": r.ladder_spec.0.get("codecs").cloned().unwrap_or_else(|| json!(["h264"])),
         "auto_captions": r.ladder_spec.0["auto_captions"].as_bool().unwrap_or(false),
+        "hdr": r.ladder_spec.0.get("hdr").cloned().unwrap_or(Value::Null),
+        "per_title": r.ladder_spec.0.get("per_title").cloned().unwrap_or(Value::Null),
         "rungs_materialized": r.rungs_materialized,
         "commit_generation": r.commit_generation,
         "error": r.error.as_ref().map(|e| crate::origin::error_view(&e.0)),
@@ -221,6 +229,7 @@ async fn full_view(state: &AppState, tx: &mut Tx, tenant: Uuid, a: &AssetRow) ->
     }
     v["paused"] = out.iter().find(|r| r["id"] == json!(a.current_revision_id)).map(|r| r["paused"].clone()).unwrap_or(Value::Null);
     v["revisions"] = out.into();
+    v["ai_index"] = tessera_db::ai_index::get(tx, tenant, a.id).await?.as_ref().map(crate::ai::library_view).into();
     v["playback_ids"] = tessera_db::playback::list_for_asset(tx, tenant, a.id)
         .await?
         .iter()
@@ -261,10 +270,13 @@ pub async fn create(
             errs.push(FieldError::new("demote_after_days", "applies to lazy and archive assets only"));
         }
     }
-    let spec = ladder_spec_with(req.rungs.as_deref(), req.codecs.as_deref(), req.auto_captions.unwrap_or(false)).unwrap_or_else(|e| {
+    let mut spec = ladder_spec_with(req.rungs.as_deref(), req.codecs.as_deref(), req.auto_captions.unwrap_or(false)).unwrap_or_else(|e| {
         errs.push(e);
         Value::Null
     });
+    if req.ai_index == Some(false) && spec.is_object() {
+        spec["ai_index"] = json!(false);
+    }
     if !errs.is_empty() {
         return Err(Problem::invalid("asset.invalid", errs));
     }
@@ -335,7 +347,7 @@ pub async fn register(
     let allowed = tessera_db::tenants::get(&mut tx, tenant).await?.map(|t| t.regions_allowed).unwrap_or_default();
     let home = state.home_of(&conn);
     if let Err(tessera_workflow::PlaceError::NotAllowed { region, allowed }) =
-        (tessera_workflow::Placement { region: home, allowed, placed_from: None }).check()
+        (tessera_workflow::Placement { region: home, allowed, placed_from: None, vpc_pool: None }).check()
     {
         return Err(crate::regions::not_allowed(&region, &allowed));
     }
@@ -376,7 +388,11 @@ pub async fn register(
             return Err(streaming("the streaming bucket's connection is not active: check its state and verify it again"));
         }
     }
-    let policy = policy.unwrap_or_else(|| StoragePolicy::default_for(tier));
+    // Customer-VPC: rung jobs do not run on VPC workers yet, so every rung is made at ingest.
+    if conn.customer_held() && policy.is_some_and(|p| p != StoragePolicy::Eager) {
+        return Err(invalid("storage_policy", "customer-VPC connections make every rung at ingest: only eager"));
+    }
+    let policy = if conn.customer_held() { StoragePolicy::Eager } else { policy.unwrap_or_else(|| StoragePolicy::default_for(tier)) };
     let (asset_id, revision_id) = (ids::new_id(), ids::new_id());
     let mut asset = assets::insert(
         &mut tx,
@@ -528,7 +544,7 @@ pub async fn add_rungs(
     if req.rungs.is_empty() || req.rungs.len() > 14 {
         return Err(Problem::invalid("rungs.invalid", vec![FieldError::new("rungs", "name 1-14 rungs")]));
     }
-    if let Some(bad) = req.rungs.iter().find(|r| ladder::by_name(r).is_none()) {
+    if let Some(bad) = req.rungs.iter().find(|r| ladder::by_name(r).is_none() || tessera_encode::hdr::is_hdr_rung(r)) {
         return Err(Problem::invalid("rungs.invalid", vec![FieldError::new("rungs", format!("unknown rung {bad:?}"))]));
     }
     let mut tx = state.db.tenant_tx(tenant).await?;
@@ -713,5 +729,6 @@ mod tests {
         let named = ladder_spec_with(Some(&["av1_480p".into()]), None, false).unwrap();
         assert_eq!(named["rungs"], json!(["480p", "av1_480p"]));
         assert!(ladder_spec_with(None, Some(&["hevc".into()]), false).is_err());
+        assert!(ladder_spec(Some(&["hdr_hevc_720p".into()])).is_err(), "HDR rungs come from the probe");
     }
 }

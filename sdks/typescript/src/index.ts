@@ -100,6 +100,15 @@ export class Tessera {
     disable: (id: string) => this.request("DELETE", `/v1/playback-ids/${id}`),
   };
 
+  /** Saved clips (semantic_clips feature): a snapped range of a revision with its own playback ID; no media is written. */
+  clips = {
+    /** `{start_s, end_s}` or `{query}` (the best search hit), plus `padding_s`, `title`, `policy`, `revision_id`. */
+    create: (assetId: string, body: Obj) => this.request("POST", `/v1/assets/${assetId}/clips`, body),
+    list: (params: { asset_id?: string; cursor?: string; limit?: number } = {}) => this.request("GET", `/v1/clips${query(params)}`),
+    get: (id: string) => this.request("GET", `/v1/clips/${id}`),
+    delete: (id: string) => this.request("DELETE", `/v1/clips/${id}`),
+  };
+
   signingKeys = {
     /** The private key is returned once; keep it on your server. */
     create: () => this.request("POST", "/v1/signing-keys"),

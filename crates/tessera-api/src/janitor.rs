@@ -311,7 +311,15 @@ pub async fn flush_usage(state: &AppState) -> Result<(), Problem> {
 
 /// Background loop: flush usage every 10 s, retention every `retention_every`.
 pub async fn background(state: AppState, retention_every: Duration) {
-    tokio::join!(retention_loop(&state, retention_every), writeback_loop(&state));
+    tokio::join!(retention_loop(&state, retention_every), writeback_loop(&state), index_loop(&state));
+}
+
+/// AI index jobs due for a retry or a backfill (all-in-one nodes; elsewhere `tessera-indexer` runs them).
+async fn index_loop(state: &AppState) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        crate::ai::run_due(state).await;
+    }
 }
 
 /// Tier C write-backs that are queued or wait for their agent: a loop of its own,

@@ -28,6 +28,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Run the HTTP API.
     Serve {
@@ -65,6 +66,16 @@ enum Cmd {
         /// Public base URL of the edge, for URLs in API responses.
         #[arg(long, env = "TESSERA_EDGE_URL")]
         edge_url: Option<String>,
+        /// Customer-VPC gateway (mTLS gRPC job channel workers dial out to); `none` to disable.
+        #[arg(long, env = "TESSERA_VPC_LISTEN", default_value = "none")]
+        vpc_listen: String,
+        /// The gateway's certificate, key and the VPC CA (`admin vpc gateway-cert` writes them).
+        #[arg(long, env = "TESSERA_VPC_TLS_CERT")]
+        vpc_tls_cert: Option<PathBuf>,
+        #[arg(long, env = "TESSERA_VPC_TLS_KEY")]
+        vpc_tls_key: Option<PathBuf>,
+        #[arg(long, env = "TESSERA_VPC_CLIENT_CA")]
+        vpc_client_ca: Option<PathBuf>,
     },
     #[command(subcommand)]
     Admin(AdminCmd),
@@ -174,6 +185,9 @@ enum AdminCmd {
         #[arg(long)]
         off: bool,
     },
+    /// Customer-VPC worker pools: the gateway certificate, pool certificates, rotation, revocation.
+    #[command(subcommand)]
+    Vpc(VpcCmd),
     /// Create a tenant and its first API key.
     CreateTenant {
         #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
@@ -188,6 +202,105 @@ enum AdminCmd {
         #[arg(long)]
         save: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum VpcCmd {
+    /// Issue the gateway's server certificate (creating the VPC CA on first use); writes ca.pem, gateway.pem, gateway.key.
+    GatewayCert {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
+        owner_url: String,
+        /// DNS names or addresses workers dial (repeatable).
+        #[arg(long = "name", required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Register a tenant's pool and issue its first certificate; writes ca.pem, worker.pem, worker.key.
+    CreatePool {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
+        owner_url: String,
+        #[arg(long)]
+        tenant: uuid::Uuid,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long, default_value_t = 90)]
+        days: i64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Issue a pool a new certificate next to its current ones; `--revoke-others` once workers use it.
+    RotateCert {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
+        owner_url: String,
+        #[arg(long)]
+        pool: uuid::Uuid,
+        #[arg(long)]
+        revoke_others: bool,
+        #[arg(long, default_value_t = 90)]
+        days: i64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Revoke a pool: its workers' streams close and every certificate of it is refused.
+    RevokePool {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
+        owner_url: String,
+        #[arg(long)]
+        pool: uuid::Uuid,
+    },
+    /// Revoke one pool certificate.
+    RevokeCert {
+        #[arg(long, env = "TESSERA_OWNER_DATABASE_URL", default_value = DEV_OWNER_URL)]
+        owner_url: String,
+        #[arg(long)]
+        cert: uuid::Uuid,
+    },
+}
+
+/// Write a pool's or the gateway's PEM files into `out`.
+fn write_pems(out: &std::path::Path, ca: &str, name: &str, cert: &tessera_vpc::pki::Issued) -> anyhow::Result<()> {
+    std::fs::create_dir_all(out)?;
+    std::fs::write(out.join("ca.pem"), ca)?;
+    std::fs::write(out.join(format!("{name}.pem")), &cert.cert_pem)?;
+    std::fs::write(out.join(format!("{name}.key")), cert.key_pem.as_bytes())?;
+    Ok(())
+}
+
+async fn run_vpc_admin(cmd: VpcCmd) -> anyhow::Result<()> {
+    match cmd {
+        VpcCmd::GatewayCert { owner_url, names, out } => {
+            let (keys, pool) = (key_wrapper()?, owner_pool(&owner_url).await?);
+            let (ca, cert) = tessera_api::vpc::issue_gateway_cert(&pool, &keys, names).await?;
+            write_pems(&out, &ca, "gateway", &cert)?;
+            println!("gateway certificate {} written to {} (until {})", cert.serial, out.display(), cert.not_after);
+        }
+        VpcCmd::CreatePool { owner_url, tenant, name, region, days, out } => {
+            let (keys, pool) = (key_wrapper()?, owner_pool(&owner_url).await?);
+            let p = tessera_api::vpc::create_pool(&pool, &keys, tenant, &name, region.as_deref(), time::Duration::days(days)).await?;
+            write_pems(&out, &p.ca_pem, "worker", &p.cert)?;
+            println!("VPC pool {} created; certificate {} written to {} (key shown nowhere else)", p.pool.id, p.cert.serial, out.display());
+        }
+        VpcCmd::RotateCert { owner_url, pool: id, revoke_others, days, out } => {
+            let (keys, pool) = (key_wrapper()?, owner_pool(&owner_url).await?);
+            let p = tessera_api::vpc::rotate_cert(&pool, &keys, id, revoke_others, time::Duration::days(days)).await?;
+            write_pems(&out, &p.ca_pem, "worker", &p.cert)?;
+            println!("pool {id}: certificate {} written to {}{}", p.cert.serial, out.display(), if revoke_others { "; older ones revoked" } else { "" });
+        }
+        VpcCmd::RevokePool { owner_url, pool: id } => {
+            let mut c = owner_pool(&owner_url).await?.acquire().await?;
+            let done = tessera_db::vpc::revoke_pool(&mut c, id).await?;
+            println!("VPC pool {id}: {}", if done { "revoked" } else { "not found or already revoked" });
+        }
+        VpcCmd::RevokeCert { owner_url, cert } => {
+            let mut c = owner_pool(&owner_url).await?.acquire().await?;
+            let done = tessera_db::vpc::revoke_cert(&mut c, cert).await?;
+            println!("VPC certificate {cert}: {}", if done { "revoked" } else { "not found or already revoked" });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Subcommand)]
@@ -292,6 +405,10 @@ fn load_secrets_file() -> anyhow::Result<()> {
         "TESSERA_METRICS_KEY",
         "TESSERA_OPS_KEY",
         "TESSERA_NODE_ID",
+        // Phase 4: the AI index's local models.
+        "TESSERA_AI_WHISPER_URL", "TESSERA_AI_WHISPER_MODEL", "TESSERA_ASR_CMD", "TESSERA_ASR_MODEL", "TESSERA_AI_EMBED_URL", "TESSERA_AI_EMBED_MODEL",
+        "TESSERA_AI_EMBED_QUERY_PREFIX", "TESSERA_AI_CLIP_URL", "TESSERA_AI_CLIP_MODEL", "TESSERA_AI_LLM_URL", "TESSERA_AI_LLM_MODEL",
+        "TESSERA_AI_FRAME_INTERVAL_S", "TESSERA_AI_CACHE_MB",
     ] {
         if std::env::var_os(key).is_none()
             && let Some(v) = secrets.get(key)
@@ -400,6 +517,10 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             chunk_parallelism,
             edge_listen,
             edge_url,
+            vpc_listen,
+            vpc_tls_cert,
+            vpc_tls_key,
+            vpc_client_ca,
         } => {
             let keys = key_wrapper()?;
             let mut db = Db::connect(&database_url, max_db_connections)
@@ -466,6 +587,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 // status page incidents with TESSERA_OPS_KEY.
                 metrics_key: std::env::var("TESSERA_METRICS_KEY").ok().filter(|k| !k.is_empty()).map(tessera_core::SecretString::new),
                 ops_key: std::env::var("TESSERA_OPS_KEY").ok().filter(|k| !k.is_empty()).map(tessera_core::SecretString::new),
+                p2p: tessera_api::p2p::P2pConfig::from_env(),
                 ..Default::default()
             };
             if dev {
@@ -477,6 +599,46 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 chunk_parallelism,
                 ..Default::default()
             };
+            if vpc_listen != "none" {
+                let read = |p: Option<PathBuf>, k: &str| -> anyhow::Result<String> {
+                    let p = p.with_context(|| format!("{k} is required with TESSERA_VPC_LISTEN"))?;
+                    std::fs::read_to_string(&p).with_context(|| format!("{k} {}", p.display()))
+                };
+                let tls = tessera_vpc::tls::server_config(
+                    &read(vpc_tls_cert, "TESSERA_VPC_TLS_CERT")?,
+                    &read(vpc_tls_key, "TESSERA_VPC_TLS_KEY")?,
+                    &read(vpc_client_ca, "TESSERA_VPC_CLIENT_CA")?,
+                )?;
+                let listener = tokio::net::TcpListener::bind(vpc_listen.parse::<SocketAddr>()?).await?;
+                tracing::info!(addr = %vpc_listen, "customer-VPC gateway listening (mTLS)");
+                let gateway = tessera_vpc::Gateway::new(db.clone());
+                tokio::spawn(async move {
+                    if let Err(e) = gateway.serve(listener, tls).await {
+                        tracing::error!(error = %e, "VPC gateway stopped");
+                    }
+                });
+                // Temporal: this process runs the steps of VPC tenants' workflows (their media goes to the stream).
+                #[cfg(feature = "temporal")]
+                if engine == "temporal" {
+                    let deps = std::sync::Arc::new(Deps {
+                        db: db.clone(),
+                        creds: keys.clone().into(),
+                        probe: ProbeCommand { ffprobe: ffprobe.clone(), ..Default::default() },
+                        proxy: ProxyConfig::default(),
+                        worker_id: format!("api-vpc-{}", std::process::id()),
+                        media: media.clone(),
+                        region: None,
+                    });
+                    let (url, queue) = (temporal_url.parse()?, tessera_workflow::vpc::vpc_queue(&task_queue));
+                    // The Temporal worker's future is not Send: it gets its own thread and runtime.
+                    std::thread::spawn(move || {
+                        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
+                        if let Err(e) = rt.block_on(tessera_workflow::temporal::run_worker(deps, url, "default", &queue)) {
+                            tracing::error!(error = %e, "VPC task-queue worker stopped");
+                        }
+                    });
+                }
+            }
             let orchestrator =
                 orchestrator(&engine, &temporal_url, &task_queue, &ffprobe, media, &db, &keys, config.regions.local.clone()).await?;
             if let Some(o) = &orchestrator {
@@ -666,6 +828,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             tessera_db::features::set(&mut c, tenant, f, !off).await?;
             println!("{} {} for tenant {tenant}", f.as_str(), if off { "off" } else { "on" });
         }
+        Cmd::Admin(AdminCmd::Vpc(cmd)) => run_vpc_admin(cmd).await?,
         Cmd::Admin(AdminCmd::CreateTenant {
             owner_url,
             name,

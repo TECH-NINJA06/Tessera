@@ -4,6 +4,10 @@
 const HLS_JS = "https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js";
 const SHAKA_JS = "https://cdn.jsdelivr.net/npm/shaka-player@4/dist/shaka-player.compiled.js";
 const BEACON_EVERY_MS = 10_000;
+// p2p-media-loader 5.1.0, hls.js integration (IIFE build with its core), pinned by SRI.
+const P2P_HLSJS = "https://cdn.jsdelivr.net/npm/p2p-media-loader-hlsjs@5.1.0/dist/p2p-media-loader-hlsjs.iife.min.js";
+const P2P_HLSJS_SRI = "sha384-FCmsn4dtrXY+iO7mSyq6DAhDTUPyBNo7WfAxdpZZWlsZ59gcTqvirpiNi9SotX4m";
+const P2P_RESTART_MS = 60_000;
 /** hls.js segment retries when another CDN can take over (its default is 6, backing off to 8 s). */
 const STEERED_FRAG_POLICY = {
   default: {
@@ -32,6 +36,15 @@ export class QoeTracker {
     this.droppedFrames = 0;
     this.error = null;
     this.cdn = null;
+    this.p2pBytes = 0;
+    this.cdnBytes = 0;
+    this.p2pRejected = 0;
+  }
+  /** Bytes of media that arrived from `source` ("p2p" or "http"). */
+  delivered(bytes, source) {
+    if (!(bytes > 0)) return;
+    if (source === "p2p") this.p2pBytes += bytes;
+    else this.cdnBytes += bytes;
   }
   /** The viewer pressed play (or autoplay began). */
   requested() {
@@ -102,6 +115,7 @@ export class QoeTracker {
     if (this.rung !== null) b.rung = this.rung;
     if (this.cdn !== null) b.cdn = String(this.cdn).slice(0, 64);
     if (event === "error" && this.error) b.error = this.error;
+    if (this.p2pBytes || this.cdnBytes || this.p2pRejected) Object.assign(b, { p2p_bytes: this.p2pBytes, cdn_bytes: this.cdnBytes, p2p_rejected: this.p2pRejected });
     return b;
   }
 }
@@ -114,7 +128,7 @@ export function codecFamily(codecs) {
   return "h264";
 }
 
-/** The variants of an HLS master playlist: `{uri, bandwidth, codecs, width, height}`. */
+/** The variants of an HLS master playlist: `{uri, bandwidth, codecs, width, height, range}`. */
 export function parseMasterVariants(text) {
   const out = [];
   const lines = String(text).split(/\r?\n/);
@@ -123,7 +137,7 @@ export function parseMasterVariants(text) {
     const attrs = {};
     for (const m of lines[i].slice(18).matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)) attrs[m[1]] = m[2].replace(/^"|"$/g, "");
     const [w, h] = (attrs.RESOLUTION || "0x0").split("x").map(Number);
-    out.push({ uri: (lines[i + 1] || "").trim(), bandwidth: Number(attrs.BANDWIDTH || 0), codecs: attrs.CODECS || "", width: w, height: h });
+    out.push({ uri: (lines[i + 1] || "").trim(), bandwidth: Number(attrs.BANDWIDTH || 0), codecs: attrs.CODECS || "", width: w, height: h, range: attrs["VIDEO-RANGE"] || "SDR" });
   }
   return out;
 }
@@ -152,11 +166,26 @@ export function cdnOf(url, edge, locations = []) {
   return u.origin === new URL(edge).origin ? "edge" : u.hostname;
 }
 
-/** Which levels (indices, highest first) to drop so one codec `family` remains;
- * none if that would drop them all. */
-export function levelsToDrop(codecs, family) {
-  const drop = codecs.map((c, i) => (codecFamily(c) === family ? -1 : i)).filter((i) => i >= 0);
+/** Which levels (indices, highest first) to drop so one codec `family` (and, given `ranges`, one video `range`)
+ * remains; none if that would drop them all. */
+export function levelsToDrop(codecs, family, ranges = [], range = null) {
+  const keep = (c, i) => codecFamily(c) === family && (!range || (ranges[i] || "SDR") === range);
+  const drop = codecs.map((c, i) => (keep(c, i) ? -1 : i)).filter((i) => i >= 0);
   return family && drop.length < codecs.length ? drop.reverse() : [];
+}
+
+/** Whether an HLS VIDEO-RANGE (or DASH transfer) is HDR: PQ or HLG. */
+export function isHdrRange(range) {
+  return range === "PQ" || range === "HLG";
+}
+
+/** Whether the display shows HDR: `(dynamic-range: high)` (Safari, Chrome, Edge); false where unknown. */
+export function hdrDisplay(win = globalThis) {
+  try {
+    return Boolean(win.matchMedia?.("(dynamic-range: high)")?.matches);
+  } catch {
+    return false;
+  }
 }
 
 /** The video `codecs` of a variant (`av01.0.04M.08,mp4a.40.2` -> `av01.0.04M.08`). */
@@ -165,18 +194,22 @@ function videoCodecs(codecs) {
 }
 
 /**
- * Pick the session's codec family and its variants. `isTypeSupported` is
+ * Pick the session's codec family, video range and variants. `isTypeSupported` is
  * `MediaSource.isTypeSupported` (or a stand-in); `avoid` lists families this
- * session has given up on (EC-M09). AV1 wins when supported: same quality, fewer bits.
+ * session has given up on (EC-M09); `hdr` says the display shows HDR. HDR wins on an HDR display, SDR everywhere
+ * else; within a range AV1 wins when supported: same quality, fewer bits.
  */
-export function selectVariants(variants, isTypeSupported, avoid = []) {
+export function selectVariants(variants, isTypeSupported, avoid = [], hdr = false) {
   const ok = (v) => videoCodecs(v.codecs).every((c) => isTypeSupported(`video/mp4; codecs="${c}"`));
   const usable = variants.filter((v) => ok(v) && !avoid.includes(codecFamily(v.codecs)));
-  for (const family of ["av1", "hevc", "h264"]) {
-    const picked = usable.filter((v) => codecFamily(v.codecs) === family);
-    if (picked.length) return { family, variants: picked };
+  const ranges = hdr ? ["PQ", "HLG", "SDR"] : ["SDR"];
+  for (const range of ranges) {
+    for (const family of ["av1", "hevc", "h264"]) {
+      const picked = usable.filter((v) => codecFamily(v.codecs) === family && (v.range || "SDR") === range);
+      if (picked.length) return { family, range, variants: picked };
+    }
   }
-  return { family: null, variants: [] };
+  return { family: null, range: null, variants: [] };
 }
 
 /**
@@ -200,6 +233,103 @@ export class DecodeHealth {
   }
 }
 
+/** The page's P2P consent: a `p2pConsent` callback (sync or async) wins over the `p2p-consent` attribute; default off. */
+export async function consentGiven(attr, callback) {
+  if (typeof callback === "function") {
+    try {
+      return (await callback()) === true;
+    } catch {
+      return false;
+    }
+  }
+  return attr !== null && attr !== undefined && !["false", "denied", "off", "no", "0"].includes(String(attr).toLowerCase());
+}
+
+/** `{rung, path, offset}` of a segment URL: its path from `cmaf/`, as the edge's hash lists name it. */
+export function segmentRef(url, byteRange) {
+  let path;
+  try {
+    path = decodeURIComponent(new URL(url, "https://edge.invalid").pathname);
+  } catch {
+    return null;
+  }
+  const i = path.indexOf("/cmaf/");
+  if (i < 0) return null;
+  const rel = path.slice(i + 1);
+  return { rung: rel.split("/")[1], path: rel, offset: byteRange ? byteRange.start : 0 };
+}
+
+/** The rung of an HLS media playlist URL (`…/hls/720p/media.m3u8`): the P2P stream id. */
+export function rungOfPlaylist(url) {
+  try {
+    const m = new URL(url, "https://edge.invalid").pathname.match(/\/hls\/([^/]+)\/media\.m3u8$/);
+    return m ? decodeURIComponent(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function sha256Hex(data) {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  return Array.from(d, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** Checks peer-delivered segments against the edge's per-rung hash lists; only exact matches pass. */
+export class SegmentVerifier {
+  constructor(load, digest = sha256Hex) {
+    this.load = load;
+    this.digest = digest;
+    this.lists = new Map();
+    this.verified = 0;
+    this.rejected = 0;
+  }
+  list(rung) {
+    if (!this.lists.has(rung)) {
+      const p = Promise.resolve()
+        .then(() => this.load(rung))
+        .then((l) => new Map([l.init, ...(l.segments || [])].filter(Boolean).map((e) => [`${e.path}@${e.offset ?? 0}`, e])));
+      p.catch(() => this.lists.delete(rung));
+      this.lists.set(rung, p);
+    }
+    return this.lists.get(rung);
+  }
+  /** True only if the bytes are exactly the listed segment's (size and SHA-256); unlisted segments fail. */
+  async verify(url, byteRange, data) {
+    let ok = false;
+    try {
+      const ref = segmentRef(url, byteRange);
+      const e = ref && (await this.list(ref.rung)).get(`${ref.path}@${ref.offset}`);
+      ok = !!e && e.size === data.byteLength && (await this.digest(data)) === e.sha256;
+    } catch {
+      ok = false;
+    }
+    if (ok) this.verified += 1;
+    else this.rejected += 1;
+    return ok;
+  }
+}
+
+/** p2p-media-loader core settings from the edge's P2P config: its trackers, ICE servers, swarm and hash checks. */
+export function p2pCoreConfig(cfg, verifier, onReject = () => {}) {
+  return {
+    announceTrackers: cfg.trackers || [],
+    rtcConfig: { iceServers: cfg.ice_servers || [] },
+    swarmId: cfg.swarm_id,
+    streamIdBuilder: ({ runtimeId, defaultStreamId }) => rungOfPlaylist(runtimeId) ?? defaultStreamId,
+    validateP2PSegment: async (url, byteRange, data) => {
+      const ok = await verifier.verify(url, byteRange, data);
+      if (!ok) onReject(url);
+      return ok;
+    },
+  };
+}
+
+/** The URL of a rung's hash list in the edge's P2P config (`null`: not offered). */
+export function hashesUrl(cfg, rung, edge) {
+  const s = (cfg.streams || []).find((x) => x.rung === rung);
+  return s ? new URL(s.hashes, edge).href : null;
+}
+
 function newSessionId() {
   const a = new Uint8Array(12);
   crypto.getRandomValues(a);
@@ -207,11 +337,15 @@ function newSessionId() {
 }
 
 const scripts = new Map();
-function loadScript(src) {
+function loadScript(src, integrity) {
   if (!scripts.has(src)) {
     scripts.set(src, new Promise((ok, fail) => {
       const s = document.createElement("script");
       s.src = src;
+      if (integrity) {
+        s.integrity = integrity;
+        s.crossOrigin = "anonymous";
+      }
       s.async = true;
       s.onload = ok;
       s.onerror = () => fail(new Error(`could not load ${src}`));
@@ -221,11 +355,31 @@ function loadScript(src) {
   return scripts.get(src);
 }
 
+/**
+ * Clips play from 0: a saved clip's playback ID serves virtual manifests whose timeline starts at the clip's first
+ * segment. `clip-offset` (the API's `timeline.parent_offset_s`) maps clip time back to the parent's.
+ */
+export function parentTime(clipOffset, t) {
+  const off = Number(clipOffset);
+  return Number.isFinite(off) && off > 0 ? t + off : t;
+}
+
 const Base = typeof HTMLElement === "undefined" ? class {} : HTMLElement;
+
+/** The VIDEO-RANGE of an hls.js level (`SDR` when the playlist does not say). */
+function levelRange(l) {
+  return l.videoRange || l.attrs?.["VIDEO-RANGE"] || "SDR";
+}
+
+/** The rung name Tessera gives a height in a codec family and range (QoE beacons). */
+export function rungLabel(family, range, height) {
+  if (isHdrRange(range)) return `hdr_${family}_${height}p`;
+  return `${family === "av1" ? "av1_" : ""}${height}p`;
+}
 
 export class TesseraPlayer extends Base {
   static get observedAttributes() {
-    return ["playback-id", "token", "edge", "format"];
+    return ["playback-id", "token", "edge", "format", "p2p-consent"];
   }
 
   connectedCallback() {
@@ -252,7 +406,8 @@ export class TesseraPlayer extends Base {
   }
 
   attributeChangedCallback(name, old, value) {
-    if (this.video && old !== null && old !== value && name !== "token") this.load().catch((e) => this.fail(e));
+    const p2p = name === "p2p-consent" && old !== value;
+    if (this.video && (p2p || (old !== null && old !== value && name !== "token"))) this.load(this.video.currentTime).catch((e) => this.fail(e));
   }
 
   get edge() {
@@ -260,6 +415,10 @@ export class TesseraPlayer extends Base {
   }
   get playbackId() {
     return this.getAttribute("playback-id");
+  }
+  /** The position in the parent asset (equals `currentTime` unless this is a clip with `clip-offset`). */
+  get parentTime() {
+    return parentTime(this.getAttribute("clip-offset"), this.video?.currentTime ?? 0);
   }
   get format() {
     return this.getAttribute("format") === "dash" ? "dash" : "hls";
@@ -286,12 +445,17 @@ export class TesseraPlayer extends Base {
       await player.attach(v);
       // Shaka drops variants the browser cannot decode and keeps one codec family;
       // the preference picks AV1 first unless this session fell back from it.
+      // HDR adaptation sets carry an EssentialProperty for the transfer; Shaka keeps them only for HDR screens.
+      const hdr = hdrDisplay();
       const preferred = this.avoid.includes("av1") ? ["avc1"] : ["av01", "avc1"];
-      player.configure({ cmcd: { enabled: true, ...cmcd }, preferredVideoCodecs: preferred });
+      if (hdr) preferred.splice(-1, 0, "hvc1");
+      this.range = hdr ? null : "SDR";
+      player.configure({ cmcd: { enabled: true, ...cmcd }, preferredVideoCodecs: preferred, preferredVideoHdrLevel: hdr ? "AUTO" : "SDR" });
       player.addEventListener("adaptation", () => {
         const t = player.getVariantTracks().find((x) => x.active);
         if (t) {
           this.family = codecFamily(t.videoCodec);
+          this.range = t.hdr || "SDR";
           this.track(this.qoe.switched(t.bandwidth, this.rungName(t.height)));
         }
       });
@@ -316,7 +480,13 @@ export class TesseraPlayer extends Base {
     } else {
       await loadScript(HLS_JS);
       const Hls = window.Hls;
-      const hls = new Hls({ cmcd, startPosition: position || -1 });
+      const p2p = await this.p2pSetup().catch(() => null);
+      // hls.js reads VIDEO-RANGE too: HDR levels only for HDR screens.
+      const videoPreference = hdrDisplay() ? { preferHDR: true } : { allowedVideoRanges: ["SDR"] };
+      const config = { cmcd, startPosition: position || -1, videoPreference };
+      const HlsClass = p2p ? window.p2pml.hlsjs.HlsJsP2PEngine.injectMixin(Hls) : Hls;
+      if (p2p) config.p2p = { core: p2p.core, onHlsJsCreated: (h) => this.wireP2p(h.p2pEngine) };
+      const hls = new HlsClass(config);
       hls.on(Hls.Events.MANIFEST_LOADED, (_, d) => {
         if (d.contentSteering) hls.config.fragLoadPolicy = STEERED_FRAG_POLICY;
       });
@@ -326,15 +496,21 @@ export class TesseraPlayer extends Base {
       const keepFamily = () => {
         if (filtering) return;
         filtering = true;
-        for (const i of levelsToDrop(hls.levels.map((l) => l.videoCodec), this.family)) hls.removeLevel(i);
+        const ranges = hls.levels.map(levelRange);
+        for (const i of levelsToDrop(hls.levels.map((l) => l.videoCodec), this.family, ranges, this.range)) hls.removeLevel(i);
         filtering = false;
       };
       hls.on(Hls.Events.LEVELS_UPDATED, () => keepFamily());
-      hls.on(Hls.Events.FRAG_LOADED, (_, d) => this.track(this.qoe.served(cdnOf(d.frag.url, this.edge))));
+      hls.on(Hls.Events.FRAG_LOADED, (_, d) => {
+        this.track(this.qoe.served(cdnOf(d.frag.url, this.edge)));
+        // With P2P on, onChunkDownloaded counts both sources.
+        if (!p2p) this.qoe.delivered(d.payload?.byteLength ?? d.frag.stats?.loaded ?? 0, "http");
+      });
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        const levels = hls.levels.map((l) => ({ codecs: [l.videoCodec, l.audioCodec].filter(Boolean).join(","), bandwidth: l.bitrate }));
-        const { family } = selectVariants(levels, (t) => window.MediaSource.isTypeSupported(t), this.avoid);
+        const levels = hls.levels.map((l) => ({ codecs: [l.videoCodec, l.audioCodec].filter(Boolean).join(","), bandwidth: l.bitrate, range: levelRange(l) }));
+        const { family, range } = selectVariants(levels, (t) => window.MediaSource.isTypeSupported(t), this.avoid, hdrDisplay());
         this.family = family;
+        this.range = range;
         keepFamily();
       });
       hls.on(Hls.Events.LEVEL_SWITCHED, (_, d) => {
@@ -350,9 +526,40 @@ export class TesseraPlayer extends Base {
     }
   }
 
-  /** A rung label for QoE: `720p`, or `av1_720p` on the AV1 ladder. */
+  /** The edge's P2P config if the page consents, WebRTC exists and the edge says P2P is on; else null. */
+  async p2pSetup() {
+    if (typeof RTCPeerConnection === "undefined" || !(await consentGiven(this.getAttribute("p2p-consent"), this.p2pConsent))) return null;
+    const token = this.getAttribute("token");
+    const r = await fetch(`${this.edge}/${this.playbackId}/p2p${token ? `?token=${encodeURIComponent(token)}` : ""}`);
+    const cfg = r.ok ? await r.json() : null;
+    if (!cfg?.enabled || !cfg.trackers?.length) return null;
+    await loadScript(P2P_HLSJS, P2P_HLSJS_SRI);
+    const verifier = new SegmentVerifier(async (rung) => {
+      const url = hashesUrl(cfg, rung, this.edge);
+      if (!url) throw new Error(`no hash list for ${rung}`);
+      const h = await fetch(url);
+      if (!h.ok) throw new Error(`hash list: HTTP ${h.status}`);
+      return h.json();
+    });
+    this.verifier = verifier;
+    return { cfg, core: p2pCoreConfig(cfg, verifier, () => (this.qoe.p2pRejected += 1)) };
+  }
+
+  /** Byte counts by source; a revoked epoch or token restarts P2P with a fresh config (at most once a minute). */
+  wireP2p(engine) {
+    engine.addEventListener("onChunkDownloaded", (bytes, source) => this.qoe.delivered(bytes, source));
+    engine.addEventListener("onTrackerError", (d) => {
+      const m = String(d?.error?.message || "");
+      if (!/epoch revoked|token/.test(m) || Date.now() - (this.p2pRestarted || 0) < P2P_RESTART_MS) return;
+      this.p2pRestarted = Date.now();
+      const playing = !this.video.paused;
+      this.load(this.video.currentTime).then(() => playing && this.video.play().catch(() => {}), (e) => this.fail(e));
+    });
+  }
+
+  /** A rung label for QoE: `720p`, `av1_720p` on the AV1 ladder, `hdr_hevc_720p` on an HDR one. */
   rungName(height) {
-    return `${this.family === "av1" ? "av1_" : ""}${height}p`;
+    return rungLabel(this.family, this.range, height);
   }
 
   /** EC-M09: AV1 decodes poorly here; finish the session on H.264. */

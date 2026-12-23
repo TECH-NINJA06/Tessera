@@ -1,0 +1,91 @@
+// The job channel between a customer-VPC worker and Tessera. The worker dials out; Tessera never connects in.
+syntax = "proto3";
+package tessera.vpc.v1;
+
+service JobChannel {
+  // One long-lived stream per worker, opened over mutual TLS with the pool's certificate.
+  rpc Open(stream WorkerMessage) returns (stream ControlMessage);
+}
+
+message WorkerMessage {
+  oneof msg {
+    Hello hello = 1;
+    Progress progress = 2;
+    JobResult result = 3;
+    Usage usage = 4;
+    Heartbeat heartbeat = 5;
+  }
+}
+
+message ControlMessage {
+  oneof msg {
+    Welcome welcome = 1;
+    Job job = 2;
+    Cancel cancel = 3;
+  }
+}
+
+message Hello {
+  string worker_name = 1;
+  string version = 2;
+  // Connections whose credentials this worker holds locally.
+  repeated string connections = 3;
+  uint32 slots = 4;
+}
+
+message Welcome {
+  string pool_id = 1;
+  string tenant_id = 2;
+  string session_id = 3;
+}
+
+message Heartbeat {
+  uint64 at_ms = 1;
+}
+
+// A step to run in the customer's account: ids, paths and metadata only; never media, never credentials.
+message Job {
+  string job_id = 1;
+  string kind = 2;
+  string tenant_id = 3;
+  string asset_id = 4;
+  string revision_id = 5;
+  string connection_id = 6;
+  string source_path = 7;
+  string output_prefix = 8;
+  string ladder_spec_json = 9;
+  bytes context_json = 10;
+}
+
+message Cancel {
+  string job_id = 1;
+}
+
+message Progress {
+  string job_id = 1;
+  string stage = 2;
+  double fraction = 3;
+}
+
+message StepFailure {
+  string kind = 1;
+  string code = 2;
+  string detail = 3;
+  uint64 retry_after_s = 4;
+}
+
+message JobResult {
+  string job_id = 1;
+  oneof outcome {
+    bytes ok_json = 2;
+    StepFailure failure = 3;
+  }
+}
+
+// Metering for the job just finished (sent before its result).
+message Usage {
+  string job_id = 1;
+  double worker_seconds = 2;
+  uint64 source_bytes_read = 3;
+  uint64 bytes_written = 4;
+}

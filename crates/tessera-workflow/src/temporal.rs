@@ -489,6 +489,20 @@ impl Starter {
         Ok(id)
     }
 
+    /// A customer-VPC tenant's graph: on the queue the gateway-hosting control-plane processes poll.
+    pub async fn start_vpc(&self, job: &AssetJob) -> anyhow::Result<String> {
+        let id = job.workflow_id();
+        let queue = crate::vpc::vpc_queue(&self.task_queue);
+        self.client
+            .start_workflow(
+                AssetWorkflow::run,
+                job.clone(),
+                WorkflowStartOptions::new(queue, id.clone()).id_reuse_policy(WorkflowIdReusePolicy::RejectDuplicate).build(),
+            )
+            .await?;
+        Ok(id)
+    }
+
     pub async fn start_rungs(&self, job: &RungJob) -> anyhow::Result<String> {
         self.start_rungs_in(job, None).await
     }

@@ -14,6 +14,8 @@ pub struct Placement {
     pub allowed: Vec<String>,
     /// The region of the node placing the job (its `job.start` span carries it).
     pub placed_from: Option<String>,
+    /// Customer-VPC mode: the pool whose workers run the media part of every step.
+    pub vpc_pool: Option<Uuid>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -50,8 +52,10 @@ impl Placement {
 /// Place a job on `asset`: its connection's home region and the tenant's pin.
 pub async fn place(db: &Db, regions: &Regions, tenant: Uuid, asset: Uuid) -> Result<Placement, PlaceError> {
     let mut tx = db.tenant_read_tx(tenant).await?;
-    let row: Option<(Option<String>, Option<String>, Vec<String>)> = tessera_db::sqlx::query_as(
-        "SELECT c.region, c.options->>'region', t.regions_allowed
+    type Row = (Option<String>, Option<String>, Vec<String>, Option<Uuid>);
+    let row: Option<Row> = tessera_db::sqlx::query_as(
+        "SELECT c.region, c.options->>'region', t.regions_allowed,
+                CASE WHEN c.credentials_location = 'customer' THEN c.vpc_pool_id END
          FROM assets a
          JOIN connections c ON c.id = a.connection_id AND c.tenant_id = a.tenant_id
          JOIN tenants t ON t.id = a.tenant_id
@@ -62,9 +66,9 @@ pub async fn place(db: &Db, regions: &Regions, tenant: Uuid, asset: Uuid) -> Res
     .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    let (stored, bucket, allowed) = row.unwrap_or_default();
+    let (stored, bucket, allowed, vpc_pool) = row.unwrap_or_default();
     let region = regions.resolve(stored.as_deref(), bucket.as_deref());
-    Placement { region, allowed, placed_from: regions.local.clone() }.check()
+    Placement { region, allowed, placed_from: regions.local.clone(), vpc_pool }.check()
 }
 
 #[cfg(test)]

@@ -381,3 +381,34 @@ async fn demand_counts_concurrent_sessions_and_claims_once() {
     tx.commit().await.unwrap();
     t.cleanup().await;
 }
+
+#[tokio::test]
+async fn vpc_pools_are_tenant_scoped_and_certs_resolve_across_tenants() {
+    let Some(t) = TestDb::create().await else { return };
+    let (a, b) = (tenant(&t, "a").await, tenant(&t, "b").await);
+    let mut c = t.owner.acquire().await.unwrap();
+    let pool = tessera_db::vpc::insert_pool(&mut c, Uuid::now_v7(), a, "acct", Some("us-east")).await.unwrap();
+    let fp = [7u8; 32];
+    let not_after = time::OffsetDateTime::now_utc() + time::Duration::days(1);
+    let cert = tessera_db::vpc::insert_cert(&mut c, Uuid::now_v7(), &pool, &fp, not_after).await.unwrap();
+    drop(c);
+    let mut tx = t.db.tenant_tx(b).await.unwrap();
+    assert!(tessera_db::vpc::list_pools(&mut tx, b).await.unwrap().is_empty());
+    let all: i64 = sqlx::query_scalar("SELECT count(*) FROM vpc_pool_certs").fetch_one(&mut *tx).await.unwrap();
+    assert_eq!(all, 0, "B sees none of A's certificates");
+    assert!(sqlx::query("SELECT * FROM vpc_ca").fetch_all(&mut *tx).await.is_err(), "the CA is owner-only");
+    tx.commit().await.unwrap();
+    // The gateway's lookup (app role, no tenant) maps the fingerprint to A's pool.
+    let mut c = t.db.pool().acquire().await.unwrap();
+    let auth = tessera_db::vpc::lookup_cert(&mut c, &fp).await.unwrap().unwrap();
+    assert_eq!((auth.pool_id, auth.tenant_id, auth.cert_id), (pool.id, a, cert.id));
+    assert_eq!(auth.refusal(time::OffsetDateTime::now_utc()), None);
+    assert_eq!(auth.refusal(not_after + time::Duration::seconds(1)), Some("vpc.cert_expired"));
+    drop(c);
+    let mut c = t.owner.acquire().await.unwrap();
+    tessera_db::vpc::revoke_pool(&mut c, pool.id).await.unwrap();
+    let auth = tessera_db::vpc::lookup_cert(&mut c, &fp).await.unwrap().unwrap();
+    assert_eq!(auth.refusal(time::OffsetDateTime::now_utc()), Some("vpc.pool_revoked"));
+    assert!(tessera_db::vpc::lookup_cert(&mut c, &[8u8; 32]).await.unwrap().is_none());
+    t.cleanup().await;
+}

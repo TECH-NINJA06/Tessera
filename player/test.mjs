@@ -87,3 +87,111 @@ assert.deepEqual(levelsToDrop(ladder, "h264"), [2, 0], "highest index first");
 assert.deepEqual(levelsToDrop(ladder, "hevc"), [], "never drops every level");
 assert.deepEqual(levelsToDrop(ladder, null), []);
 console.log("player steering tests passed");
+// Phase 4: P2P delivery. Consent, stream ids, hash checks (corrupt, swapped, stale, unlisted) and byte shares.
+import { consentGiven, segmentRef, rungOfPlaylist, SegmentVerifier, sha256Hex, p2pCoreConfig, hashesUrl } from "./tessera-player.js";
+
+assert.equal(await consentGiven(null, undefined), false, "off by default");
+assert.equal(await consentGiven("", undefined), true, "a bare p2p-consent attribute consents");
+assert.equal(await consentGiven("denied", undefined), false);
+assert.equal(await consentGiven("granted", () => false), false, "the callback wins");
+assert.equal(await consentGiven(null, async () => true), true);
+assert.equal(await consentGiven(null, () => { throw new Error("cmp down"); }), false);
+
+assert.deepEqual(segmentRef("https://edge.example/PID/cmaf/720p/seg_00003.m4s?t=D&cdn=a"), { rung: "720p", path: "cmaf/720p/seg_00003.m4s", offset: 0 });
+assert.deepEqual(segmentRef("https://d1.cloudfront.net/tessera/A/R/cmaf/360p/chunk_00001.mp4?t=X", { start: 4096, end: 8191 }), { rung: "360p", path: "cmaf/360p/chunk_00001.mp4", offset: 4096 });
+assert.equal(segmentRef("https://edge.example/PID/hls/720p/media.m3u8"), null);
+assert.equal(rungOfPlaylist("https://cdn-b.example/PID/hls/audio_128k/media.m3u8?t=D&cdn=cdn-b"), "audio_128k", "same id on every CDN pathway");
+assert.equal(rungOfPlaylist("/PID/hls/master.m3u8"), null);
+
+const { createHash } = await import("node:crypto");
+const enc = (s) => new TextEncoder().encode(s).buffer;
+const hex = (b) => createHash("sha256").update(Buffer.from(b)).digest("hex");
+const seg = (rev, rung, n) => enc(`${rev}|${rung}|${n}`.repeat(8));
+assert.equal(await sha256Hex(seg("r1", "720p", 1)), hex(seg("r1", "720p", 1)));
+const list = (rung) => ({ revision: "r1", rung, init: { path: `cmaf/${rung}/init.mp4`, size: 4, sha256: hex(enc("init")) },
+  segments: [1, 2].map((n) => ({ path: `cmaf/${rung}/seg_0000${n}.m4s`, size: seg("r1", rung, n).byteLength, sha256: hex(seg("r1", rung, n)) })) });
+let loads = 0;
+const v = new SegmentVerifier(async (rung) => { loads += 1; return list(rung); });
+const url = (rung, n) => `https://edge.example/PID/cmaf/${rung}/seg_0000${n}.m4s?t=D`;
+assert.equal(await v.verify(url("720p", 1), undefined, seg("r1", "720p", 1)), true, "the committed bytes");
+const corrupt = new Uint8Array(seg("r1", "720p", 1).slice(0));
+corrupt[3] ^= 1;
+assert.equal(await v.verify(url("720p", 1), undefined, corrupt.buffer), false, "corrupted");
+assert.equal(await v.verify(url("720p", 1), undefined, seg("r1", "720p", 2)), false, "swapped");
+assert.equal(await v.verify(url("720p", 2), undefined, seg("r0", "720p", 2)), false, "an older revision's segment");
+assert.equal(await v.verify(url("720p", 2), undefined, seg("r1", "360p", 2)), false, "another rung's");
+assert.equal(await v.verify(url("720p", 9), undefined, seg("r1", "720p", 9)), false, "not in the list");
+assert.equal(await v.verify("https://evil.example/x.m4s", undefined, seg("r1", "720p", 1)), false, "not a media path");
+assert.deepEqual([v.verified, v.rejected, loads], [1, 6, 1], "one hash list fetch per rung");
+const failing = new SegmentVerifier(async () => { throw new Error("edge down"); });
+assert.equal(await failing.verify(url("720p", 1), undefined, seg("r1", "720p", 1)), false, "no list, no peer bytes");
+
+const cfg = { enabled: true, swarm_id: "tsX", trackers: ["wss://relay.example/tracker?token=T"], ice_servers: [{ urls: ["stun:relay.example:3478"] }],
+  streams: [{ rung: "720p", info_hash: "h", hashes: "/PID/p2p/720p?t=D" }] };
+let rejectedUrls = [];
+const core = p2pCoreConfig(cfg, v, (u) => rejectedUrls.push(u));
+assert.deepEqual([core.announceTrackers, core.swarmId, core.rtcConfig.iceServers.length], [cfg.trackers, "tsX", 1]);
+assert.equal(core.streamIdBuilder({ runtimeId: "https://edge.example/PID/hls/720p/media.m3u8?t=D", defaultStreamId: "main0" }), "720p");
+assert.equal(core.streamIdBuilder({ runtimeId: "blob:x", defaultStreamId: "main0" }), "main0");
+assert.equal(await core.validateP2PSegment(url("720p", 2), undefined, seg("r1", "720p", 1)), false);
+assert.deepEqual(rejectedUrls, [url("720p", 2)]);
+assert.equal(hashesUrl(cfg, "720p", "https://edge.example"), "https://edge.example/PID/p2p/720p?t=D");
+assert.equal(hashesUrl(cfg, "1080p", "https://edge.example"), null);
+
+const share = new QoeTracker("sess-0123456789", () => 0);
+assert.equal(share.beacon("heartbeat").p2p_bytes, undefined, "no byte counts before any segment");
+share.delivered(3_000, "http");
+share.delivered(7_000, "p2p");
+share.delivered(-1, "p2p");
+share.p2pRejected = 2;
+const sb = share.beacon("heartbeat");
+assert.deepEqual([sb.p2p_bytes, sb.cdn_bytes, sb.p2p_rejected], [7_000, 3_000, 2]);
+console.log("player P2P tests passed");
+
+// Phase 4: clips start at 0; clip-offset maps back to the parent's timeline.
+import { parentTime } from "./tessera-player.js";
+assert.equal(parentTime(null, 2.5), 2.5, "not a clip");
+assert.equal(parentTime("40", 2.5), 42.5);
+assert.equal(parentTime("nope", 1), 1);
+assert.equal(parentTime("-3", 1), 1);
+console.log("player clip tests passed");
+
+// Phase 4: HDR. HDR variants only on HDR displays; SDR (tone-mapped) everywhere else.
+import { isHdrRange, hdrDisplay, rungLabel } from "./tessera-player.js";
+
+const hdrMaster = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=450000,CODECS="av01.0.01M.08,mp4a.40.2",RESOLUTION=640x360,VIDEO-RANGE=SDR,AUDIO="128k"
+av1_360p/media.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=520000,CODECS="av01.0.01M.10,mp4a.40.2",RESOLUTION=640x360,VIDEO-RANGE=PQ,AUDIO="128k"
+hdr_av1_360p/media.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=700000,CODECS="hvc1.2.4.L63.90,mp4a.40.2",RESOLUTION=640x360,VIDEO-RANGE=PQ,AUDIO="128k"
+hdr_hevc_360p/media.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=900000,CODECS="avc1.64001e,mp4a.40.2",RESOLUTION=640x360,VIDEO-RANGE=SDR,AUDIO="128k"
+360p/media.m3u8
+`;
+const hv = parseMasterVariants(hdrMaster);
+assert.deepEqual(hv.map((v) => v.range), ["SDR", "PQ", "PQ", "SDR"]);
+assert.equal(parseMasterVariants(master)[0].range, "SDR", "no VIDEO-RANGE means SDR");
+const appleTv = (t) => /avc1|hvc1|mp4a/.test(t); // HEVC, no AV1
+const chrome = (t) => /avc1|av01|mp4a/.test(t); // AV1, no HEVC
+const pick = (dec, hdr, avoid = []) => {
+  const s = selectVariants(hv, dec, avoid, hdr);
+  return [s.family, s.range, s.variants.map((v) => v.uri)];
+};
+assert.deepEqual(pick(appleTv, true), ["hevc", "PQ", ["hdr_hevc_360p/media.m3u8"]], "Apple TV on an HDR screen: HEVC PQ");
+assert.deepEqual(pick(appleTv, false), ["h264", "SDR", ["360p/media.m3u8"]], "same device, SDR screen: tone-mapped H.264");
+assert.deepEqual(pick(chrome, true), ["av1", "PQ", ["hdr_av1_360p/media.m3u8"]], "HDR browser with AV1");
+assert.deepEqual(pick(chrome, false), ["av1", "SDR", ["av1_360p/media.m3u8"]], "SDR browser never gets PQ");
+assert.deepEqual(pick(chrome, true, ["av1"]), ["h264", "SDR", ["360p/media.m3u8"]], "no HEVC and AV1 given up: SDR H.264");
+assert.equal(selectVariants(hv, (t) => /avc1|mp4a/.test(t), [], true).range, "SDR", "an HDR screen without HDR codecs falls back");
+assert.deepEqual([isHdrRange("PQ"), isHdrRange("HLG"), isHdrRange("SDR"), isHdrRange(undefined)], [true, true, false, false]);
+assert.equal(hdrDisplay({ matchMedia: (q) => ({ matches: q === "(dynamic-range: high)" }) }), true);
+assert.equal(hdrDisplay({ matchMedia: () => ({ matches: false }) }), false);
+assert.equal(hdrDisplay({}), false, "no matchMedia: assume SDR");
+assert.equal(hdrDisplay({ matchMedia: () => { throw new Error("x"); } }), false);
+const hdrLevels = hv.map((v) => v.codecs.split(",")[0]);
+assert.deepEqual(levelsToDrop(hdrLevels, "av1", hv.map((v) => v.range), "SDR"), [3, 2, 1], "keep SDR AV1 only");
+assert.deepEqual(levelsToDrop(hdrLevels, "hevc", hv.map((v) => v.range), "PQ"), [3, 1, 0]);
+assert.deepEqual(levelsToDrop(hdrLevels, "av1"), [3, 2], "no range: family only, as before");
+assert.deepEqual([rungLabel("hevc", "PQ", 720), rungLabel("av1", "HLG", 360), rungLabel("av1", "SDR", 360), rungLabel("h264", null, 240)], ["hdr_hevc_720p", "hdr_av1_360p", "av1_360p", "240p"]);
+console.log("player HDR tests passed");

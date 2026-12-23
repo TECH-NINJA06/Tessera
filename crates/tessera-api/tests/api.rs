@@ -3133,6 +3133,9 @@ async fn webhooks_are_signed_retried_and_dead_lettered() {
 async fn sdks_work_against_a_live_api() {
     let Some(env) = Env::new(true).await else { return };
     let t = env.tenant("sdk").await;
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, t.id, tessera_core::features::Feature::SemanticClips, true).await.unwrap();
+    drop(c);
     let dir = tempfile::tempdir().unwrap();
     if !make_av_clip(&dir.path().join("in/clip.mp4"), "640x360", 4).await {
         eprintln!("SKIPPED: ffmpeg not available");
@@ -3807,6 +3810,8 @@ async fn every_endpoint_has_a_tested_example() {
         if e.path == "/v1/signup" {
             // The emailed link, followed.
             tessera_db::sqlx::query("UPDATE users SET email_verified_at = now()").execute(&t.owner).await.unwrap();
+            // Phase 4: the operator turns the AI index and clips on for the scenario's account.
+            tessera_db::sqlx::query("INSERT INTO tenant_features (tenant_id, feature, enabled) SELECT t.id, f, true FROM tenants t, unnest(ARRAY['ai_index', 'semantic_clips']) f").execute(&t.owner).await.unwrap();
         }
         if let Some((wpath, wfill, ptr, want)) = &e.wait {
             let p = fill_path(wpath, wfill, &vars);
@@ -7870,5 +7875,1613 @@ async fn phase4_features_are_per_tenant_and_off_by_default() {
     assert!(tessera_api::features::require(&env.state, b.id, Feature::AiIndex).await.is_err(), "only tenant a");
     let (_, _, v) = env.call(Some(&a), Method::GET, "/v1/features", None, None).await;
     assert!(v["data"].as_array().unwrap().iter().any(|f| f["feature"] == "ai_index" && f["enabled"] == true), "{v}");
+    env.t.cleanup().await;
+}
+
+// ---- Phase 4: AI index ----
+
+/// An inline API whose workers index with the fakes (hash text embedder, fake frame vectors).
+async fn ai_env() -> Option<Env> {
+    let mut media = test_media();
+    media.ai = tessera_index::Backends::fakes();
+    let (env, _, _) = Env::build_with(true, Mode::Inline, media).await?;
+    Some(env)
+}
+
+async fn ai_on(env: &Env, t: &Tenant) {
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, t.id, tessera_core::features::Feature::AiIndex, true).await.unwrap();
+}
+
+/// An 8 s clip at `dir/in/<name>` with a transcript sidecar beside it (`<name>.vtt`), one cue per 4 s segment.
+async fn ai_clip(dir: &std::path::Path, name: &str, seconds: u32, lines: &[&str]) -> bool {
+    let path = dir.join("in").join(name);
+    if !make_test_clip(&path, seconds, 300).await {
+        return false;
+    }
+    let mut vtt = String::from("WEBVTT\n");
+    for (i, l) in lines.iter().enumerate() {
+        vtt.push_str(&format!("\n00:00:{:02}.200 --> 00:00:{:02}.800\n{l}\n", i * 4, i * 4 + 3));
+    }
+    std::fs::write(dir.join("in").join(format!("{name}.vtt")), vtt).unwrap();
+    true
+}
+
+/// Poll until the asset's AI index is ready for its current revision.
+async fn until_indexed(env: &Env, t: &Tenant, id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    loop {
+        let (_, _, v) = env.call(Some(t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+        let ai = &v["ai_index"];
+        assert_ne!(ai["state"], "failed", "{v:#}");
+        if ai["state"] == "ready" && ai["revision_id"] == v["current_revision_id"] {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "never indexed: {v:#}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn ai_register(env: &Env, t: &Tenant, conn: &str, path: &str, extra: Value) -> String {
+    let mut body = json!({"connection_id": conn, "path": path});
+    body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    let (s, _, v) = env.call(Some(t), Method::POST, "/v1/assets", Some(body), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(env.until_state(t, &id, &["committed"], 300).await["state"], "committed");
+    id
+}
+
+async fn ai_search(env: &Env, t: &Tenant, body: Value) -> (StatusCode, Value) {
+    let (s, _, v) = env.call(Some(t), Method::POST, "/v1/assets/search", Some(body), None).await;
+    (s, v)
+}
+
+/// Week 41/45: new revisions are indexed into the customer's storage, and search ranks the spoken segment first,
+/// with timestamps; the index never lands in Tessera's database; tenants only search their own library.
+#[tokio::test]
+async fn ai_index_written_for_new_revisions_and_searchable() {
+    let Some(env) = ai_env().await else { return };
+    let (a, b) = (env.tenant("a").await, env.tenant("b").await);
+    ai_on(&env, &a).await;
+    ai_on(&env, &b).await;
+    let dir = tempfile::tempdir().unwrap();
+    if !ai_clip(dir.path(), "cooking.mp4", 8, &["welcome to the kitchen show", "today we bake sourdough bread with rye flour"]).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    assert!(ai_clip(dir.path(), "rocket.mp4", 8, &["the rocket rolls out to the pad", "engines ignite and the crowd cheers"]).await);
+    let conn = env.active_fs_connection(&a, dir.path()).await;
+    let cooking = ai_register(&env, &a, &conn, "in/cooking.mp4", json!({})).await;
+    let rocket = ai_register(&env, &a, &conn, "in/rocket.mp4", json!({})).await;
+    let v = until_indexed(&env, &a, &cooking).await;
+    until_indexed(&env, &a, &rocket).await;
+    let ai = &v["ai_index"];
+    assert_eq!((ai["index_version"].as_i64(), ai["segments"].as_i64(), ai["transcript_source"].as_str()), (Some(1), Some(2), Some("sidecar")), "{ai:#}");
+    assert_eq!(ai["models"]["text"], "tessera-hash-bow@1", "{ai:#}");
+    assert_eq!(ai["models"]["frames"], "tessera-fake-frames@1", "{ai:#}");
+
+    // The files sit beside the renditions, in the customer's storage: an Arrow table and a sealed manifest.
+    let rev = v["current_revision_id"].as_str().unwrap();
+    let folder = dir.path().join("tessera").join(&cooking).join(rev);
+    let idx = tessera_index::format::read_ipc(&std::fs::read(folder.join("ai/v1/segments.arrow")).unwrap()).unwrap();
+    assert_eq!(idx.segments.len(), 2);
+    assert!(idx.segments[1].text.contains("sourdough") && !idx.segments[1].frame_times.is_empty(), "{:?}", idx.segments[1]);
+    assert!(idx.segments[0].thumbnail.as_deref().is_some_and(|t| t.starts_with("thumbs/sprite_")), "{:?}", idx.segments[0].thumbnail);
+    let manifest = tessera_connector::commit::unseal(&std::fs::read(folder.join("ai/index.json")).unwrap()).unwrap();
+    assert_eq!((manifest["index_version"].as_u64(), manifest["format"].as_str()), (Some(1), Some("tessera-ai-index")), "{manifest:#}");
+    assert!(std::fs::read_to_string(folder.join("ai/v1/transcript.vtt")).unwrap().contains("sourdough"));
+    let rows: Vec<String> = tessera_db::sqlx::query_scalar("SELECT row_to_json(l)::text FROM ai_library l").fetch_all(&env.t.owner).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| !r.contains("sourdough") && !r.contains("rocket rolls")), "no transcript text in D0: {rows:?}");
+
+    // Search: the spoken segment first, with its timestamps.
+    let (s, r) = ai_search(&env, &a, json!({"query": "baking sourdough bread"})).await;
+    assert_eq!(s, StatusCode::OK, "{r:#}");
+    let top = &r["data"][0];
+    assert_eq!((top["asset_id"].as_str(), top["segment"].as_u64()), (Some(cooking.as_str()), Some(2)), "{r:#}");
+    assert!((top["start_s"].as_f64().unwrap() - 4.0).abs() < 0.05 && (top["end_s"].as_f64().unwrap() - 8.0).abs() < 0.05, "{top:#}");
+    assert!(top["snippet"].as_str().unwrap().contains("sourdough") && top["scores"]["visual"].is_number(), "{top:#}");
+    assert_eq!(top["clip"]["start_s"], top["start_s"]);
+    assert_eq!((r["assets_searched"].as_u64(), r["segments_searched"].as_u64()), (Some(2), Some(4)));
+    assert!(r["data"].as_array().unwrap().iter().all(|h| h["asset_id"] != rocket.as_str()), "{r:#}");
+    let (_, r) = ai_search(&env, &a, json!({"query": "rocket engines ignite", "mode": "keyword"})).await;
+    assert_eq!((r["data"][0]["asset_id"].as_str(), r["data"][0]["segment"].as_u64()), (Some(rocket.as_str()), Some(2)), "{r:#}");
+    let (_, r) = ai_search(&env, &a, json!({"query": "sourdough", "asset_ids": [rocket]})).await;
+    assert_eq!(r["data"], json!([]), "filtered to the other asset: {r:#}");
+    let (s, r) = ai_search(&env, &a, json!({"query": "", "limit": 0, "created_after": "yesterday"})).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    assert_eq!(r["errors"].as_array().unwrap().len(), 3, "{r}");
+
+    // Transcript and library.
+    let (s, _, tr) = env.call(Some(&a), Method::GET, &format!("/v1/assets/{cooking}/transcript"), None, None).await;
+    assert_eq!(s, StatusCode::OK, "{tr}");
+    assert_eq!(tr["cues"][1]["text"], "today we bake sourdough bread with rye flour", "{tr:#}");
+    assert!((tr["cues"][1]["start_s"].as_f64().unwrap() - 4.2).abs() < 1e-6);
+    let (_, _, lib) = env.call(Some(&a), Method::GET, "/v1/index", None, None).await;
+    assert_eq!(lib["data"].as_array().unwrap().len(), 2, "{lib:#}");
+    assert!(lib["data"].as_array().unwrap().iter().any(|e| e["title"] == "cooking.mp4" && e["duration_s"].as_f64().unwrap() > 7.0));
+
+    // Tenant isolation: b has the feature but sees none of a's library.
+    let (s, r) = ai_search(&env, &b, json!({"query": "sourdough bread"})).await;
+    assert_eq!((s, r["data"].clone(), r["assets_searched"].as_u64()), (StatusCode::OK, json!([]), Some(0)), "{r:#}");
+    let (_, r) = ai_search(&env, &b, json!({"query": "sourdough", "asset_ids": [cooking]})).await;
+    assert_eq!(r["data"], json!([]));
+    let (s, _, _) = env.call(Some(&b), Method::GET, &format!("/v1/assets/{cooking}/transcript"), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, _, lib) = env.call(Some(&b), Method::GET, "/v1/index", None, None).await;
+    assert_eq!(lib["data"], json!([]));
+    env.t.cleanup().await;
+}
+
+/// Flag off: every AI route answers 403 and committing writes no index. Week 48: once an operator turns it on,
+/// a backfill indexes the older asset.
+#[tokio::test]
+async fn ai_index_off_by_default_then_backfilled() {
+    let Some(env) = ai_env().await else { return };
+    let t = env.tenant("c").await;
+    let dir = tempfile::tempdir().unwrap();
+    if !ai_clip(dir.path(), "talk.mp4", 8, &["opening remarks", "the glacier is melting faster every year"]).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    for (m, p, body) in [
+        (Method::POST, "/v1/assets/search", Some(json!({"query": "glacier"}))),
+        (Method::POST, "/v1/index/backfill", Some(json!({}))),
+        (Method::GET, "/v1/index", None),
+    ] {
+        let (s, _, v) = env.call(Some(&t), m, p, body, None).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("feature.not_enabled")), "{p}: {v}");
+    }
+    let id = ai_register(&env, &t, &conn, "in/talk.mp4", json!({})).await;
+    let (s, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}/transcript"), None, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+    assert!(v["ai_index"].is_null(), "{v:#}");
+    let rev = v["current_revision_id"].as_str().unwrap();
+    assert!(!dir.path().join("tessera").join(&id).join(rev).join("ai").exists(), "no index written");
+    let n: i64 = tessera_db::sqlx::query_scalar("SELECT count(*) FROM ai_library").fetch_one(&env.t.owner).await.unwrap();
+    assert_eq!(n, 0);
+
+    // Turned on: the existing asset is backfilled.
+    ai_on(&env, &t).await;
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/index/backfill", Some(json!({"asset_ids": ["nope"]})), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/index/backfill", Some(json!({})), None).await;
+    assert_eq!((s, v["queued"].as_u64()), (StatusCode::ACCEPTED, Some(1)), "{v}");
+    assert_eq!(v["asset_ids"], json!([id]));
+    let v = until_indexed(&env, &t, &id).await;
+    assert_eq!(v["ai_index"]["index_version"], 1);
+    assert!(dir.path().join("tessera").join(&id).join(rev).join("ai/v1/segments.arrow").exists());
+    let (_, r) = ai_search(&env, &t, json!({"query": "glacier melting"})).await;
+    assert_eq!((r["data"][0]["asset_id"].as_str(), r["data"][0]["segment"].as_u64()), (Some(id.as_str()), Some(2)), "{r:#}");
+    // Nothing left to queue; force re-indexes (a model change), as a new version.
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/index/backfill", Some(json!({})), None).await;
+    assert_eq!(v["queued"], 0, "{v}");
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/index/backfill", Some(json!({"force": true})), None).await;
+    assert_eq!(v["queued"], 1, "{v}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+        if v["ai_index"]["index_version"] == 2 && v["ai_index"]["state"] == "ready" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no second version: {v:#}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let ai = dir.path().join("tessera").join(&id).join(rev).join("ai");
+    assert!(ai.join("v2/segments.arrow").exists() && !ai.join("v1/segments.arrow").exists());
+    env.t.cleanup().await;
+}
+
+/// Incremental updates: a new revision of the source is re-indexed and search follows it; an asset that opted out
+/// is never indexed.
+#[tokio::test]
+async fn ai_index_follows_new_revisions() {
+    let Some(env) = ai_env().await else { return };
+    let t = env.tenant("d").await;
+    ai_on(&env, &t).await;
+    let dir = tempfile::tempdir().unwrap();
+    if !ai_clip(dir.path(), "show.mp4", 8, &["intro music", "lava flows from the volcano"]).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    assert!(ai_clip(dir.path(), "private.mp4", 8, &["secret volcano notes", "more notes"]).await);
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let id = ai_register(&env, &t, &conn, "in/show.mp4", json!({})).await;
+    let private = ai_register(&env, &t, &conn, "in/private.mp4", json!({"ai_index": false})).await;
+    let v = until_indexed(&env, &t, &id).await;
+    let first = v["current_revision_id"].as_str().unwrap().to_string();
+    let (_, r) = ai_search(&env, &t, json!({"query": "volcano lava"})).await;
+    assert_eq!(r["data"][0]["revision_id"], first.as_str(), "{r:#}");
+    assert!(r["data"].as_array().unwrap().iter().all(|h| h["asset_id"] != private.as_str()), "opted out: {r:#}");
+
+    // A new take at the same path, with a new transcript.
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(ai_clip(tmp.path(), "show.mp4", 12, &["new intro", "ice sheets and glaciers", "the end"]).await);
+    std::fs::rename(tmp.path().join("in/show.mp4"), dir.path().join("in/show.mp4")).unwrap();
+    std::fs::rename(tmp.path().join("in/show.mp4.vtt"), dir.path().join("in/show.mp4.vtt")).unwrap();
+    let (_, _, c) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{id}/check-source"), None, None).await;
+    assert_eq!(c["changed"], true, "{c}");
+    let second = c["revision_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let v = loop {
+        let (_, _, v) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{id}"), None, None).await;
+        if v["current_revision_id"] == second.as_str() && v["ai_index"]["revision_id"] == second.as_str() && v["ai_index"]["state"] == "ready" {
+            break v;
+        }
+        assert!(Instant::now() < deadline, "the new revision was not indexed: {v:#}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    assert_eq!((v["ai_index"]["index_version"].as_i64(), v["ai_index"]["segments"].as_i64(), v["ai_index"]["stale"].as_bool()), (Some(2), Some(3), Some(false)), "{v:#}");
+    let (_, r) = ai_search(&env, &t, json!({"query": "glaciers ice"})).await;
+    assert_eq!((r["data"][0]["revision_id"].as_str(), r["data"][0]["segment"].as_u64()), (Some(second.as_str()), Some(2)), "{r:#}");
+    let (_, r) = ai_search(&env, &t, json!({"query": "lava", "asset_ids": [id]})).await;
+    assert_eq!(r["data"], json!([]), "the old take is no longer searched: {r:#}");
+    assert!(dir.path().join("tessera").join(&id).join(&second).join("ai/v2/segments.arrow").exists());
+    let (_, _, p) = env.call(Some(&t), Method::GET, &format!("/v1/assets/{private}"), None, None).await;
+    assert!(p["ai_index"].is_null(), "{p:#}");
+    env.t.cleanup().await;
+}
+
+// ---- Phase 4: P2P delivery ----
+
+const P2P_KEY: &str = "p2p-api-test-key-0123456789abcdef";
+const TURN_SECRET: &str = "turn-api-test-secret-0123456789abcdef";
+
+async fn tracker_frame(ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>) -> Value {
+    loop {
+        let m = tokio::time::timeout(Duration::from_secs(10), ws.next()).await.expect("tracker reply").expect("open").expect("frame");
+        if let tokio_tungstenite::tungstenite::Message::Text(t) = m {
+            return serde_json::from_str(&t).unwrap();
+        }
+    }
+}
+
+async fn tracker_status(url: &str) -> u16 {
+    match tokio_tungstenite::connect_async(url).await {
+        Ok(_) => 101,
+        Err(tokio_tungstenite::tungstenite::Error::Http(r)) => r.status().as_u16(),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// P2P is off without the tenant flag and the playback id's opt-in; with both, the edge's config carries a tracker
+/// grant, TURN credentials and hash lists derived from the commit record. The tracker (on D0) refuses another
+/// tenant's swarm and, after a rotation, the old epoch.
+#[tokio::test]
+async fn p2p_config_flag_hashes_and_tracker_isolation() {
+    use futures::SinkExt;
+    use tessera_core::features::Feature;
+    use tessera_relay::tracker::{DbEpochs, Tracker, TrackerConfig};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tracker_url = format!("ws://{}/tracker", listener.local_addr().unwrap());
+    let p2p = tessera_api::p2p::P2pConfig {
+        key: Some(tessera_core::SecretString::new(P2P_KEY)),
+        trackers: vec![tracker_url.clone()],
+        stun: vec!["stun:relay.example:3478".into()],
+        turn: vec!["turn:relay.example:3478?transport=udp".into()],
+        turn_secret: Some(tessera_core::SecretString::new(TURN_SECRET)),
+        turn_ttl_s: 600,
+    };
+    let Some((env, _, _)) = Env::build_config(true, Mode::Inline, test_media(), ApiConfig { p2p, ..Default::default() }).await else { return };
+    let cfg = TrackerConfig { keys: vec![P2P_KEY.as_bytes().to_vec()], epoch_ttl: Duration::from_millis(50), sweep_every: Duration::from_millis(100), ..Default::default() };
+    let tracker = Tracker::new(cfg, Arc::new(DbEpochs { db: env.t.db.clone() }));
+    tokio::spawn(tessera_relay::tracker::serve(listener, tracker.clone()));
+    let (a, b) = (env.tenant("a").await, env.tenant("b").await);
+    let dir = tempfile::tempdir().unwrap();
+    if !make_av_clip(&dir.path().join("v.mp4"), "640x360", 6).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&a, dir.path()).await;
+    let (_, _, v) = env.call(Some(&a), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "v.mp4"})), None).await;
+    let asset = v["id"].as_str().unwrap().to_string();
+    let (s, _, pb) = env.call(Some(&a), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{pb}");
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&a, &asset, &["committed"], 300).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let base = serve_edge(&env).await;
+    let config = {
+        let url = format!("{base}/{pid}/p2p");
+        move || {
+            let url = url.clone();
+            async move { serde_json::from_str::<Value>(&http_text(&url).await.1).unwrap() }
+        }
+    };
+
+    // Flag off: no P2P config, and the tenant cannot opt in.
+    assert_eq!(config().await, json!({"enabled": false, "reason": "p2p.not_enabled"}));
+    let (s, _, v) = env.call(Some(&a), Method::PUT, &format!("/v1/playback-ids/{pid}/p2p"), Some(json!({"enabled": true})), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("feature.not_enabled")), "{v}");
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, a.id, Feature::P2p, true).await.unwrap();
+    tessera_db::features::set(&mut c, b.id, Feature::P2p, true).await.unwrap();
+    drop(c);
+    assert_eq!(config().await["enabled"], false, "the flag alone is not the playback id's opt-in");
+    let (s, _, v) = env.call(Some(&a), Method::PUT, &format!("/v1/playback-ids/{pid}/p2p"), Some(json!({"enabled": true})), None).await;
+    assert_eq!((s, v["enabled"].as_bool(), v["epoch"].as_i64()), (StatusCode::OK, Some(true), Some(1)), "{v}");
+
+    let cfg = config().await;
+    assert_eq!((cfg["enabled"].as_bool(), cfg["epoch"].as_i64()), (Some(true), Some(1)), "{cfg:#}");
+    let streams = cfg["streams"].as_array().unwrap().clone();
+    assert!(streams.iter().any(|s| s["rung"] == "360p"), "{cfg:#}");
+    let token_url = cfg["trackers"][0].as_str().unwrap().to_string();
+    assert!(token_url.starts_with(&format!("{tracker_url}?token=")));
+    let turn = &cfg["ice_servers"][1];
+    let (user, cred) = (turn["username"].as_str().unwrap(), turn["credential"].as_str().unwrap());
+    let (exp, who) = user.split_once(':').unwrap();
+    let exp: i64 = exp.parse().unwrap();
+    assert!(exp <= time::OffsetDateTime::now_utc().unix_timestamp() + 600, "short-lived");
+    assert_eq!(tessera_tokens::p2p::turn_credentials(TURN_SECRET.as_bytes(), who, exp).1, cred);
+
+    // The hash list matches the bytes the edge serves.
+    let s360 = streams.iter().find(|s| s["rung"] == "360p").unwrap();
+    let (status, text) = http_text(&format!("{base}{}", s360["hashes"].as_str().unwrap())).await;
+    assert_eq!(status, 200, "{text}");
+    let list: tessera_tokens::p2p::SegmentHashes = serde_json::from_str(&text).unwrap();
+    assert!(!list.segments.is_empty());
+    let derived = s360["hashes"].as_str().unwrap().split("t=").nth(1).unwrap().to_string();
+    let seg = &list.segments[0];
+    let bytes = reqwest::get(format!("{base}/{pid}/{}?t={derived}", seg.path)).await.unwrap().bytes().await.unwrap();
+    let seg_bytes = match seg.offset {
+        Some(o) => bytes[o as usize..(o + seg.size) as usize].to_vec(),
+        None => bytes.to_vec(),
+    };
+    assert_eq!(list.check(&seg.path, seg.offset, &seg_bytes), tessera_tokens::p2p::Verdict::Valid);
+    let (status, _) = http_text(&format!("{base}/{pid}/p2p/360p?t=bad")).await;
+    assert_eq!(status, 403, "hash lists need the session's derived token");
+
+    // The tracker on D0: tenant a joins its swarm; tenant b's own valid grant cannot name it.
+    let (mut ws_a, _) = tokio_tungstenite::connect_async(token_url.as_str()).await.unwrap();
+    let hash = s360["info_hash"].as_str().unwrap().to_string();
+    let announce = |peer: &str| json!({"action": "announce", "info_hash": hash, "peer_id": peer, "numwant": 0, "offers": []}).to_string();
+    ws_a.send(tokio_tungstenite::tungstenite::Message::Text(announce("-TS0500-tenantA00001").into())).await.unwrap();
+    assert_eq!(tracker_frame(&mut ws_a).await["incomplete"], 1);
+    let dir_b = tempfile::tempdir().unwrap();
+    std::fs::copy(dir.path().join("v.mp4"), dir_b.path().join("v.mp4")).unwrap();
+    let conn_b = env.active_fs_connection(&b, dir_b.path()).await;
+    let (_, _, v) = env.call(Some(&b), Method::POST, "/v1/assets", Some(json!({"connection_id": conn_b, "path": "v.mp4"})), None).await;
+    let (_, _, pb_b) = env.call(Some(&b), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": v["id"], "policy": "public"})), None).await;
+    let pid_b = pb_b["id"].as_str().unwrap().to_string();
+    let (s, _, _) = env.call(Some(&b), Method::PUT, &format!("/v1/playback-ids/{pid_b}/p2p"), Some(json!({"enabled": true})), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let rev = cfg["revision_id"].as_str().unwrap().parse().unwrap();
+    let grant_b = tessera_tokens::p2p::SwarmGrant {
+        tenant: b.id,
+        playback_id: pid_b.clone(),
+        revision: rev,
+        epoch: 1,
+        exp: exp + 3600,
+        swarm: tessera_tokens::p2p::swarm_id(P2P_KEY.as_bytes(), b.id, rev, 1),
+        rungs: streams.iter().map(|s| s["rung"].as_str().unwrap().to_string()).collect(),
+    };
+    let (mut ws_b, _) = tokio_tungstenite::connect_async(format!("{tracker_url}?token={}", tessera_tokens::p2p::mint(P2P_KEY.as_bytes(), &grant_b))).await.unwrap();
+    ws_b.send(tokio_tungstenite::tungstenite::Message::Text(announce("-TS0500-tenantB00001").into())).await.unwrap();
+    assert_eq!(tracker_frame(&mut ws_b).await["failure reason"], "info_hash is not in this token's swarm");
+    let forged = tessera_tokens::p2p::SwarmGrant { tenant: b.id, ..grant_b.clone() };
+    let forged = tessera_tokens::p2p::SwarmGrant { playback_id: pid.clone(), ..forged };
+    assert_eq!(tracker_status(&format!("{tracker_url}?token={}", tessera_tokens::p2p::mint(P2P_KEY.as_bytes(), &forged))).await, 403, "tenant b cannot claim a's playback id");
+
+    // Rotation: the old epoch is refused and its sockets closed; the new config is another swarm.
+    let (s, _, v) = env.call(Some(&a), Method::POST, &format!("/v1/playback-ids/{pid}/p2p/rotate"), None, None).await;
+    assert_eq!((s, v["epoch"].as_i64()), (StatusCode::OK, Some(2)), "{v}");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(tracker_status(&token_url).await, 403, "an expired epoch");
+    let closed = tracker_frame(&mut ws_a).await;
+    assert_eq!(closed["failure reason"], "epoch revoked", "{closed}");
+    let cfg2 = config().await;
+    assert_eq!(cfg2["epoch"], 2);
+    assert_ne!(cfg2["swarm_id"], cfg["swarm_id"]);
+    assert_eq!(tracker_status(cfg2["trackers"][0].as_str().unwrap()).await, 101);
+
+    // The flag off again: no config, no tracker.
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, a.id, Feature::P2p, false).await.unwrap();
+    drop(c);
+    assert_eq!(config().await["enabled"], false);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(tracker_status(cfg2["trackers"][0].as_str().unwrap()).await, 403);
+
+    // Beacons carry the byte split; analytics report the P2P share.
+    let beacon = json!({"session_id": "p2p-session-0001", "event": "heartbeat", "cdn": "edge", "p2p_bytes": 6_000, "cdn_bytes": 2_000, "p2p_rejected": 1});
+    let r = reqwest::Client::new().post(format!("{base}/{pid}/beacon")).body(beacon.to_string()).send().await.unwrap();
+    assert_eq!(r.status(), 204);
+    let (s, _, v) = env.call(Some(&a), Method::GET, "/v1/analytics/delivery", None, None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["totals"], json!({"sessions": 1, "p2p_bytes": 6000, "http_bytes": 2000, "p2p_share": 0.75, "p2p_rejected": 1}), "{v}");
+    assert_eq!(v["by_cdn"][0]["cdn"], "edge");
+    drop((ws_a, ws_b));
+    env.t.cleanup().await;
+}
+
+/// The coturn deploy config uses the REST-API secret the edge mints credentials with, and never relays inward.
+#[test]
+fn turn_deploy_config_matches_the_edge() {
+    let conf = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/turn/turnserver.conf")).unwrap();
+    let lines: Vec<&str> = conf.lines().map(str::trim).filter(|l| !l.starts_with('#') && !l.is_empty()).collect();
+    for want in ["use-auth-secret", "static-auth-secret=__TESSERA_TURN_SECRET__", "no-tcp-relay", "fingerprint", "no-cli"] {
+        assert!(lines.contains(&want), "{want}");
+    }
+    assert!(!lines.iter().any(|l| l.starts_with("user=") || *l == "lt-cred-mech" || *l == "no-auth"), "no static users");
+    for range in ["10.0.0.0-10.255.255.255", "172.16.0.0-172.31.255.255", "192.168.0.0-192.168.255.255", "127.0.0.0-127.255.255.255", "169.254.0.0-169.254.255.255"] {
+        assert!(lines.contains(&format!("denied-peer-ip={range}").as_str()), "{range}");
+    }
+}
+
+// ---- Phase 4: customer-VPC workers ----
+
+/// A stand-in for an S3 bucket in the customer's account: objects on disk, every request must carry its access key.
+struct VpcBucket {
+    dir: std::path::PathBuf,
+    key_id: String,
+    markers: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    write_lock: std::sync::Mutex<()>,
+    signed: std::sync::atomic::AtomicU64,
+    refused: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+fn vpc_decode(s: &str) -> String {
+    url::form_urlencoded::parse(format!("k={}", s.replace('+', "%2B")).as_bytes()).next().map(|(_, v)| v.into_owned()).unwrap_or_default()
+}
+
+fn vpc_etag(b: &[u8]) -> String {
+    format!("\"{}\"", &tessera_packager::sha256_hex(b)[..32])
+}
+
+fn vpc_http_date(t: std::time::SystemTime) -> String {
+    let t = time::OffsetDateTime::from(t);
+    let f = time::macros::format_description!("[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT");
+    t.format(&f).unwrap()
+}
+
+fn vpc_xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+async fn vpc_bucket_handler(
+    axum::extract::State(b): axum::extract::State<Arc<VpcBucket>>,
+    method: Method,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: bytes::Bytes,
+) -> axum::response::Response {
+    use std::sync::atomic::Ordering::Relaxed;
+    let err = |status: StatusCode, code: &str| (status, [("content-type", "application/xml")], format!("<Error><Code>{code}</Code></Error>")).into_response();
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let presigned = uri.query().is_some_and(|q| q.contains(&format!("X-Amz-Credential={}%2F", b.key_id)));
+    if !auth.contains(&format!("Credential={}/", b.key_id)) && !presigned {
+        b.refused.fetch_add(1, Relaxed);
+        return err(StatusCode::FORBIDDEN, "AccessDenied");
+    }
+    b.signed.fetch_add(1, Relaxed);
+    let path = uri.path().trim_start_matches('/');
+    let (_bucket, raw_key) = path.split_once('/').unwrap_or((path, ""));
+    let key = vpc_decode(raw_key);
+    let q: HashMap<String, String> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).into_owned().collect();
+    let file = b.dir.join(&key);
+    if key.is_empty() && method == Method::GET {
+        let prefix = q.get("prefix").cloned().unwrap_or_default();
+        let delim = q.get("delimiter").cloned().unwrap_or_default();
+        let mut keys: std::collections::BTreeSet<String> = walk(&b.dir).into_iter().filter(|k| !k.contains(".tmp-")).collect();
+        keys.extend(b.markers.lock().unwrap().iter().cloned());
+        let (mut contents, mut prefixes, mut count) = (String::new(), std::collections::BTreeSet::new(), 0);
+        for k in keys.iter().filter(|k| k.starts_with(&prefix)) {
+            let rest = &k[prefix.len()..];
+            if !delim.is_empty()
+                && let Some(i) = rest.find(&delim)
+                && i + delim.len() < rest.len()
+            {
+                prefixes.insert(format!("{prefix}{}", &rest[..i + delim.len()]));
+                continue;
+            }
+            let data = if k.ends_with('/') { vec![] } else { std::fs::read(b.dir.join(k)).unwrap_or_default() };
+            count += 1;
+            contents.push_str(&format!(
+                "<Contents><Key>{}</Key><LastModified>2026-12-22T00:00:00.000Z</LastModified><ETag>{}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                vpc_xml_escape(k),
+                vpc_etag(&data),
+                data.len()
+            ));
+        }
+        let cps: String = prefixes.iter().map(|p| format!("<CommonPrefixes><Prefix>{}</Prefix></CommonPrefixes>", vpc_xml_escape(p))).collect();
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>media</Name><Prefix>{}</Prefix><KeyCount>{}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{contents}{cps}</ListBucketResult>",
+            vpc_xml_escape(&prefix),
+            count + prefixes.len()
+        );
+        return (StatusCode::OK, [("content-type", "application/xml")], xml).into_response();
+    }
+    if key.is_empty() && method == Method::POST && q.contains_key("delete") {
+        let text = String::from_utf8_lossy(&body);
+        let mut deleted = String::new();
+        for part in text.split("<Key>").skip(1) {
+            let k = part.split("</Key>").next().unwrap_or("").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+            let _ = std::fs::remove_file(b.dir.join(&k));
+            b.markers.lock().unwrap().remove(&k);
+            deleted.push_str(&format!("<Deleted><Key>{}</Key></Deleted>", vpc_xml_escape(&k)));
+        }
+        let xml = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult>{deleted}</DeleteResult>");
+        return (StatusCode::OK, [("content-type", "application/xml")], xml).into_response();
+    }
+    let marker = key.ends_with('/');
+    match method {
+        Method::HEAD | Method::GET => {
+            let data = if marker {
+                if !b.markers.lock().unwrap().contains(&key) {
+                    return if method == Method::HEAD { StatusCode::NOT_FOUND.into_response() } else { err(StatusCode::NOT_FOUND, "NoSuchKey") };
+                }
+                vec![]
+            } else {
+                match std::fs::read(&file) {
+                    Ok(d) => d,
+                    Err(_) if method == Method::HEAD => return StatusCode::NOT_FOUND.into_response(),
+                    Err(_) => return err(StatusCode::NOT_FOUND, "NoSuchKey"),
+                }
+            };
+            let modified = std::fs::metadata(&file).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::now());
+            let (etag, len) = (vpc_etag(&data), data.len());
+            let range = headers.get("range").and_then(|v| v.to_str().ok()).and_then(|r| r.strip_prefix("bytes=")).map(str::to_string);
+            let (status, slice, content_range) = match range.as_deref().and_then(|r| r.split_once('-')) {
+                Some((a, z)) if len > 0 => {
+                    let start: usize = a.parse().unwrap_or(0);
+                    let end: usize = z.parse().map(|e: usize| e.min(len - 1)).unwrap_or(len - 1);
+                    if start >= len {
+                        return err(StatusCode::RANGE_NOT_SATISFIABLE, "InvalidRange");
+                    }
+                    (StatusCode::PARTIAL_CONTENT, data[start..=end].to_vec(), Some(format!("bytes {start}-{end}/{len}")))
+                }
+                _ => (StatusCode::OK, data, None),
+            };
+            let mut resp = axum::response::Response::builder()
+                .status(status)
+                .header("etag", &etag)
+                .header("last-modified", vpc_http_date(modified))
+                .header("content-type", "application/octet-stream")
+                .header("accept-ranges", "bytes")
+                .header("content-length", slice.len());
+            if let Some(cr) = content_range {
+                resp = resp.header("content-range", cr);
+            }
+            if method == Method::HEAD {
+                return resp.body(Body::empty()).unwrap();
+            }
+            b.bytes.fetch_add(slice.len() as u64, Relaxed);
+            resp.body(Body::from(slice)).unwrap()
+        }
+        Method::PUT => {
+            if q.contains_key("partNumber") || headers.contains_key("x-amz-copy-source") {
+                return err(StatusCode::NOT_IMPLEMENTED, "NotImplemented");
+            }
+            let _g = b.write_lock.lock().unwrap();
+            let current = if marker { b.markers.lock().unwrap().contains(&key).then(Vec::new) } else { std::fs::read(&file).ok() };
+            if headers.get("if-none-match").is_some_and(|v| v == "*") && current.is_some() {
+                return err(StatusCode::PRECONDITION_FAILED, "PreconditionFailed");
+            }
+            if let Some(m) = headers.get("if-match").and_then(|v| v.to_str().ok())
+                && current.as_ref().map(|c| vpc_etag(c)).as_deref() != Some(m)
+            {
+                return err(StatusCode::PRECONDITION_FAILED, "PreconditionFailed");
+            }
+            if marker {
+                b.markers.lock().unwrap().insert(key);
+            } else {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                let tmp = file.with_extension(format!("tmp-{}", tessera_core::ids::random_hex(4)));
+                std::fs::write(&tmp, &body).unwrap();
+                std::fs::rename(&tmp, &file).unwrap();
+                b.bytes.fetch_add(body.len() as u64, Relaxed);
+            }
+            (StatusCode::OK, [("etag", vpc_etag(&body))]).into_response()
+        }
+        Method::DELETE => {
+            let _ = std::fs::remove_file(&file);
+            b.markers.lock().unwrap().remove(&key);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => err(StatusCode::NOT_IMPLEMENTED, "NotImplemented"),
+    }
+}
+
+async fn vpc_bucket(dir: &std::path::Path, key_id: &str) -> (String, Arc<VpcBucket>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let b = Arc::new(VpcBucket {
+        dir: dir.to_path_buf(),
+        key_id: key_id.into(),
+        markers: Default::default(),
+        write_lock: Default::default(),
+        signed: Default::default(),
+        refused: Default::default(),
+        bytes: Default::default(),
+    });
+    let app = axum::Router::new().fallback(vpc_bucket_handler).layer(axum::extract::DefaultBodyLimit::disable()).with_state(b.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (base, b)
+}
+
+/// Tessera's side of a VPC deployment: the gateway (mTLS) and a pool with its first certificate.
+struct VpcControl {
+    gateway: String,
+    gateway_tap: Arc<tessera_vpc::Tap>,
+    ca_pem: String,
+    pool: tessera_api::vpc::PoolCert,
+    keys: KeyWrapper,
+}
+
+async fn vpc_control(env: &Env, tenant: uuid::Uuid) -> VpcControl {
+    use tessera_core::features::Feature;
+    let keys = KeyWrapper::Local(MasterKey::from_base64(&env.keys_b64).unwrap());
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, tenant, Feature::VpcWorkers, true).await.unwrap();
+    drop(c);
+    let (ca_pem, server) = tessera_api::vpc::issue_gateway_cert(&env.t.owner, &keys, vec!["localhost".into()]).await.unwrap();
+    let pool = tessera_api::vpc::create_pool(&env.t.owner, &keys, tenant, "test-account", None, time::Duration::days(90)).await.unwrap();
+    let tls = tessera_vpc::tls::server_config(&server.cert_pem, &server.key_pem, &ca_pem).unwrap();
+    let gateway_tap = Arc::new(tessera_vpc::Tap::default());
+    let gw = tessera_vpc::Gateway::new(env.t.db.clone()).with_tap(gateway_tap.clone()).recheck_every(Duration::from_millis(300));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gateway = format!("127.0.0.1:{}", l.local_addr().unwrap().port());
+    tokio::spawn(gw.serve(l, tls));
+    VpcControl { gateway, gateway_tap, ca_pem, pool, keys }
+}
+
+fn vpc_client(ctl: &VpcControl, cert: &tessera_vpc::pki::Issued, name: &str) -> tessera_vpc::client::ClientConfig {
+    tessera_vpc::client::ClientConfig {
+        gateway: ctl.gateway.clone(),
+        server_name: "localhost".into(),
+        ca_pem: ctl.ca_pem.clone(),
+        cert_pem: cert.cert_pem.clone(),
+        key_pem: tessera_core::SecretString::new(cert.key_pem.as_str()),
+        worker_name: name.into(),
+        slots: 2,
+        connections: vec![],
+    }
+}
+
+/// A TCP listener standing in for "any database": counts connection attempts (a VPC worker must make none).
+async fn vpc_db_trap() -> (String, Arc<std::sync::atomic::AtomicU64>) {
+    let n = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("postgres://nobody@127.0.0.1:{}/none", l.local_addr().unwrap().port());
+    let counted = n.clone();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            drop(s);
+        }
+    });
+    (url, n)
+}
+
+/// The worker in the customer's account: no D0, no master key, its own credentials and scratch.
+fn vpc_worker(
+    cfg: tessera_vpc::client::ClientConfig,
+    creds: Arc<tessera_workflow::vpc::LocalCredentials>,
+    db_url: &str,
+    scratch: &std::path::Path,
+) -> (Arc<tessera_vpc::Tap>, tokio::sync::watch::Sender<bool>) {
+    let mut media = test_media();
+    media.scratch_dir = scratch.to_path_buf();
+    let deps = Arc::new(Deps {
+        db: tessera_workflow::vpc::detached_db(db_url).unwrap(),
+        creds: tessera_workflow::CredentialSource::Customer(creds.clone()),
+        probe: ProbeCommand::default(),
+        proxy: ProxyConfig::default(),
+        worker_id: cfg.worker_name.clone(),
+        media,
+        region: None,
+    });
+    let tap = Arc::new(tessera_vpc::Tap::capturing());
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(tessera_workflow::vpc::run_worker(cfg, deps, creds, tap.clone(), rx));
+    (tap, stop)
+}
+
+async fn vpc_wait(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// 32-byte windows of media files that could not occur by chance in metadata (not printable text, not constant).
+fn vpc_media_windows(files: &[Vec<u8>]) -> std::collections::HashSet<[u8; 32]> {
+    let mut set = std::collections::HashSet::new();
+    for f in files {
+        for w in f.as_chunks::<32>().0 {
+            let distinct: std::collections::BTreeSet<u8> = w.iter().copied().collect();
+            if distinct.len() >= 12 && !w.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+                set.insert(*w);
+            }
+        }
+    }
+    set
+}
+
+fn vpc_usage(u: &Value, k: &str) -> f64 {
+    u["usage"].as_array().unwrap().iter().find(|l| l["kind"] == k).map(|l| l["quantity"].as_f64().unwrap()).unwrap_or(0.0)
+}
+
+#[tokio::test]
+async fn vpc_tenant_processes_assets_with_no_media_or_credentials_leaving_its_account() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(env) = Env::new(true).await else { return };
+    let (vt, other) = (env.tenant("vpc").await, env.tenant("plain").await);
+    // The customer's account: a bucket with its own key, a worker, its scratch.
+    let account = tempfile::tempdir().unwrap();
+    let bucket_dir = account.path().join("bucket");
+    if !make_av_clip(&bucket_dir.join("in/talk.mp4"), "1280x720", 10).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let (ak, sk) = ("custkey-only-in-account-0001", "customer-secret-never-leaves-0001");
+    let (endpoint, bucket) = vpc_bucket(&bucket_dir, ak).await;
+    let ctl = vpc_control(&env, vt.id).await;
+
+    // A customer-held connection: no credentials sent, none stored.
+    let body = json!({"name": "acct", "provider": "s3_compatible", "bucket": "media", "endpoint": endpoint, "region": "us-east-1", "credentials_location": "customer"});
+    let (s, _, v) = env.call(Some(&vt), Method::POST, "/v1/connections", Some(body), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["credentials_location"], "customer");
+    assert_eq!(v["vpc_pool_id"], json!(ctl.pool.pool.id));
+    let conn: uuid::Uuid = v["id"].as_str().unwrap().parse().unwrap();
+    let creds = Arc::new(tessera_workflow::vpc::LocalCredentials::new(None, false));
+    creds.insert(conn, json!({"access_key_id": ak, "secret_access_key": sk}).to_string().as_bytes());
+    let (db_url, db_attempts) = vpc_db_trap().await;
+    let (tap, _stop) = vpc_worker(vpc_client(&ctl, &ctl.pool.cert, "customer-worker-1"), creds, &db_url, &account.path().join("scratch"));
+
+    // Verified by the worker, in the account.
+    let v = env.settled(&vt, &conn.to_string()).await;
+    assert_eq!(v["state"], "active", "{v:#}");
+    assert_eq!(v["conformance"]["passed"], true);
+    assert!(!v.to_string().contains(sk) && !v.to_string().contains(ak));
+
+    // A non-VPC tenant on the same control plane keeps working, in process.
+    let plain_dir = tempfile::tempdir().unwrap();
+    assert!(make_av_clip(&plain_dir.path().join("in/b.mp4"), "640x360", 4).await);
+    let plain_conn = env.active_fs_connection(&other, plain_dir.path()).await;
+    let (s, _, pa) = env.call(Some(&other), Method::POST, "/v1/assets", Some(json!({"connection_id": plain_conn, "path": "in/b.mp4"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{pa}");
+
+    let (s, _, a) = env.call(Some(&vt), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/talk.mp4", "storage_policy": "lazy"})), None).await;
+    assert_eq!((s, a["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("storage_policy")), "{a}");
+    let (s, _, a) = env.call(Some(&vt), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/talk.mp4"})), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{a}");
+    let id = a["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&vt, &id, &["committed"], 600).await;
+    assert_eq!(v["state"], "committed", "{v:#}");
+    let rev = &v["revisions"][0];
+    assert_eq!(rev["rungs_materialized"], json!(["240p", "360p", "480p", "720p"]));
+    let kinds: Vec<&str> = rev["jobs"].as_array().unwrap().iter().map(|j| j["kind"].as_str().unwrap()).collect();
+    for k in ["probe", "fast_start", "encode_chunk", "package"] {
+        assert!(kinds.contains(&k), "{kinds:?}");
+    }
+    let pv = env.until_state(&other, pa["id"].as_str().unwrap(), &["committed"], 300).await;
+    assert_eq!(pv["state"], "committed", "the non-VPC tenant: {pv:#}");
+    assert!(plain_dir.path().join("tessera").join(pv["id"].as_str().unwrap()).exists());
+
+    // Committed and playable from the customer's storage alone.
+    let folder = bucket_dir.join("tessera").join(&id).join(rev["id"].as_str().unwrap());
+    let record = tessera_connector::commit::unseal(&std::fs::read(folder.join("tessera.json")).unwrap()).unwrap();
+    assert_eq!((record["generation"].as_u64(), record["state"].as_str()), (Some(2), Some("committed")));
+    let index: tessera_packager::manifest::Index = serde_json::from_slice(&std::fs::read(folder.join("index.json")).unwrap()).unwrap();
+    let mut media_files = vec![std::fs::read(bucket_dir.join("in/talk.mp4")).unwrap()];
+    for r in &index.renditions {
+        media_files.push(std::fs::read(folder.join(&r.init.path)).unwrap());
+        for seg in &r.segments {
+            let b = std::fs::read(folder.join(&seg.path)).unwrap();
+            assert_eq!(tessera_packager::sha256_hex(&b), seg.sha256, "{}", seg.path);
+            media_files.push(b);
+        }
+    }
+    for t in walk(&folder).iter().filter(|p| p.ends_with(".jpg")) {
+        media_files.push(std::fs::read(folder.join(t)).unwrap());
+    }
+    let playlist = folder.join("hls/720p/media.m3u8");
+    let frames = tokio::task::spawn_blocking(move || ffprobe_frames(playlist.to_str().unwrap())).await.unwrap();
+    assert_eq!(frames, 250, "10 s at 25 fps, decoded from the customer's bucket");
+
+    // What crossed the account boundary: only the job channel, and no media in it.
+    let media_bytes: u64 = media_files.iter().map(|f| f.len() as u64).sum();
+    let (wire, messages) = (tap.wire_bytes(), tap.message_bytes());
+    let windows = vpc_media_windows(&media_files);
+    let captured = tap.captured();
+    let hits = captured.iter().flat_map(|m| m.windows(32)).filter(|w| windows.contains(*w)).count();
+    eprintln!(
+        "VPC boundary: channel wire {wire} B (read {} / written {}), messages {messages} B by kind {:?}; media in the account {media_bytes} B in {} files ({} windows checked); in-account storage traffic {} B; media windows on the channel: {hits}; database connections from the worker: {}",
+        tap.wire_read.load(Relaxed),
+        tap.wire_written.load(Relaxed),
+        tap.by_kind(),
+        media_files.len(),
+        windows.len(),
+        bucket.bytes.load(Relaxed),
+        db_attempts.load(Relaxed)
+    );
+    assert_eq!(hits, 0, "no source, init or segment bytes on the channel");
+    assert!(windows.len() > 10_000, "the check covers the media");
+    assert!(wire < media_bytes / 20, "the channel carries metadata only: {wire} B vs {media_bytes} B of media");
+    let all: Vec<u8> = captured.concat();
+    for secret in [ak, sk] {
+        assert!(!all.windows(secret.len()).any(|w| w == secret.as_bytes()), "credential on the channel");
+    }
+    assert_eq!(db_attempts.load(Relaxed), 0, "the worker never contacts a database");
+    assert_eq!(bucket.refused.load(Relaxed), 0, "nothing without the customer's key touched the bucket (Tessera holds none)");
+    assert!(bucket.signed.load(Relaxed) > 0);
+    let jobs = tap.by_kind().get("in.job").map(|(n, _)| *n).unwrap_or(0);
+    assert_eq!(jobs, 4, "verify, probe, fast-start and ladder came to the worker; the other tenant's did not");
+
+    // Tessera's database holds no credential material for the connection, and cannot open it.
+    let row = {
+        let mut tx = env.t.db.tenant_tx(vt.id).await.unwrap();
+        let r = tessera_db::connections::get(&mut tx, vt.id, conn).await.unwrap().unwrap();
+        tx.commit().await.unwrap();
+        r
+    };
+    assert!(row.credentials.is_none() && row.customer_held());
+    let tables: Vec<String> = tessera_db::sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public'").fetch_all(&env.t.owner).await.unwrap();
+    for table in tables {
+        let q = format!("SELECT coalesce(string_agg(row_to_json(t)::text, ''), '') FROM \"{table}\" t");
+        let dump: String = tessera_db::sqlx::query_scalar(tessera_db::sqlx::AssertSqlSafe(q)).fetch_one(&env.t.owner).await.unwrap();
+        assert!(!dump.contains(ak) && !dump.contains(sk), "credential material in {table}");
+    }
+    let mut tx = env.t.db.tenant_tx(vt.id).await.unwrap();
+    let dek = env.state.tenant_dek(&mut tx, vt.id).await.unwrap();
+    let Err(p) = tessera_api::verify::open_row(&row, &dek, false) else { panic!("the API opened a customer-held connection") };
+    assert_eq!(p.code, "connection.customer_held");
+    let vault = tessera_workflow::CredentialSource::Vault(ctl.keys.clone());
+    assert!(vault.open(&mut tx, uuid::Uuid::nil(), &row).await.is_err());
+    tx.commit().await.unwrap();
+
+    // Usage came back for metering.
+    let (_, _, u) = env.call(Some(&vt), Method::GET, "/v1/usage", None, None).await;
+    assert_eq!(vpc_usage(&u, "vpc.jobs"), 4.0, "{u}");
+    assert!(vpc_usage(&u, "vpc.worker_seconds") > 0.0 && vpc_usage(&u, "vpc.bytes_written") > 0.0, "{u}");
+    assert!(vpc_usage(&u, "encode.source_minutes") > 0.0, "{u}");
+    let (_, _, pools) = env.call(Some(&vt), Method::GET, "/v1/vpc/pools", None, None).await;
+    assert_eq!(pools["data"][0]["connected_workers"], 1, "{pools}");
+    assert!(ctl.gateway_tap.welcomes.load(Relaxed) >= 1);
+    env.t.cleanup().await;
+}
+
+/// Echoes jobs back, so the channel can be tested without media.
+struct VpcEcho;
+
+impl tessera_vpc::client::JobHandler for VpcEcho {
+    fn run(&self, job: tessera_vpc::proto::Job) -> futures::future::BoxFuture<'static, tessera_vpc::client::JobReport> {
+        Box::pin(async move {
+            let usage = tessera_vpc::client::UsageReport { worker_seconds: 1.5, source_bytes_read: 10, bytes_written: 20 };
+            tessera_vpc::client::JobReport { result: Ok(job.job_id.into_bytes()), usage }
+        })
+    }
+}
+
+fn vpc_echo(cfg: tessera_vpc::client::ClientConfig) -> (Arc<tessera_vpc::Tap>, tokio::sync::watch::Sender<bool>) {
+    let tap = Arc::new(tessera_vpc::Tap::default());
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(tessera_vpc::client::run(cfg, Arc::new(VpcEcho), tap.clone(), rx));
+    (tap, stop)
+}
+
+async fn vpc_echo_job(pool: uuid::Uuid) -> Result<tessera_vpc::Outcome, tessera_vpc::DispatchError> {
+    let job = tessera_vpc::proto::Job { job_id: uuid::Uuid::now_v7().to_string(), kind: "probe".into(), ..Default::default() };
+    tessera_vpc::gateway::dispatch(pool, job, Default::default(), Duration::from_secs(5), Duration::from_secs(10)).await
+}
+
+async fn vpc_session(ctl: &VpcControl, cert: &tessera_vpc::pki::Issued) -> anyhow::Result<()> {
+    tessera_vpc::client::session(&vpc_client(ctl, cert, "probe-session"), Arc::new(VpcEcho), Arc::new(tessera_vpc::Tap::default())).await
+}
+
+#[tokio::test]
+async fn vpc_mtls_refuses_wrong_and_revoked_certificates_and_reconnects() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("vpc").await;
+    let ctl = vpc_control(&env, t.id).await;
+    let pool = ctl.pool.pool.id;
+
+    // A certificate from another CA fails the handshake; one from Tessera's CA that D0 never issued is refused.
+    let foreign = tessera_vpc::pki::Ca::generate().unwrap().issue_client(pool, time::Duration::days(1)).unwrap();
+    assert!(vpc_session(&ctl, &foreign).await.is_err(), "foreign CA");
+    let ca = tessera_api::vpc::load_or_create_ca(&env.t.owner, &ctl.keys).await.unwrap();
+    let unknown = ca.issue_client(pool, time::Duration::days(1)).unwrap();
+    let e = vpc_session(&ctl, &unknown).await.unwrap_err().to_string();
+    assert!(e.contains("vpc.cert_unknown"), "{e}");
+    assert_eq!(ctl.gateway_tap.welcomes.load(Relaxed), 0);
+    assert!(matches!(vpc_echo_job(pool).await, Err(tessera_vpc::DispatchError::NoWorker(_))));
+
+    // The pool's certificate connects; jobs round-trip and report usage.
+    let (tap, _stop) = vpc_echo(vpc_client(&ctl, &ctl.pool.cert, "w1"));
+    vpc_wait("the first session", 10, || tap.welcomes.load(Relaxed) == 1).await;
+    assert!(matches!(vpc_echo_job(pool).await, Ok(tessera_vpc::Outcome::Ok(_))));
+
+    // A network cut: the session drops, the worker reconnects on its own, jobs flow again.
+    tap.cut.store(true, Relaxed);
+    vpc_wait("the gateway to notice", 60, || tessera_vpc::gateway::connected(pool) == 0).await;
+    tap.cut.store(false, Relaxed);
+    vpc_wait("the reconnect", 15, || tap.welcomes.load(Relaxed) == 2 && tessera_vpc::gateway::connected(pool) == 1).await;
+    assert!(matches!(vpc_echo_job(pool).await, Ok(tessera_vpc::Outcome::Ok(_))));
+
+    // Rotation: a second certificate works alongside; revoking the others closes the old stream.
+    let rotated = tessera_api::vpc::rotate_cert(&env.t.owner, &ctl.keys, pool, false, time::Duration::days(90)).await.unwrap();
+    let (tap2, _stop2) = vpc_echo(vpc_client(&ctl, &rotated.cert, "w2"));
+    vpc_wait("the rotated certificate", 10, || tap2.welcomes.load(Relaxed) == 1 && tessera_vpc::gateway::connected(pool) == 2).await;
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::vpc::revoke_certs_except(&mut c, pool, rotated.cert.serial).await.unwrap();
+    drop(c);
+    vpc_wait("the old certificate's stream to close", 10, || tessera_vpc::gateway::connected(pool) == 1).await;
+    let e = vpc_session(&ctl, &ctl.pool.cert).await.unwrap_err().to_string();
+    assert!(e.contains("vpc.cert_revoked"), "{e}");
+
+    // A revoked pool: every stream closes and nothing reconnects.
+    let mut c = env.t.owner.acquire().await.unwrap();
+    assert!(tessera_db::vpc::revoke_pool(&mut c, pool).await.unwrap());
+    drop(c);
+    vpc_wait("the pool's streams to close", 10, || tessera_vpc::gateway::connected(pool) == 0).await;
+    let e = vpc_session(&ctl, &rotated.cert).await.unwrap_err().to_string();
+    assert!(e.contains("vpc.pool_revoked"), "{e}");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(tessera_vpc::gateway::connected(pool), 0, "the revoked workers' retries are refused");
+
+    // Each finished job was metered once, against the pool's tenant.
+    let (_, _, u) = env.call(Some(&t), Method::GET, "/v1/usage", None, None).await;
+    let got = (vpc_usage(&u, "vpc.jobs"), vpc_usage(&u, "vpc.worker_seconds"), vpc_usage(&u, "vpc.bytes_written"));
+    assert_eq!(got, (2.0, 3.0, 40.0), "{u}");
+    env.t.cleanup().await;
+}
+
+#[tokio::test]
+async fn vpc_connections_are_gated_and_never_take_credentials() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("vpc").await;
+    let body = |extra: Value| {
+        let mut b = json!({"name": "acct", "provider": "s3_compatible", "bucket": "media", "endpoint": "http://127.0.0.1:9", "credentials_location": "customer"});
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    // Off by default: the flag gates connections, pools and pool creation.
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body(json!({}))), None).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("feature.not_enabled")), "{v}");
+    let (s, _, _) = env.call(Some(&t), Method::GET, "/v1/vpc/pools", None, None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let keys = KeyWrapper::Local(MasterKey::from_base64(&env.keys_b64).unwrap());
+    assert!(tessera_api::vpc::create_pool(&env.t.owner, &keys, t.id, "p", None, time::Duration::days(1)).await.is_err());
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, t.id, tessera_core::features::Feature::VpcWorkers, true).await.unwrap();
+    drop(c);
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body(json!({}))), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "no pool yet: {v}");
+    assert_eq!(v["errors"][0]["field"], "vpc_pool_id");
+    let pool = tessera_api::vpc::create_pool(&env.t.owner, &keys, t.id, "acct", None, time::Duration::days(1)).await.unwrap();
+
+    for (extra, field) in [
+        (json!({"credentials": {"access_key_id": "AKIA1", "secret_access_key": "S1"}}), "credentials"),
+        (json!({"credentials_location": "elsewhere"}), "credentials_location"),
+    ] {
+        let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body(extra)), None).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        assert!(v["errors"].as_array().unwrap().iter().any(|e| e["field"] == field), "{v}");
+    }
+    let agent = json!({"name": "d", "provider": "agent", "credentials_location": "customer"});
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/connections", Some(agent), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let dir = tempfile::tempdir().unwrap();
+    let fs = json!({"name": "f", "provider": "fs", "path": dir.path(), "vpc_pool_id": pool.pool.id});
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/connections", Some(fs), None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    // Accepted without credentials; with no worker connected, verification says so instead of trying itself.
+    let (s, _, v) = env.call(Some(&t), Method::POST, "/v1/connections", Some(body(json!({}))), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id: uuid::Uuid = v["id"].as_str().unwrap().parse().unwrap();
+    let creds: Option<Vec<u8>> = tessera_db::sqlx::query_scalar("SELECT credentials FROM connections WHERE id = $1").bind(id).fetch_one(&env.t.owner).await.unwrap();
+    assert!(creds.is_none());
+    let bad = tessera_db::sqlx::query("UPDATE connections SET credentials = '\\x00'::bytea WHERE id = $1").bind(id).execute(&env.t.owner).await;
+    assert!(bad.is_err(), "D0 refuses credentials for a customer-held connection");
+    let v = env.settled(&t, &id.to_string()).await;
+    assert_eq!((v["state"].as_str(), v["last_error"]["code"].as_str()), (Some("failed"), Some("vpc.no_worker")), "{v:#}");
+    let (s, _, v) = env.call(Some(&t), Method::GET, "/v1/vpc/pools", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((v["data"][0]["name"].as_str(), v["data"][0]["state"].as_str()), (Some("acct"), Some("active")), "{v}");
+    assert_eq!(v["data"][0]["certificates"][0]["fingerprint_sha256"], hex::encode(pool.cert.fingerprint));
+    env.t.cleanup().await;
+}
+
+// ---- Phase 4: semantic clips ----
+
+async fn clips_on(env: &Env, t: &Tenant, on: bool) {
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, t.id, tessera_core::features::Feature::SemanticClips, on).await.unwrap();
+    drop(c);
+    env.state.forget_tenant(t.id);
+}
+
+/// Every file under `dir` with its size and modification time.
+fn listing(dir: &std::path::Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    let mut v: Vec<_> = walk(dir)
+        .into_iter()
+        .map(|p| {
+            let m = std::fs::metadata(dir.join(&p)).unwrap();
+            (p, m.len(), m.modified().unwrap())
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+async fn new_clip(env: &Env, t: &Tenant, asset: &str, body: Value) -> (StatusCode, Value) {
+    let (s, _, v) = env.call(Some(t), Method::POST, &format!("/v1/assets/{asset}/clips"), Some(body), None).await;
+    (s, v)
+}
+
+fn approx(v: &Value, want: f64) -> bool {
+    v.as_f64().is_some_and(|x| (x - want).abs() < 0.01)
+}
+
+/// A media-object URL of a playlist line, with the Range header a BYTERANGE tag asks for.
+fn segment_requests(media: &str) -> Vec<(String, Option<String>)> {
+    let mut out = vec![];
+    let mut range = None;
+    for l in media.lines() {
+        if let Some(r) = l.strip_prefix("#EXT-X-BYTERANGE:") {
+            let (len, off) = r.split_once('@').unwrap();
+            let (len, off): (u64, u64) = (len.parse().unwrap(), off.parse().unwrap());
+            range = Some(format!("bytes={off}-{}", off + len - 1));
+        } else if !l.starts_with('#') && !l.is_empty() {
+            out.push((l.to_string(), range.take()));
+        }
+    }
+    out
+}
+
+/// Week 46-50 acceptance: clips by time and from a search hit play through the edge (signed and public, HLS and
+/// DASH) with frame counts of the snapped range, and nothing is written to the customer's storage; scope, feature
+/// flag, tenant isolation and parent deletion.
+#[tokio::test]
+async fn clips_play_through_the_edge_with_no_new_media() {
+    let Some(env) = ai_env().await else { return };
+    let (a, b, c) = (env.tenant("a").await, env.tenant("b").await, env.tenant("c").await);
+    ai_on(&env, &a).await;
+    clips_on(&env, &a, true).await;
+    clips_on(&env, &b, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    if !ai_clip(dir.path(), "talk.mp4", 12, &["welcome to the show", "the volcano erupts and lava flows", "thanks for watching"]).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&a, dir.path()).await;
+    let asset = ai_register(&env, &a, &conn, "in/talk.mp4", json!({})).await;
+    let v = until_indexed(&env, &a, &asset).await;
+    let rev = v["current_revision_id"].as_str().unwrap().to_string();
+    let (_, _, parent) = env.call(Some(&a), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": asset, "policy": "public"})), None).await;
+    let parent_pid = parent["id"].as_str().unwrap().to_string();
+    let (_, _, key) = env.call(Some(&a), Method::POST, "/v1/signing-keys", None, None).await;
+    let (kid, private) = (key["id"].as_str().unwrap().to_string(), key["private_key"].as_str().unwrap().to_string());
+    let sign = |sub: &str, aud: &str| {
+        let exp = time::OffsetDateTime::now_utc().unix_timestamp() + 600;
+        tessera_tokens::sign(&tessera_tokens::Claims { sub: sub.into(), aud: aud.into(), exp }, &kid, &private).unwrap()
+    };
+    let before = listing(dir.path());
+
+    // Feature off: 403 on every clip route.
+    for (m, p, body) in [
+        (Method::POST, format!("/v1/assets/{asset}/clips"), Some(json!({"start_s": 0, "end_s": 4}))),
+        (Method::GET, "/v1/clips".to_string(), None),
+        (Method::GET, format!("/v1/clips/{}", uuid::Uuid::nil()), None),
+        (Method::DELETE, format!("/v1/clips/{}", uuid::Uuid::nil()), None),
+    ] {
+        let (s, _, v) = env.call(Some(&c), m, &p, body, None).await;
+        assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("feature.not_enabled")), "{p}: {v}");
+    }
+
+    // By time, signed: 4.5-11 s snaps to 4-12 s (two segments).
+    let (s, by_time) = new_clip(&env, &a, &asset, json!({"start_s": 4.5, "end_s": 11.0, "title": "  The eruption ", "policy": "signed"})).await;
+    assert_eq!(s, StatusCode::CREATED, "{by_time:#}");
+    assert!(approx(&by_time["start_s"], 4.0) && approx(&by_time["end_s"], 12.0) && approx(&by_time["duration_s"], 8.0), "{by_time:#}");
+    assert_eq!((by_time["segments"].as_i64(), by_time["title"].as_str(), by_time["revision_id"].as_str()), (Some(2), Some("The eruption"), Some(rev.as_str())));
+    assert!(approx(&by_time["requested"]["start_s"], 4.5) && approx(&by_time["timeline"]["parent_offset_s"], 4.0), "{by_time:#}");
+    assert_eq!((by_time["source"]["kind"].as_str(), by_time["state"].as_str(), by_time["playback_ids"][0]["policy"].as_str()), (Some("range"), Some("ready"), Some("signed")));
+    let time_pid = by_time["playback_id"].as_str().unwrap().to_string();
+    assert_eq!(by_time["playback_ids"][0]["clip_id"], by_time["id"]);
+
+    // From search: the query's hit (4-8 s), and a hit's `clip` object posted as is.
+    let (s, by_query) = new_clip(&env, &a, &asset, json!({"query": "volcano lava", "padding_s": 0})).await;
+    assert_eq!(s, StatusCode::CREATED, "{by_query:#}");
+    assert!(approx(&by_query["start_s"], 4.0) && approx(&by_query["end_s"], 8.0), "{by_query:#}");
+    assert_eq!((by_query["source"]["kind"].as_str(), by_query["source"]["segment"].as_u64()), (Some("search"), Some(2)), "{by_query:#}");
+    assert!(by_query["source"]["snippet"].as_str().unwrap().contains("volcano"));
+    let (_, hits) = ai_search(&env, &a, json!({"query": "thanks for watching"})).await;
+    let (s, from_hit) = new_clip(&env, &a, &asset, hits["data"][0]["clip"].clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{from_hit:#}");
+    assert!(approx(&from_hit["start_s"], 8.0) && approx(&from_hit["end_s"], 12.0), "{from_hit:#}");
+    let (s, padded) = new_clip(&env, &a, &asset, json!({"query": "volcano lava", "padding_s": 0.5})).await;
+    assert!(s == StatusCode::CREATED && approx(&padded["start_s"], 0.0) && approx(&padded["end_s"], 12.0), "padding widens to the neighbours: {padded:#}");
+    let query_pid = by_query["playback_id"].as_str().unwrap().to_string();
+
+    // Validation.
+    for (body, field) in [
+        (json!({"start_s": 6, "end_s": 5}), "end_s"),
+        (json!({"start_s": 99, "end_s": 100}), "start_s"),
+        (json!({"start_s": 1, "end_s": 2, "query": "lava"}), "query"),
+        (json!({"end_s": 2}), "start_s"),
+        (json!({"start_s": 1, "end_s": 2, "padding_s": 61}), "padding_s"),
+        (json!({"start_s": 1, "end_s": 2, "allowed_origins": ["nope"]}), "allowed_origins"),
+    ] {
+        let (s, v) = new_clip(&env, &a, &asset, body.clone()).await;
+        assert_eq!((s, v["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some(field)), "{body}: {v}");
+    }
+    let (s, v) = new_clip(&env, &a, &asset, json!({"query": "zzzqqq xylophone", "mode": "keyword"})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::NOT_FOUND, Some("clip.no_match")), "{v}");
+
+    // Play both through the edge: frames match the snapped duration (25 fps).
+    let base = serve_edge(&env).await;
+    let tok = sign(&time_pid, "v");
+    assert_eq!(http_text(&format!("{base}/{time_pid}.m3u8")).await.0, 403, "signed clips need a viewer token");
+    assert_eq!(http_text(&format!("{base}/{time_pid}.m3u8?token={}", sign(&parent_pid, "v"))).await.0, 403, "another id's token");
+    let (st, master) = http_text(&format!("{base}/{time_pid}.m3u8?token={tok}")).await;
+    assert_eq!(st, 200, "{master}");
+    assert!(master.contains(&format!("/{time_pid}/hls/360p/media.m3u8?t=")), "{master}");
+    let url = format!("{base}/{time_pid}.m3u8?token={tok}");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 200, "8 s of the time clip");
+    let url = format!("{base}/{query_pid}.m3u8");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 100, "4 s of the search clip");
+    let url = format!("{base}/{query_pid}.mpd");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 100, "the DASH clip");
+    let (_, mpd) = http_text(&format!("{base}/{query_pid}.mpd")).await;
+    assert!(mpd.contains("presentationTimeOffset=") && mpd.matches("presentationTimeOffset=").count() == mpd.matches("<Representation ").count() && mpd.contains("mediaPresentationDuration=\"PT4.0"), "{mpd}");
+
+    // The media playlist lists only the clip's segments, the parent's objects; others are refused.
+    let media_line = master.lines().find(|l| l.contains("/hls/360p/media.m3u8")).unwrap();
+    let (_, media) = http_text(&format!("{base}{media_line}")).await;
+    let (_, parent_master) = http_text(&format!("{base}/{parent_pid}.m3u8")).await;
+    let parent_line = parent_master.lines().find(|l| l.contains("/hls/360p/media.m3u8")).unwrap();
+    let (_, parent_media) = http_text(&format!("{base}{parent_line}")).await;
+    let ours = segment_requests(&media);
+    let theirs = segment_requests(&parent_media);
+    assert_eq!((ours.len(), theirs.len()), (2, 3), "{media}\n{parent_media}");
+    let path_of = |u: &str| u.split('?').next().unwrap().split_once("/cmaf/").unwrap().1.to_string();
+    assert_eq!(path_of(&ours[0].0), path_of(&theirs[1].0), "the same objects as the parent");
+    assert!(!media.contains("DISCONTINUITY") && media.contains("#EXT-X-MAP:URI="), "{media}");
+    let http = reqwest::Client::new();
+    let get = |url: String, range: Option<String>| {
+        let http = http.clone();
+        async move {
+            let mut r = http.get(url);
+            if let Some(h) = range {
+                r = r.header("range", h);
+            }
+            let r = r.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap_or_default())
+        }
+    };
+    let (st, _) = get(format!("{base}{}", ours[0].0), ours[0].1.clone()).await;
+    assert!(st == 200 || st == 206, "{st}");
+    let derived = ours[0].0.split("?t=").nth(1).unwrap();
+    let outside = format!("{base}/{time_pid}/cmaf/{}?t={derived}", path_of(&theirs[0].0));
+    let (st, body) = get(outside, theirs[0].1.clone()).await;
+    assert!(st == 403 && body.contains("clip.out_of_range"), "the first segment is not in the clip: {st} {body}");
+
+    // Storyboard and captions are cut to the window and start at 0.
+    let (st, board) = http_text(&format!("{base}/{time_pid}/storyboard.vtt?token={}", sign(&time_pid, "t"))).await;
+    assert_eq!(st, 200, "{board}");
+    let (_, parent_board) = http_text(&format!("{base}/{parent_pid}/storyboard.vtt")).await;
+    assert!(board.contains("00:00:00.000 --> 00:00:01.000") && board.contains("--> 00:00:08.000") && !board.contains("00:00:1"), "{board}");
+    assert!(parent_board.contains("00:00:00.000 --> 00:00:05.000"), "the parent's is not cut: {parent_board}");
+    if let Some(sub) = master.lines().find(|l| l.contains("TYPE=SUBTITLES")) {
+        let uri = sub.split("URI=\"").nth(1).unwrap().split('"').next().unwrap();
+        let (_, sp) = http_text(&format!("{base}{uri}")).await;
+        let vtt_url = sp.lines().find(|l| l.contains("/captions/")).unwrap();
+        let (st, vtt) = http_text(&format!("{base}{vtt_url}")).await;
+        assert!(st == 200 && vtt.starts_with("WEBVTT") && !vtt.contains("welcome"), "{vtt}");
+    }
+    let (st, thumb) = get(format!("{base}/{time_pid}/thumbnail.jpg?token={}", sign(&time_pid, "t")), None).await;
+    assert_eq!(st, 200, "{thumb}");
+
+    // No object was written to the customer's storage by any clip call or play.
+    assert_eq!(listing(dir.path()), before, "clips wrote to the customer's storage");
+
+    // List, get, and the parent's own playback ids.
+    let (s, _, l) = env.call(Some(&a), Method::GET, &format!("/v1/clips?asset_id={asset}"), None, None).await;
+    assert_eq!((s, l["data"].as_array().map(Vec::len)), (StatusCode::OK, Some(4)), "{l:#}");
+    let (_, _, l) = env.call(Some(&a), Method::GET, "/v1/clips?limit=2", None, None).await;
+    assert_eq!((l["data"].as_array().unwrap().len(), l["data"][0]["id"].clone()), (2, by_time["id"].clone()), "{l:#}");
+    let (_, _, l2) = env.call(Some(&a), Method::GET, &format!("/v1/clips?limit=2&cursor={}", l["next_cursor"].as_str().unwrap()), None, None).await;
+    assert_eq!(l2["data"][0]["id"], from_hit["id"], "{l2:#}");
+    let clip_id = by_time["id"].as_str().unwrap().to_string();
+    let (s, _, g) = env.call(Some(&a), Method::GET, &format!("/v1/clips/{clip_id}"), None, None).await;
+    assert_eq!((s, g["playback_id"].as_str()), (StatusCode::OK, Some(time_pid.as_str())), "{g:#}");
+    let (_, _, av) = env.call(Some(&a), Method::GET, &format!("/v1/assets/{asset}"), None, None).await;
+    assert_eq!(av["playback_ids"].as_array().unwrap().len(), 1, "clip playback ids are not the asset's: {av:#}");
+
+    // Tenant isolation.
+    let (s, _, _) = env.call(Some(&b), Method::GET, &format!("/v1/clips/{clip_id}"), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, _, l) = env.call(Some(&b), Method::GET, "/v1/clips", None, None).await;
+    assert_eq!(l["data"], json!([]));
+    let (s, v) = new_clip(&env, &b, &asset, json!({"start_s": 0, "end_s": 4})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, _, _) = env.call(Some(&b), Method::DELETE, &format!("/v1/clips/{clip_id}"), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // The flag off stops clip playback too; on again, it plays.
+    clips_on(&env, &a, false).await;
+    let (st, body) = http_text(&format!("{base}/{query_pid}.m3u8")).await;
+    assert!(st == 403 && body.contains("feature.not_enabled"), "{st} {body}");
+    assert_eq!(http_text(&format!("{base}/{parent_pid}.m3u8")).await.0, 200, "the parent is not a clip");
+    clips_on(&env, &a, true).await;
+    assert_eq!(http_text(&format!("{base}/{query_pid}.m3u8")).await.0, 200);
+
+    // Deleting a clip removes its playback id.
+    let (s, _, d) = env.call(Some(&a), Method::DELETE, &format!("/v1/clips/{}", by_query["id"].as_str().unwrap()), None, None).await;
+    assert_eq!((s, d["deleted"].as_bool()), (StatusCode::OK, Some(true)), "{d}");
+    assert_eq!(http_text(&format!("{base}/{query_pid}.m3u8")).await.0, 404);
+    assert_eq!(http_text(&format!("{base}/{parent_pid}.m3u8")).await.0, 200);
+
+    // Parent deletion: its clips go with it.
+    let (s, _, _) = env.call(Some(&a), Method::DELETE, &format!("/v1/assets/{asset}"), None, None).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    assert_eq!(http_text(&format!("{base}/{time_pid}.m3u8?token={tok}")).await.0, 404);
+    let (s, _, _) = env.call(Some(&a), Method::GET, &format!("/v1/clips/{clip_id}"), None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, _, l) = env.call(Some(&a), Method::GET, "/v1/clips", None, None).await;
+    assert_eq!(l["data"], json!([]), "{l:#}");
+    env.t.cleanup().await;
+}
+
+/// A clip stays pinned to its revision when the source changes, and reports a clear error once retention purges it.
+#[tokio::test]
+async fn clips_stay_pinned_until_their_revision_is_purged() {
+    let Some(env) = Env::new(true).await else { return };
+    let t = env.tenant("p").await;
+    clips_on(&env, &t, true).await;
+    let dir = tempfile::tempdir().unwrap();
+    if !make_test_clip(&dir.path().join("v.mp4"), 8, 400).await {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let conn = env.active_fs_connection(&t, dir.path()).await;
+    let (_, _, v) = env.call(Some(&t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "v.mp4"})), None).await;
+    let asset = v["id"].as_str().unwrap().to_string();
+    let v = env.until_state(&t, &asset, &["committed"], 300).await;
+    let first = v["current_revision_id"].as_str().unwrap().to_string();
+    let (s, clip) = new_clip(&env, &t, &asset, json!({"start_s": 0, "end_s": 3})).await;
+    assert_eq!(s, StatusCode::CREATED, "{clip:#}");
+    let pid = clip["playback_id"].as_str().unwrap().to_string();
+    let base = serve_edge(&env).await;
+
+    // A longer take replaces the source: the clip keeps its revision.
+    assert!(make_test_clip(&dir.path().join("v2.mp4"), 12, 600).await);
+    std::fs::rename(dir.path().join("v2.mp4"), dir.path().join("v.mp4")).unwrap();
+    let (_, _, c) = env.call(Some(&t), Method::POST, &format!("/v1/assets/{asset}/check-source"), None, None).await;
+    assert_eq!(c["changed"], true, "{c}");
+    let second = c["revision_id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while env.call(Some(&t), Method::GET, &format!("/v1/assets/{asset}"), None, None).await.2["current_revision_id"] != second.as_str() {
+        assert!(Instant::now() < deadline, "the new revision never became current");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    env.state.forget_tenant(t.id);
+    let url = format!("{base}/{pid}.m3u8");
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&url)).await.unwrap(), 100, "still the first take's 0-4 s");
+    let (_, _, g) = env.call(Some(&t), Method::GET, &format!("/v1/clips/{}", clip["id"].as_str().unwrap()), None, None).await;
+    assert_eq!((g["revision_id"].as_str(), g["state"].as_str()), (Some(first.as_str()), Some("ready")), "{g:#}");
+    let (s, v) = new_clip(&env, &t, &asset, json!({"start_s": 9, "end_s": 10})).await;
+    assert!(s == StatusCode::CREATED && v["revision_id"] == second.as_str(), "new clips cut the current revision: {v:#}");
+    let (s, v) = new_clip(&env, &t, &asset, json!({"start_s": 0, "end_s": 1, "revision_id": uuid::Uuid::nil()})).await;
+    assert_eq!((s, v["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("revision_id")), "{v}");
+
+    // Retention purges the old revision: the clip answers 410 and says why.
+    let (s, _, v) = env.call(Some(&t), Method::PATCH, "/v1/settings", Some(json!({"superseded_grace_days": 0})), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let report = tessera_api::janitor::run_once(&env.state).await.unwrap();
+    assert_eq!(report.purged_revisions, 1, "{report:?}");
+    let (st, body) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert!(st == 410 && body.contains("clip.revision_purged"), "{st} {body}");
+    let (_, _, g) = env.call(Some(&t), Method::GET, &format!("/v1/clips/{}", clip["id"].as_str().unwrap()), None, None).await;
+    assert_eq!(g["state"], "revision_purged", "{g:#}");
+    let (s, v) = new_clip(&env, &t, &asset, json!({"start_s": 0, "end_s": 1, "revision_id": first})).await;
+    assert_eq!((s, v["code"].as_str()), (StatusCode::CONFLICT, Some("clip.revision_not_playable")), "{v}");
+    env.t.cleanup().await;
+}
+
+// ---- Phase 4: HDR ----
+
+/// A 640x360 HEVC Main10 HDR clip with audio: a test pattern on top and a luma ramp (0-1000 nits PQ, or full-scale
+/// HLG) on rows 180-359. The PQ clip carries HDR10 metadata in SEI only, as cameras write it.
+async fn make_hdr_clip(path: &std::path::Path, hlg: bool, seconds: u32) -> bool {
+    let (trc, ramp) = if hlg { ("arib-std-b67", 876) } else { ("smpte2084", 658) };
+    let mut params = format!("log-level=error:repeat-headers=1:colorprim=bt2020:transfer={trc}:colormatrix=bt2020nc");
+    if !hlg {
+        params.push_str(":hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400");
+    }
+    let graph = format!(
+        "[0]zscale=tin=bt709:min=bt709:pin=bt709:rin=tv:t={trc}:m=bt2020nc:p=bt2020:r=tv:npl=203,format=yuv420p10le[top];\
+         [1]format=yuv420p10le,geq=lum='64+X/W*{ramp}':cb=512:cr=512[bot];[top][bot]vstack[v]"
+    );
+    ffmpeg_ok(&[
+        "-f", "lavfi", "-i", &format!("testsrc2=s=640x180:r=25:d={seconds}"),
+        "-f", "lavfi", "-i", &format!("color=c=black:s=640x180:r=25:d={seconds}"),
+        "-f", "lavfi", "-i", &format!("sine=frequency=440:duration={seconds}"),
+        "-filter_complex", &graph, "-map", "[v]", "-map", "2:a",
+        "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params", &params,
+        "-color_primaries", "bt2020", "-color_trc", trc, "-colorspace", "bt2020nc", "-tag:v", "hvc1", "-c:a", "aac",
+        path.to_str().unwrap(),
+    ])
+    .await
+}
+
+/// `key=value` stream fields of the first video stream.
+fn video_fields(file: &std::path::Path) -> HashMap<String, String> {
+    let out = std::process::Command::new("ffprobe").args(["-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "default=nw=1"]).arg(file).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
+}
+
+/// A rendition's init segment and first media segment as one playable file.
+fn stitch(folder: &std::path::Path, r: &tessera_packager::manifest::Rendition, out: &std::path::Path) -> std::path::PathBuf {
+    let mut b = std::fs::read(folder.join(&r.init.path)).unwrap();
+    b.extend(std::fs::read(folder.join(&r.segments[0].path)).unwrap());
+    let p = out.join(format!("{}.mp4", r.id));
+    std::fs::write(&p, &b).unwrap();
+    p
+}
+
+/// The ramp row of the first frame as 8-bit luma.
+fn ramp_luma(file: &std::path::Path) -> Vec<u8> {
+    let out = std::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-i"]).arg(file)
+        .args(["-vf", "crop=640:2:0:270,format=gray", "-frames:v", "1", "-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    out.stdout[..640].to_vec()
+}
+
+/// Frames decoded from a playlist (ffprobe adds a field for the stream's side data on HDR streams).
+fn hdr_frames(input: &str) -> u64 {
+    let out = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1", input])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|l| l.trim().parse().ok()).unwrap_or(0)
+}
+
+/// The master playlist line of a rung.
+fn variant_line<'a>(master: &'a str, rung: &str) -> &'a str {
+    let lines: Vec<&str> = master.lines().collect();
+    let i = lines.iter().position(|l| l.contains(&format!("{rung}/media.m3u8")) && !l.starts_with('#')).unwrap_or_else(|| panic!("no {rung}: {master}"));
+    lines[i - 1]
+}
+
+/// Week 54 done-when: "HDR plays on Apple TV, recent iPhones and HDR-capable browsers; SDR devices get tone-mapped
+/// rungs". HDR10 and HLG with the flag on (HEVC, and AV1 where this ffmpeg has it), an SDR source, and the flag off.
+#[tokio::test]
+async fn hdr_ladders_signalled_and_played_through_the_edge() {
+    use tessera_core::features::Feature;
+    let Some(env) = Env::new(true).await else { return };
+    let on = env.tenant("hdr-on").await;
+    let off = env.tenant("hdr-off").await;
+    let (dir_on, dir_off, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let enc = tessera_encode::encoders::detect("ffmpeg").await;
+    if !enc.x265 || !make_hdr_clip(&dir_on.path().join("pq.mp4"), false, 4).await {
+        eprintln!("SKIPPED: ffmpeg with libx265 not available");
+        return;
+    }
+    assert!(make_hdr_clip(&dir_on.path().join("hlg.mp4"), true, 4).await);
+    std::fs::copy(dir_on.path().join("pq.mp4"), dir_off.path().join("pq.mp4")).unwrap();
+    assert!(make_av_clip(&dir_on.path().join("sdr.mp4"), "640x360", 4).await);
+    let av1 = enc.for_codec(tessera_encode::ladder::VideoCodec::Av1).is_some();
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, on.id, Feature::Hdr, true).await.unwrap();
+    drop(c);
+
+    let conn_on = env.active_fs_connection(&on, dir_on.path()).await;
+    let conn_off = env.active_fs_connection(&off, dir_off.path()).await;
+    let (s, _, e) = env.call(Some(&on), Method::POST, "/v1/assets", Some(json!({"connection_id": conn_on, "path": "pq.mp4", "rungs": ["hdr_hevc_720p"]})), None).await;
+    assert_eq!((s, e["errors"][0]["field"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("rungs")), "{e}");
+    let started = Instant::now();
+    let mut ids = HashMap::new();
+    for (t, conn, name, codecs) in [(&on, &conn_on, "pq.mp4", json!(["h264"])), (&on, &conn_on, "hlg.mp4", if av1 { json!(["h264", "av1"]) } else { json!(["h264"]) }),
+                                    (&on, &conn_on, "sdr.mp4", json!(["h264"])), (&off, &conn_off, "pq.mp4", json!(["h264"]))] {
+        let (s, _, v) = env.call(Some(t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": name, "codecs": codecs})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{name}: {v}");
+        ids.insert((t.id, name), v["id"].as_str().unwrap().to_string());
+    }
+    let mut done = HashMap::new();
+    for ((tid, name), id) in &ids {
+        let t = if *tid == on.id { &on } else { &off };
+        let v = env.until_state(t, id, &["committed"], 600).await;
+        assert_eq!(v["state"], "committed", "{name}: {v:#}");
+        done.insert((*tid, *name), v);
+    }
+    eprintln!("HDR: four 4 s 640x360 assets committed in {:.1} s", started.elapsed().as_secs_f64());
+    let folder = |root: &std::path::Path, v: &Value| root.join("tessera").join(v["id"].as_str().unwrap()).join(v["current_revision_id"].as_str().unwrap());
+    let index_of = |f: &std::path::Path| -> tessera_packager::manifest::Index { serde_json::from_slice(&std::fs::read(f.join("index.json")).unwrap()).unwrap() };
+    let base = serve_edge(&env).await;
+
+    // HDR10, flag on: probe metadata, HEVC Main10 PQ rung beside the tone-mapped SDR ladder.
+    let v = &done[&(on.id, "pq.mp4")];
+    let md = &v["metadata"]["video"]["hdr_metadata"];
+    assert_eq!((v["metadata"]["video"]["hdr"].as_str(), md["primaries"].as_str()), (Some("pq"), Some("bt2020")), "{v:#}");
+    assert_eq!((md["mastering_display"]["max_luminance"].as_u64(), md["content_light"]["max_cll"].as_u64()), (Some(10_000_000), Some(1000)), "{md}");
+    let rev = &v["revisions"][0];
+    assert_eq!(rev["hdr"], json!({"transfer": "pq", "rungs": ["hdr_hevc_360p", "hdr_hevc_480p", "hdr_hevc_720p", "hdr_hevc_1080p"], "tone_map": "hable"}), "{rev:#}");
+    assert_eq!(v["rungs_materialized"], json!(["240p", "360p", "hdr_hevc_360p"]), "{v:#}");
+    let f = folder(dir_on.path(), v);
+    let index = index_of(&f);
+    let r = |id: &str| index.renditions.iter().find(|r| r.id == id).unwrap().clone();
+    let hevc = r("hdr_hevc_360p");
+    assert!(hevc.track.codec.starts_with("hvc1.2.4.L"), "{}", hevc.track.codec);
+    assert_eq!(hevc.track.color.map(|c| (c.primaries, c.transfer, c.matrix)), Some((9, 16, 9)));
+    let hf = video_fields(&stitch(&f, &hevc, work.path()));
+    eprintln!("hdr_hevc_360p ffprobe: {:?}", ["codec_tag_string", "profile", "pix_fmt", "color_transfer", "color_primaries", "color_space"].map(|k| format!("{k}={}", hf[k])));
+    assert_eq!(["codec_tag_string", "profile", "pix_fmt", "color_transfer", "color_primaries"].map(|k| hf[k].as_str()), ["hvc1", "Main 10", "yuv420p10le", "smpte2084", "bt2020"]);
+    let hevc_init = std::fs::read(f.join(&hevc.init.path)).unwrap();
+    assert!(hevc_init.windows(4).any(|w| w == b"mdcv") && hevc_init.windows(4).any(|w| w == b"clli"), "HDR10 metadata in the init segment");
+    for sdr in ["360p", "240p"] {
+        let s = r(sdr);
+        let path = stitch(&f, &s, work.path());
+        let sf = video_fields(&path);
+        assert_eq!(["pix_fmt", "color_transfer", "color_primaries", "color_space"].map(|k| sf[k].as_str()), ["yuv420p", "bt709", "bt709", "bt709"], "{sdr}");
+        assert!(!std::fs::read(f.join(&s.init.path)).unwrap().windows(4).any(|w| w == b"mdcv"), "{sdr}: no mastering display on SDR");
+    }
+    // Tone-mapped, not clipped or washed out: the 0-1000 nit ramp rises across the frame with highlight detail.
+    let row = ramp_luma(&stitch(&f, &r("360p"), work.path()));
+    let cols = [64usize, 192, 320, 448, 576, 639].map(|c| row[c]);
+    let highlights: std::collections::BTreeSet<u8> = row[448..].iter().copied().collect();
+    eprintln!("tone-mapped 360p ramp {cols:?}, {} highlight levels", highlights.len());
+    assert!(cols.windows(2).all(|w| w[1] > w[0] + 5) && cols[5] >= 220 && cols[0] <= 40 && highlights.len() >= 40, "{cols:?} {}", highlights.len());
+
+    // Through the edge: VIDEO-RANGE and CODECS in HLS, CICP properties in DASH, and the HDR rung plays.
+    let (_, _, pb) = env.call(Some(&on), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": v["id"], "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let (st, m) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert_eq!(st, 200, "{m}");
+    let hl = variant_line(&m, "hdr_hevc_360p");
+    eprintln!("{hl}");
+    assert!(hl.contains(&format!("CODECS=\"{},mp4a.40.2\"", hevc.track.codec)) && hl.contains(",VIDEO-RANGE=PQ,"), "{hl}");
+    assert!(variant_line(&m, "/360p").contains("VIDEO-RANGE=SDR") && variant_line(&m, "/240p").contains("VIDEO-RANGE=SDR"), "{m}");
+    assert!(!m.contains("SUPPLEMENTAL-CODECS"));
+    let hdr_url = format!("{base}{}", m.lines().find(|l| l.contains("/hls/hdr_hevc_360p/media.m3u8")).unwrap());
+    let frames = tokio::task::spawn_blocking(move || hdr_frames(&hdr_url)).await.unwrap();
+    assert_eq!(frames, 100, "the HDR10 rung plays through the edge");
+    let (st, mpd) = http_text(&format!("{base}/{pid}.mpd")).await;
+    assert_eq!(st, 200, "{mpd}");
+    assert!(mpd.contains("<EssentialProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:TransferCharacteristics\" value=\"16\"/>"), "{mpd}");
+    assert!(mpd.contains("cicp:ColourPrimaries\" value=\"9\"") && mpd.contains("cicp:MatrixCoefficients\" value=\"9\""), "{mpd}");
+    assert_eq!(mpd.matches("EssentialProperty").count(), 1, "only the HDR set: {mpd}");
+
+    // HLG, flag on: HLG rungs (HEVC, and AV1 10-bit with an AV1 ladder).
+    let v = &done[&(on.id, "hlg.mp4")];
+    assert_eq!(v["revisions"][0]["hdr"]["transfer"], "hlg");
+    let f = folder(dir_on.path(), v);
+    let index = index_of(&f);
+    let hevc = index.renditions.iter().find(|r| r.id == "hdr_hevc_360p").unwrap();
+    assert_eq!(video_fields(&stitch(&f, hevc, work.path()))["color_transfer"], "arib-std-b67");
+    assert!(!std::fs::read(f.join(&hevc.init.path)).unwrap().windows(4).any(|w| w == b"mdcv"), "HLG has no static metadata");
+    let (_, _, pb) = env.call(Some(&on), Method::POST, "/v1/playback-ids", Some(json!({"asset_id": v["id"], "policy": "public"})), None).await;
+    let pid = pb["id"].as_str().unwrap().to_string();
+    let (_, m) = http_text(&format!("{base}/{pid}.m3u8")).await;
+    assert!(variant_line(&m, "hdr_hevc_360p").contains("VIDEO-RANGE=HLG"), "{m}");
+    let (_, mpd) = http_text(&format!("{base}/{pid}.mpd")).await;
+    assert!(mpd.contains("cicp:TransferCharacteristics\" value=\"18\""), "{mpd}");
+    if av1 {
+        let a = index.renditions.iter().find(|r| r.id == "hdr_av1_360p").unwrap_or_else(|| panic!("{:?}", index.renditions.iter().map(|r| &r.id).collect::<Vec<_>>()));
+        assert!(a.track.codec.starts_with("av01.0.") && a.track.codec.ends_with("M.10"), "{}", a.track.codec);
+        let af = video_fields(&stitch(&f, a, work.path()));
+        assert_eq!(["pix_fmt", "color_transfer", "color_primaries"].map(|k| af[k].as_str()), ["yuv420p10le", "arib-std-b67", "bt2020"]);
+        let al = variant_line(&m, "hdr_av1_360p");
+        eprintln!("{al}");
+        assert!(al.contains(&format!("CODECS=\"{},mp4a.40.2\"", a.track.codec)) && al.contains("VIDEO-RANGE=HLG"), "{al}");
+        assert!(variant_line(&m, "/av1_360p").contains("VIDEO-RANGE=SDR"), "{m}");
+        let url = format!("{base}{}", m.lines().find(|l| l.contains("/hls/hdr_av1_360p/media.m3u8")).unwrap());
+        assert_eq!(tokio::task::spawn_blocking(move || av1_frames(&url)).await.unwrap(), 100, "HLG AV1 plays through the edge");
+    }
+
+    // SDR sources never get HDR rungs; with the flag off an HDR source gets today's tone-mapped SDR ladder only.
+    for (tid, name, root) in [(on.id, "sdr.mp4", dir_on.path()), (off.id, "pq.mp4", dir_off.path())] {
+        let v = &done[&(tid, name)];
+        assert_eq!(v["revisions"][0]["hdr"], Value::Null, "{name}");
+        assert!(!v["revisions"][0]["rungs_requested"].to_string().contains("hdr_"), "{name}: {v:#}");
+        assert_eq!(v["rungs_materialized"], json!(["240p", "360p"]), "{name}");
+        let f = folder(root, v);
+        let master = std::fs::read_to_string(f.join("hls/master.m3u8")).unwrap();
+        assert!(!master.contains("VIDEO-RANGE") && !master.contains("hvc1"), "{name}: {master}");
+        let s = index_of(&f).renditions.into_iter().find(|r| r.id == "360p").unwrap();
+        let trc = video_fields(&stitch(&f, &s, work.path()))["color_transfer"].clone();
+        assert!(trc == "bt709" || (name == "sdr.mp4" && trc == "unknown"), "{name}: {trc}");
+    }
+    let row = ramp_luma(&stitch(&folder(dir_off.path(), &done[&(off.id, "pq.mp4")]), &index_of(&folder(dir_off.path(), &done[&(off.id, "pq.mp4")])).renditions.into_iter().find(|r| r.id == "360p").unwrap(), work.path()));
+    assert!(row[639] >= 220 && row[448..].iter().collect::<std::collections::BTreeSet<_>>().len() >= 40, "flag off: same tone mapping");
+    env.t.cleanup().await;
+}
+
+// ---- Phase 4: per-title ladders ----
+
+/// Video bytes of a revision's renditions, by rung, from its index.
+fn video_bytes(folder: &std::path::Path) -> std::collections::BTreeMap<String, u64> {
+    let index: tessera_packager::manifest::Index = serde_json::from_slice(&std::fs::read(folder.join("index.json")).unwrap()).unwrap();
+    index
+        .renditions
+        .iter()
+        .filter(|r| r.track.kind == tessera_packager::mp4::TrackKind::Video)
+        .map(|r| (r.id.clone(), r.segments.iter().map(|s| s.size).sum()))
+        .collect()
+}
+
+/// A flat, low-complexity source: with `Feature::PerTitle` on, the first pass drops rungs that add nothing or
+/// lowers their bitrate, the plan shows on the revision, and the asset plays through the edge. Flag off (another
+/// tenant, the same file): no analysis, no plan, the default ladder.
+#[tokio::test]
+async fn per_title_ladder_for_a_simple_source_plays_through_the_edge() {
+    use tessera_core::features::Feature;
+    let Some(env) = Env::new(true).await else { return };
+    let (on, off) = (env.tenant("a").await, env.tenant("b").await);
+    let mut c = env.t.owner.acquire().await.unwrap();
+    tessera_db::features::set(&mut c, on.id, Feature::PerTitle, true).await.unwrap();
+    drop(c);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("in")).unwrap();
+    let ok = tokio::process::Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "gradients=s=1280x720:r=25:speed=0.01:d=8", "-f", "lavfi", "-i", "sine=frequency=330:duration=8",
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-y"])
+        .arg(dir.path().join("in/flat.mp4"))
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("SKIPPED: ffmpeg not available");
+        return;
+    }
+    let dir_off = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir_off.path().join("in")).unwrap();
+    std::fs::copy(dir.path().join("in/flat.mp4"), dir_off.path().join("in/flat.mp4")).unwrap();
+    let mut runs = vec![];
+    for (t, root) in [(&on, dir.path()), (&off, dir_off.path())] {
+        let conn = env.active_fs_connection(t, root).await;
+        let (s, _, v) = env.call(Some(t), Method::POST, "/v1/assets", Some(json!({"connection_id": conn, "path": "in/flat.mp4"})), None).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+        let id = v["id"].as_str().unwrap().to_string();
+        let v = env.until_state(t, &id, &["committed"], 300).await;
+        assert_eq!(v["state"], "committed", "{v:#}");
+        let rev = v["revisions"][0].clone();
+        let folder = root.join("tessera").join(&id).join(rev["id"].as_str().unwrap());
+        runs.push((id, rev, video_bytes(&folder)));
+    }
+    let (on_id, on_rev, on_bytes) = &runs[0];
+    let (_, off_rev, off_bytes) = &runs[1];
+    assert_eq!(off_rev["per_title"], Value::Null, "flag off: no plan");
+    assert_eq!(off_rev["rungs_materialized"], json!(["240p", "360p", "480p", "720p"]));
+
+    let plan = &on_rev["per_title"];
+    assert_eq!((plan["status"].as_str(), plan["version"].as_u64()), (Some("planned"), Some(1)), "{plan:#}");
+    assert!(plan["analysis"]["windows"].as_u64() >= Some(1) && plan["analysis"]["elapsed_s"].is_number(), "{plan:#}");
+    let kept: Vec<&String> = plan["rungs"].as_object().unwrap().keys().collect();
+    for anchor in ["240p", "360p", "720p"] {
+        assert!(kept.iter().any(|k| *k == anchor), "floor and anchors kept: {plan:#}");
+    }
+    assert!(!kept.iter().any(|k| *k == "1080p"), "never above the source");
+    let dropped: Vec<&str> = plan["dropped"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let trimmed = plan["rungs"].as_object().unwrap().values().any(|r| r["crf_offset"].as_f64() > Some(0.0));
+    assert!(!dropped.is_empty() || trimmed, "fewer or cheaper rungs: {plan:#}");
+    assert_eq!(plan["rungs"]["360p"]["crf_offset"], 0.0, "fast-start's rung is as fast-start made it");
+    let materialized: Vec<&str> = on_rev["rungs_materialized"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(dropped.iter().all(|d| !materialized.contains(d)), "{materialized:?} vs {dropped:?}");
+    let total = |b: &std::collections::BTreeMap<String, u64>| b.values().sum::<u64>();
+    assert!(total(on_bytes) < total(off_bytes), "per-title {on_bytes:?} vs default {off_bytes:?}");
+    assert_eq!(on_bytes.get("360p"), off_bytes.get("360p"), "the fast-start rung is identical");
+
+    let pid = env.public_playback(&on, on_id).await;
+    let base = serve_edge(&env).await;
+    let url = format!("{base}/{pid}.m3u8");
+    let (playlists, objects, _) = play_everything(&url).await;
+    assert!(playlists > materialized.len(), "master, every rung and audio: {playlists}");
+    assert!(objects > materialized.len(), "{objects}");
+    let u = url.clone();
+    assert_eq!(tokio::task::spawn_blocking(move || ffprobe_frames(&u)).await.unwrap(), 200);
     env.t.cleanup().await;
 }

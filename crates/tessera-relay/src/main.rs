@@ -9,6 +9,7 @@ use std::time::Duration;
 use clap::Parser;
 use tessera_agent::tls::{fingerprint, load_certs, load_key, server_config};
 use tessera_core::SecretString;
+use tessera_relay::tracker::{DbEpochs, Tracker, TrackerConfig};
 use tessera_relay::{DbDirectory, Relay, RelayConfig};
 
 #[derive(Parser, Debug)]
@@ -35,6 +36,15 @@ struct Args {
     /// D0 (as `tessera_app`).
     #[arg(long, env = "TESSERA_DATABASE_URL", hide_env_values = true)]
     database_url: String,
+    /// Public TCP address of the P2P tracker (WebSocket, behind a TLS terminator); needs TESSERA_P2P_KEY.
+    #[arg(long, env = "TESSERA_TRACKER_LISTEN")]
+    tracker: Option<SocketAddr>,
+    /// Trust X-Forwarded-For for the tracker's per-address cap.
+    #[arg(long, env = "TESSERA_TRACKER_TRUST_FORWARDED")]
+    tracker_trust_forwarded: bool,
+    /// Prometheus metrics address (Bearer TESSERA_METRICS_KEY).
+    #[arg(long, env = "TESSERA_RELAY_METRICS")]
+    metrics: Option<SocketAddr>,
 }
 
 #[tokio::main]
@@ -58,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
             heartbeat: Duration::from_secs(a.heartbeat_s.max(1)),
             key: SecretString::new(key),
         },
-        Arc::new(DbDirectory { db }),
+        Arc::new(DbDirectory { db: db.clone() }),
     )?;
     // Rotation: earlier keys still accepted (TESSERA_RELAY_KEYS_PREVIOUS, comma-separated).
     let previous: Vec<SecretString> = std::env::var("TESSERA_RELAY_KEYS_PREVIOUS")
@@ -72,6 +82,29 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(count = previous.len(), "previous relay keys accepted until removed");
     }
     relay.accept_previous_keys(previous);
+    if let Some(addr) = a.metrics {
+        let at = tessera_metrics::serve(addr, std::env::var("TESSERA_METRICS_KEY").ok().filter(|k| !k.is_empty()))?;
+        tracing::info!(%at, "metrics listening");
+    }
+    if let Some(addr) = a.tracker {
+        let keys: Vec<Vec<u8>> = std::iter::once(std::env::var("TESSERA_P2P_KEY").unwrap_or_default())
+            .chain(std::env::var("TESSERA_P2P_KEYS_PREVIOUS").unwrap_or_default().split(',').map(|k| k.trim().to_string()))
+            .filter(|k| !k.is_empty())
+            .map(String::into_bytes)
+            .collect();
+        if keys.first().is_none_or(|k| k.len() < 32) {
+            anyhow::bail!("the tracker needs TESSERA_P2P_KEY (32+ characters, the API's too)");
+        }
+        let cfg = TrackerConfig { keys, trust_forwarded: a.tracker_trust_forwarded, ..Default::default() };
+        let tracker = Tracker::new(cfg, Arc::new(DbEpochs { db: db.clone() }));
+        let listener = tokio::net::TcpListener::bind(addr).await?;
+        tracing::info!(%addr, "P2P tracker listening");
+        tokio::spawn(async move {
+            if let Err(e) = tessera_relay::tracker::serve(listener, tracker).await {
+                tracing::error!(error = %e, "tracker stopped");
+            }
+        });
+    }
     tracing::info!(quic = %relay.quic_addr(), http = %a.http, "relay listening");
     let listener = tokio::net::TcpListener::bind(a.http).await?;
     axum::serve(listener, tessera_relay::http::router(relay))

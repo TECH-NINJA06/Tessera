@@ -550,6 +550,13 @@ fn is_b64ish(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-' | b'=')
 }
 
+/// `-----BEGIN <LABEL> PRIVATE KEY-----` with only capitals and spaces in the label: its length.
+fn pem_private_key(rest: &str) -> Option<usize> {
+    let label = rest.strip_prefix("-----BEGIN ")?;
+    let n = label.bytes().take_while(|c| c.is_ascii_uppercase() || *c == b' ').count();
+    (label[..n].ends_with("PRIVATE KEY") && label[n..].starts_with("-----")).then_some(11 + n + 5)
+}
+
 /// Secrets in `text`: (kind, the match). Public test vectors and placeholders are
 /// allowed by value.
 fn find_secrets(text: &str) -> Vec<(&'static str, String)> {
@@ -566,8 +573,8 @@ fn find_secrets(text: &str) -> Vec<(&'static str, String)> {
         let rest = &text[i..];
         let found = if (rest.starts_with("AKIA") || rest.starts_with("ASIA")) && run(i + 4, |c| c.is_ascii_uppercase() || c.is_ascii_digit()) == 16 && (i == 0 || !b[i - 1].is_ascii_alphanumeric()) {
             Some(("aws_access_key_id", 20))
-        } else if rest.starts_with("-----BEGIN") && rest[..rest.len().min(60)].contains("PRIVATE KEY-----") {
-            Some(("private_key", rest.find("KEY-----").unwrap() + 8))
+        } else if let Some(n) = pem_private_key(rest) {
+            Some(("private_key", n))
         } else if rest.starts_with("whsec_") && run(i + 6, is_b64ish) >= 24 {
             Some(("webhook_secret", 6 + run(i + 6, is_b64ish)))
         } else if rest.starts_with("tsa_") && run(i + 4, |c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-') >= 24 {

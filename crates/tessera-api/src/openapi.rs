@@ -178,6 +178,24 @@ pub fn document() -> Value {
                 "get": with_id(op("Get a playback ID", "playback", None, ok("200", "The playback ID", "PlaybackId"), &[("404", "resource.not_found")], false)),
                 "delete": with_id(op("Disable a playback ID", "playback", None, ok("200", "Disabled", "PlaybackId"), &[("404", "resource.not_found")], true)),
             },
+            "/v1/playback-ids/{id}/p2p": {
+                "get": with_id(op("Peer-assisted delivery for a playback ID: opt-in and swarm epoch (needs the p2p feature)", "playback", None, ok("200", "P2P settings", "P2pSettings"), &[("403", "feature.not_enabled"), ("404", "resource.not_found")], false)),
+                "put": with_id(op("Turn peer-assisted delivery on or off for a playback ID (viewers also need the page's consent)", "playback", Some("SetP2p"), ok("200", "P2P settings", "P2pSettings"), &[("403", "feature.not_enabled"), ("404", "resource.not_found")], true)),
+            },
+            "/v1/playback-ids/{id}/p2p/rotate": {
+                "post": with_id(op("Start a new swarm epoch: trackers close every socket and refuse every token of the old one", "playback", None, ok("200", "P2P settings", "P2pSettings"), &[("403", "feature.not_enabled"), ("404", "resource.not_found")], true)),
+            },
+            "/v1/analytics/delivery": {
+                "get": {
+                    "summary": "Bytes players got from peers and over HTTP, per CDN (P2P share; default: last 7 days)", "tags": ["assets"],
+                    "parameters": [
+                        {"name": "from", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+                        {"name": "to", "in": "query", "schema": {"type": "string", "format": "date-time"}},
+                        {"name": "asset_id", "in": "query", "schema": {"type": "string", "format": "uuid"}}
+                    ],
+                    "responses": {"200": {"description": "Totals and per-CDN rows", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Delivery"}}}}, "default": {"$ref": "#/components/responses/Problem"}}
+                }
+            },
             "/v1/signing-keys": {
                 "post": op("Create an Ed25519 signing key; the private key is returned once", "playback", None, ok("201", "Created", "SigningKey"), &[], true),
                 "get": list("List signing keys", "playback", "SigningKey"),
@@ -205,6 +223,9 @@ pub fn document() -> Value {
             },
             "/v1/features": {
                 "get": op("Phase 4 features and whether each is enabled for this account (operators enable them)", "account", None, ok("200", "Features", "Features"), &[], false),
+            },
+            "/v1/vpc/pools": {
+                "get": op("Customer-VPC worker pools (feature `vpc_workers`): their certificates and connected workers. Operators create pools and issue certificates", "account", None, ok("200", "Pools", "VpcPools"), &[("403", "feature.not_enabled")], false),
             },
             "/v1/settings": {
                 "get": op("Tenant settings", "account", None, ok("200", "Settings", "Settings"), &[], false),
@@ -256,6 +277,8 @@ pub fn document() -> Value {
                     "emulate_drive": {"type": "boolean", "description": "fs (development only): behave like a Tier B drive"},
                     "home_region": {"type": "string", "description": "Tessera region (GET /v1/regions) to home the connection in when its bucket region does not say (drives, agents, fs). Default: the region serving `region`. Its jobs run there and the edge reads through that region's shield."},
                     "streaming_connection_id": {"type": "string", "format": "uuid", "description": "gdrive and agent: a connection of your own bucket (B2, R2, S3, ...) that their videos stream from; needed before the first asset. Tessera stores no media itself."},
+                    "credentials_location": {"enum": ["tessera", "customer"], "default": "tessera", "description": "customer (feature `vpc_workers`): send no credentials; the workers of your VPC pool hold them in your account, verify the connection there and run its jobs there. Object stores only; every rung is made at ingest."},
+                    "vpc_pool_id": {"type": "string", "format": "uuid", "description": "With credentials_location customer: the pool (GET /v1/vpc/pools); default your only active pool"},
                     "credentials": {"type": "object", "properties": {
                         "access_key_id": {"type": "string"}, "secret_access_key": {"type": "string", "writeOnly": true},
                         "service_account_json": {"description": "GCS key, object or string", "writeOnly": true},
@@ -269,6 +292,7 @@ pub fn document() -> Value {
                 }},
                 "Connection": {"type": "object", "properties": {
                     "streaming_connection_id": {"type": ["string", "null"], "format": "uuid", "description": "gdrive and agent: the bucket their videos stream from"},
+                    "credentials_location": {"enum": ["tessera", "customer"]}, "vpc_pool_id": {"type": ["string", "null"], "format": "uuid"},
                     "id": {"type": "string", "format": "uuid"}, "name": {"type": "string"}, "provider": {"type": "string"},
                     "tier": {"enum": ["A", "B", "C"]}, "root": {"type": "string"},
                     "state": {"enum": ["verifying", "active", "failed", "deleted"]},
@@ -318,7 +342,8 @@ pub fn document() -> Value {
                     "rungs": {"type": "array", "items": {"type": "string", "pattern": "^(av1_)?(240p|360p|480p|720p|1080p|1440p|2160p)$"}, "description": "H.264 rungs; `av1_<rung>` names an AV1 rung (its H.264 twin is added as the fallback)"},
                     "demote_after_days": {"type": "integer", "minimum": 1, "maximum": 3650, "description": "Lazy and archive: delete rungs built on demand after this many days without plays."},
                     "codecs": {"type": "array", "items": {"enum": ["h264", "av1"]}, "default": ["h264"], "description": "Codec families. `av1` adds an AV1 twin (`av1_720p`) of every rung; H.264 always stays as the fallback, and players pick AV1 only where it decodes. AV1 rungs follow the storage policy like other non-anchor rungs: eager writes them at ingest, lazy builds them on demand, archive on first play."},
-                    "auto_captions": {"type": "boolean", "default": false, "description": "Speech-recognition (Whisper) captions on the default audio track, labelled auto-generated. Needs a worker with TESSERA_ASR_CMD."}
+                    "auto_captions": {"type": "boolean", "default": false, "description": "Speech-recognition (Whisper) captions on the default audio track, labelled auto-generated. Needs a worker with TESSERA_ASR_CMD."},
+                    "ai_index": {"type": "boolean", "default": true, "description": "Phase 4: false keeps this asset out of the AI index when the account has the ai_index feature"}
                 }},
                 "Signup": {"type": "object", "required": ["email", "password"], "additionalProperties": false, "properties": {
                     "email": {"type": "string", "format": "email"}, "password": {"type": "string", "minLength": 10, "writeOnly": true}, "organization": {"type": "string"}
@@ -357,6 +382,7 @@ pub fn document() -> Value {
                     "rungs": {"type": "array", "minItems": 1, "maxItems": 14, "items": {"type": "string", "pattern": "^(av1_)?(240p|360p|480p|720p|1080p|1440p|2160p)$"}}
                 }},
                 "Asset": {"type": "object", "properties": {
+                    "ai_index": {"oneOf": [{"$ref": "#/components/schemas/LibraryEntry"}, {"type": "null"}], "description": "AI index status (Phase 4); null when never queued"},
                     "id": {"type": "string", "format": "uuid"}, "connection_id": {"type": "string", "format": "uuid"},
                     "path": {"type": "string"}, "storage_policy": {"enum": ["eager", "lazy", "archive"]},
                     "demote_after_days": {"type": ["integer", "null"]},
@@ -365,7 +391,18 @@ pub fn document() -> Value {
                     "rungs_pending": {"type": "array", "items": {"type": "string"}, "description": "Rungs a lazy or archive asset will build on demand"},
                     "revisions": {"type": "array", "items": {"type": "object", "properties": {
                         "codecs": {"type": "array", "items": {"enum": ["h264", "av1"]}},
-                        "auto_captions": {"type": "boolean"}
+                        "auto_captions": {"type": "boolean"},
+                        "hdr": {"type": ["object", "null"], "description": "HDR ladder (Phase 4, `hdr` feature): set at probe time for HDR10 (PQ) and HLG sources. `rungs` are the HDR twins (`hdr_hevc_<rung>`, and `hdr_av1_<rung>` with AV1); every other rung stays SDR, tone-mapped with `tone_map`.", "properties": {
+                            "transfer": {"enum": ["pq", "hlg"]}, "rungs": {"type": "array", "items": {"type": "string"}}, "tone_map": {"type": "string"}
+                        }},
+                        "per_title": {"type": ["object", "null"], "description": "Per-title ladder plan (Phase 4, tenant feature per_title); null when the default ladder applies", "properties": {
+                            "status": {"enum": ["planned", "failed"]}, "version": {"type": "integer"},
+                            "rungs": {"type": "object", "description": "Kept H.264 rungs (AV1 twins follow): crf_offset, est_kbps, est_vmaf, default_kbps, default_vmaf", "additionalProperties": {"type": "object"}},
+                            "dropped": {"type": "array", "items": {"type": "string"}, "description": "Rungs that add no visible quality over the rung below"},
+                            "tolerance": {"type": "number", "description": "VMAF points a rung may give up"},
+                            "analysis": {"type": "object", "description": "First-pass cost: windows, sampled_s, elapsed_s, reference"},
+                            "error": {"type": "string"}
+                        }}
                     }}},
                     "state": {"enum": ["pending", "probing", "fast_start_ready", "encoding", "committed", "failed", "superseded"]},
                     "current_revision_id": {"type": ["string", "null"]}, "duration_s": {"type": ["number", "null"]},
@@ -401,10 +438,24 @@ pub fn document() -> Value {
                     "token": {"type": "string", "description": "Only in the create response: `<id>.<secret>`"}
                 }},
                 "Usage": {"type": "object", "properties": {"usage": {"type": "array", "items": {"type": "object", "properties": {
-                    "kind": {"type": "string", "description": "e.g. `encode.source_minutes`, `delivery.bytes`, `streaming.bytes_evicted`, `streaming.objects_evicted`, `streaming.bytes_restored`, `writeback.bytes`"}, "quantity": {"type": "number"}, "events": {"type": "integer"}
+                    "kind": {"type": "string", "description": "e.g. `encode.source_minutes`, `delivery.bytes`, `streaming.bytes_evicted`, `streaming.objects_evicted`, `streaming.bytes_restored`, `writeback.bytes`, `vpc.jobs`, `vpc.worker_seconds`, `vpc.source_bytes_read`, `vpc.bytes_written`"}, "quantity": {"type": "number"}, "events": {"type": "integer"}
                 }}}, "streaming_copies": {"type": "object", "description": "Drive and agent videos in your own streaming buckets: resident `bytes`, `objects`, `revisions`, plus `evicted_revisions` and `idle_days` (null: never evicted)"}}},
+                "P2pSettings": {"type": "object", "properties": {"playback_id": {"type": "string"}, "enabled": {"type": "boolean"}, "epoch": {"type": "integer", "minimum": 1}, "updated_at": {"type": ["string", "null"], "format": "date-time"}}},
+                "SetP2p": {"type": "object", "required": ["enabled"], "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}}},
+                "Delivery": {"type": "object", "properties": {"from": {"type": "string"}, "to": {"type": "string"}, "source": {"enum": ["raw", "postgres"]},
+                    "totals": {"type": "object", "description": "`sessions`, `p2p_bytes`, `http_bytes`, `p2p_share` (null without data), `p2p_rejected` (peer segments that failed their hash)"},
+                    "by_cdn": {"type": "array", "items": {"type": "object", "description": "The same per CDN the player last fetched from over HTTP (`edge`: the playback edge)"}}}},
                 "Features": {"type": "object", "properties": {"data": {"type": "array", "items": {"type": "object", "properties": {
                     "feature": {"enum": ["vpc_workers", "ai_index", "semantic_clips", "p2p", "hdr", "per_title"]}, "enabled": {"type": "boolean"}
+                }}}}},
+                "VpcPools": {"type": "object", "properties": {"data": {"type": "array", "items": {"type": "object", "properties": {
+                    "id": {"type": "string", "format": "uuid"}, "name": {"type": "string"}, "region": {"type": ["string", "null"]},
+                    "state": {"enum": ["active", "revoked"]}, "connected_workers": {"type": "integer"},
+                    "last_seen_at": {"type": ["string", "null"], "format": "date-time"},
+                    "certificates": {"type": "array", "items": {"type": "object", "properties": {
+                        "id": {"type": "string", "format": "uuid"}, "fingerprint_sha256": {"type": "string"},
+                        "not_after": {"type": "string", "format": "date-time"}, "revoked_at": {"type": ["string", "null"], "format": "date-time"}
+                    }}}
                 }}}}},
                 "Settings": {"type": "object", "properties": {
                     "superseded_grace_days": {"type": "integer", "minimum": 0, "maximum": 365},
@@ -441,6 +492,8 @@ pub fn document() -> Value {
     });
     cdn_paths(&mut doc, &with_id);
     security_paths(&mut doc, &with_id);
+    ai_paths(&mut doc, &with_id);
+    clip_paths(&mut doc, &with_id);
     attach_examples(&mut doc);
     doc
 }
@@ -539,6 +592,104 @@ fn security_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
     schemas["DeletionStarted"] = json!({"type": "object", "properties": {
         "receipt_id": {"type": "string", "format": "uuid"}, "receipt_token": {"type": "string", "description": "Shown once; the receipt outlives the account"},
         "receipt_url": {"type": "string"}, "state": {"enum": ["running"]}
+    }});
+}
+
+/// Phase 4: the AI index (behind the `ai_index` feature).
+fn ai_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
+    let off = ("403", "feature.not_enabled");
+    let mut add = |path: &str, ops: Value| doc["paths"][path] = ops;
+    add("/v1/assets/search", json!({
+        "post": op("Search your indexed videos: hybrid scores (transcript vectors, BM25 over transcripts, frame vectors) per 4 s segment, with timestamps usable as clip ranges. Indexes are read from your storage", "assets", Some("SearchRequest"), ok("200", "Ranked segments", "SearchResults"), &[off, ("422", "search.invalid")], false),
+    }));
+    add("/v1/assets/{id}/transcript", json!({
+        "get": with_id(op("The asset's indexed transcript (timed cues), read from your storage", "assets", None, ok("200", "Transcript", "Transcript"), &[off, ("404", "index.not_found")], false)),
+    }));
+    let mut lib = list("The AI index library: each asset's title, duration, indexed revision, index version, models and state", "assets", "LibraryEntry");
+    lib["responses"]["403"] = json!({"description": "feature.not_enabled", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}});
+    add("/v1/index", json!({"get": lib}));
+    add("/v1/index/backfill", json!({
+        "post": op("Queue committed assets without an index for their current revision (all, or asset_ids); force re-indexes ready ones, e.g. after a model change", "assets", Some("BackfillRequest"), json!({"202": {"description": "Queued: `{queued, asset_ids, force}`"}}), &[off, ("422", "backfill.invalid")], true),
+    }));
+    let schemas = &mut doc["components"]["schemas"];
+    schemas["SearchRequest"] = json!({"type": "object", "required": ["query"], "additionalProperties": false, "properties": {
+        "query": {"type": "string", "minLength": 1, "maxLength": 500},
+        "asset_ids": {"type": "array", "items": {"type": "string", "format": "uuid"}, "maxItems": 100},
+        "created_after": {"type": "string", "format": "date-time"}, "created_before": {"type": "string", "format": "date-time"},
+        "min_score": {"type": "number", "minimum": 0, "maximum": 1, "default": 0.05},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10},
+        "mode": {"enum": ["hybrid", "semantic", "keyword"], "default": "hybrid"},
+        "weights": {"type": "object", "properties": {"semantic": {"type": "number"}, "keyword": {"type": "number"}, "visual": {"type": "number"}}, "description": "Default 0.5 / 0.35 / 0.15, renormalized over the signals an index has"},
+        "expand": {"type": "boolean", "description": "Add keywords from your local LLM (llama.cpp) first; off by default"}
+    }});
+    schemas["SearchResults"] = json!({"type": "object", "properties": {
+        "query": {"type": "string"}, "expanded_query": {"type": ["string", "null"]}, "mode": {"type": "string"},
+        "data": {"type": "array", "items": {"type": "object", "properties": {
+            "asset_id": {"type": "string"}, "revision_id": {"type": "string"}, "title": {"type": "string"}, "segment": {"type": "integer", "description": "The media segment number (1-based, the packager's)"},
+            "start_s": {"type": "number"}, "end_s": {"type": "number"}, "score": {"type": "number"},
+            "scores": {"type": "object", "properties": {"semantic": {"type": ["number", "null"]}, "keyword": {"type": "number"}, "visual": {"type": ["number", "null"]}}},
+            "snippet": {"type": "string"}, "matched_terms": {"type": "array", "items": {"type": "string"}}, "thumbnail": {"type": ["string", "null"]},
+            "clip": {"type": "object", "description": "The segment as a clip range: asset, revision, start and end on segment boundaries"}
+        }}},
+        "assets_searched": {"type": "integer"}, "segments_searched": {"type": "integer"}, "truncated": {"type": "boolean"},
+        "warnings": {"type": "array", "items": {"type": "string"}}, "took_ms": {"type": "integer"}
+    }});
+    schemas["Transcript"] = json!({"type": "object", "properties": {
+        "asset_id": {"type": "string"}, "revision_id": {"type": "string"}, "index_version": {"type": "integer"},
+        "source": {"enum": ["sidecar", "captions", "asr", "none"]}, "models": {"type": "object"},
+        "cues": {"type": "array", "items": {"type": "object", "properties": {"start_s": {"type": "number"}, "end_s": {"type": "number"}, "text": {"type": "string"}}}}
+    }});
+    schemas["LibraryEntry"] = json!({"type": "object", "properties": {
+        "asset_id": {"type": "string"}, "title": {"type": "string"}, "duration_s": {"type": "number"},
+        "state": {"enum": ["pending", "running", "ready", "failed"]}, "revision_id": {"type": ["string", "null"]}, "wanted_revision_id": {"type": "string"},
+        "stale": {"type": "boolean", "description": "The index describes an older revision (a new one is being indexed)"},
+        "index_version": {"type": "integer"}, "segments": {"type": "integer"}, "models": {"type": "object"}, "transcript_source": {"type": ["string", "null"]},
+        "index_bytes": {"type": "integer"}, "indexed_minutes": {"type": "number"}, "indexed_at": {"type": ["string", "null"]},
+        "error": {"type": ["object", "null"]}, "warnings": {"type": "array"}, "updated_at": {"type": "string"}
+    }});
+    schemas["BackfillRequest"] = json!({"type": "object", "additionalProperties": false, "properties": {
+        "asset_ids": {"type": "array", "items": {"type": "string", "format": "uuid"}, "maxItems": 1000}, "force": {"type": "boolean", "default": false}
+    }});
+}
+
+/// Phase 4: semantic clips (behind the `semantic_clips` feature).
+fn clip_paths(doc: &mut Value, with_id: &dyn Fn(Value) -> Value) {
+    let off = ("403", "feature.not_enabled");
+    let mut add = |path: &str, ops: Value| doc["paths"][path] = ops;
+    add("/v1/assets/{id}/clips", json!({
+        "post": with_id(op("Cut a clip: a time range (or the best search hit for `query`) snapped to segment boundaries, with its own playback ID. Plays the revision's existing segments through virtual manifests; no media is written", "assets", Some("CreateClip"), ok("201", "Created", "Clip"), &[off, ("404", "clip.no_match"), ("409", "clip.revision_not_playable"), ("422", "clip.invalid")], true)),
+    }));
+    let mut l = list("Saved clips, oldest first; `asset_id` filters to one asset", "assets", "Clip");
+    l["parameters"].as_array_mut().unwrap().push(json!({"name": "asset_id", "in": "query", "schema": {"type": "string", "format": "uuid"}}));
+    l["responses"]["403"] = json!({"description": "feature.not_enabled", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/Problem"}}}});
+    add("/v1/clips", json!({"get": l}));
+    add("/v1/clips/{id}", json!({
+        "get": with_id(op("Get a clip", "assets", None, ok("200", "The clip", "Clip"), &[off, ("404", "resource.not_found")], false)),
+        "delete": with_id(op("Delete a clip and its playback IDs (the parent asset is untouched)", "assets", None, json!({"200": {"description": "Deleted: `{id, asset_id, deleted}`"}}), &[off, ("404", "resource.not_found")], true)),
+    }));
+    let schemas = &mut doc["components"]["schemas"];
+    schemas["CreateClip"] = json!({"type": "object", "additionalProperties": false, "description": "Either start_s and end_s, or query", "properties": {
+        "start_s": {"type": "number", "description": "Snapped down to the start of its segment"},
+        "end_s": {"type": "number", "description": "Snapped up to the end of its segment"},
+        "revision_id": {"type": "string", "format": "uuid", "description": "Pin this revision (a search hit's); default the current one"},
+        "asset_id": {"type": "string", "format": "uuid", "description": "Optional; a search hit's `clip` object can be posted as is"},
+        "query": {"type": "string", "minLength": 1, "maxLength": 500, "description": "Clip the best search hit in this asset (needs ai_index)"},
+        "mode": {"enum": ["hybrid", "semantic", "keyword"]},
+        "padding_s": {"type": "number", "minimum": 0, "maximum": 60, "default": 0, "description": "Widen the range on both sides before snapping"},
+        "title": {"type": "string", "maxLength": 200},
+        "policy": {"enum": ["public", "signed"], "default": "public"},
+        "allowed_origins": {"type": "array", "items": {"type": "string"}, "maxItems": 50}
+    }});
+    schemas["Clip"] = json!({"type": "object", "properties": {
+        "id": {"type": "string", "format": "uuid"}, "asset_id": {"type": "string"}, "revision_id": {"type": "string", "description": "Pinned: new revisions of the parent do not change the clip"},
+        "title": {"type": ["string", "null"]}, "start_s": {"type": "number"}, "end_s": {"type": "number"}, "duration_s": {"type": "number"}, "segments": {"type": "integer"},
+        "requested": {"type": "object", "properties": {"start_s": {"type": "number"}, "end_s": {"type": "number"}}},
+        "timeline": {"type": "object", "description": "Players start the clip at 0; parent time = clip time + parent_offset_s"},
+        "source": {"type": "object", "description": "`{kind: range}` or `{kind: search, query, segment, score, snippet}`"},
+        "state": {"enum": ["ready", "revision_purged"]},
+        "playback_id": {"type": "string"}, "hls_url": {"type": "string"}, "dash_url": {"type": "string"},
+        "playback_ids": {"type": "array", "items": {"$ref": "#/components/schemas/PlaybackId"}},
+        "created_by": {"type": "string"}, "created_at": {"type": "string", "format": "date-time"}
     }});
 }
 

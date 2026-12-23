@@ -19,6 +19,11 @@ pub const D3_OBJECTS_EVICTED: &str = "streaming.objects_evicted";
 pub const D3_BYTES_REMATERIALIZED: &str = "streaming.bytes_restored";
 /// Tier C outputs copied to the customer's folder through the agent.
 pub const WRITEBACK_BYTES: &str = "writeback.bytes";
+/// Customer-VPC workers: what a pool's workers report back per job (metering only).
+pub const VPC_WORKER_SECONDS: &str = "vpc.worker_seconds";
+pub const VPC_JOBS: &str = "vpc.jobs";
+pub const VPC_SOURCE_BYTES_READ: &str = "vpc.source_bytes_read";
+pub const VPC_BYTES_WRITTEN: &str = "vpc.bytes_written";
 
 #[allow(clippy::too_many_arguments)]
 pub async fn record(

@@ -243,3 +243,27 @@ async fn report_breakdowns_and_exports() {
     assert_eq!(bytes, 0, "another tenant's export is empty");
     ch.drop_database().await.unwrap();
 }
+
+/// Phase 4 P2P delivery: the P2P share per CDN, from the players' running byte totals.
+#[tokio::test]
+async fn p2p_share_per_cdn() {
+    let Some(ch) = server().await else {
+        eprintln!("skipped: TESSERA_CLICKHOUSE_URL not set");
+        return;
+    };
+    let a = Analytics::start(ch.clone(), SinkOptions { flush_every: Duration::from_millis(200), ..Default::default() }).await.unwrap();
+    let (tenant, asset) = (Uuid::new_v4(), Uuid::new_v4());
+    let now = OffsetDateTime::now_utc();
+    for (session, cdn, totals) in [("session-p2p1", "cdn-a", [(100, 900, 0), (3_000, 1_000, 2)]), ("session-p2p2", "edge", [(0, 500, 0), (0, 800, 0)])] {
+        for (i, (p2p, http, rejected)) in totals.into_iter().enumerate() {
+            let b = BeaconRow { cdn: cdn.into(), p2p_bytes: p2p, cdn_bytes: http, p2p_rejected: rejected, ..beacon(tenant, asset, session, "heartbeat", now + time::Duration::seconds(i as i64), 0, 0) };
+            assert!(a.beacons.push(&b));
+        }
+    }
+    a.flush().await.unwrap();
+    let f = ViewsFilter::new(tenant, now - time::Duration::hours(1), now + time::Duration::hours(1));
+    let d = a.delivery(&f).await.unwrap();
+    let got: Vec<(String, i64, u64, u64, u64)> = d.into_iter().map(|r| (r.cdn, r.sessions, r.p2p_bytes, r.http_bytes, r.p2p_rejected)).collect();
+    assert_eq!(got, vec![("cdn-a".into(), 1, 3_000, 1_000, 2), ("edge".into(), 1, 0, 800, 0)]);
+    ch.drop_database().await.unwrap();
+}

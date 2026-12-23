@@ -16,7 +16,11 @@ tessera-core.workspace = true
 tessera-db.workspace = true
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
+tessera-tokens = { path = "../tessera-tokens" }
+tessera-metrics = { path = "../tessera-metrics" }
+rand.workspace = true
+time.workspace = true
 tokio.workspace = true
 bytes.workspace = true
 futures.workspace = true
@@ -30,6 +34,8 @@ tracing-subscriber.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite = "0.29"
+sha2.workspace = true
 tessera-connector.workspace = true
 tessera-db = { workspace = true, features = ["testing"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }

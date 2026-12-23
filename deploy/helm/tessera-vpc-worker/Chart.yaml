@@ -1,0 +1,6 @@
+apiVersion: v2
+name: tessera-vpc-worker
+description: Tessera customer-VPC workers on your own Kubernetes cluster (EKS or GKE). Outbound only.
+type: application
+version: 0.1.0
+appVersion: "0.0.1"

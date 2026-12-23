@@ -50,6 +50,11 @@ pub struct CreateConnection {
     /// gdrive and agent: the connection of your own bucket their videos stream from.
     #[serde(default)]
     pub streaming_connection_id: Option<Uuid>,
+    /// `customer` (customer-VPC mode): no credentials are sent; the workers of `vpc_pool_id` hold them.
+    #[serde(default)]
+    pub credentials_location: Option<String>,
+    #[serde(default)]
+    pub vpc_pool_id: Option<Uuid>,
     #[serde(default)]
     pub credentials: Credentials,
 }
@@ -71,6 +76,8 @@ pub fn view(row: &ConnectionRow) -> Value {
         "verified_at": row.verified_at.map(ts),
         "home_region": row.region,
         "streaming_connection_id": row.streaming_connection_id,
+        "credentials_location": if row.customer_held() { "customer" } else { "tessera" },
+        "vpc_pool_id": row.vpc_pool_id,
     });
     if let Value::Object(opts) = &row.options.0 {
         for (k, val) in opts {
@@ -222,12 +229,31 @@ pub async fn create_connection_full(
         }),
         oauth_scope: req.oauth_scope.clone().filter(|_| req.provider == Provider::Gdrive),
     };
-    errs.extend(providers::validate(
-        req.provider,
-        &options,
-        &req.credentials,
-        state.config.dev_mode,
-    ));
+    let customer_held = match req.credentials_location.as_deref() {
+        None | Some("tessera") => false,
+        Some("customer") => true,
+        Some(_) => {
+            errs.push(FieldError::new("credentials_location", "tessera or customer"));
+            false
+        }
+    };
+    let invalid_for_vpc = customer_held
+        && (matches!(req.provider, Provider::Gdrive | Provider::Agent) || options.emulate_drive.is_some() || req.streaming_connection_id.is_some());
+    if invalid_for_vpc {
+        errs.push(FieldError::new("credentials_location", "customer-held credentials are for object stores (s3, gcs, r2, b2, s3_compatible) only"));
+    }
+    if customer_held && req.credentials.kind() != "none" {
+        errs.push(FieldError::new("credentials", "must be omitted: customer-held credentials stay with your VPC workers"));
+    }
+    if req.vpc_pool_id.is_some() && !customer_held {
+        errs.push(FieldError::new("vpc_pool_id", "only with credentials_location: customer"));
+    }
+    // The workers check the credentials in the customer's account; here only the options are checked.
+    errs.extend(
+        providers::validate(req.provider, &options, &req.credentials, state.config.dev_mode)
+            .into_iter()
+            .filter(|e| !(customer_held && e.field.starts_with("credentials"))),
+    );
     if !state.config.dev_mode
         && let Some(e) = &options.endpoint
         && let Err(m) = providers::check_endpoint_resolves(e).await
@@ -241,6 +267,10 @@ pub async fn create_connection_full(
         return Err(Problem::invalid("connection.invalid_options", errs));
     }
 
+    let vpc_pool = match customer_held {
+        true => Some(crate::vpc::pool_for_connection(state, tenant, req.vpc_pool_id).await?),
+        false => None,
+    };
     let id = ids::new_id();
     let verification_id = ids::new_id();
     let mut tx = state.db.tenant_tx(tenant).await?;
@@ -290,6 +320,11 @@ pub async fn create_connection_full(
     })?;
     if let Some(bucket) = req.streaming_connection_id
         && let Some(r) = connections::set_streaming(&mut tx, tenant, id, bucket).await?
+    {
+        row = r;
+    }
+    if let Some(pool) = vpc_pool
+        && let Some(r) = tessera_db::vpc::set_customer_held(&mut tx, tenant, id, pool).await?
     {
         row = r;
     }

@@ -71,7 +71,7 @@ pub async fn insert_playback_id(conn: &mut PgConnection, tenant: Uuid, p: &Playb
 
 /// Every playback id of an asset, disabled ones included.
 pub async fn playback_ids(conn: &mut PgConnection, tenant: Uuid, asset: Uuid) -> Result<Vec<PlaybackIdRow>, sqlx::Error> {
-    sqlx::query_as("SELECT * FROM playback_ids WHERE tenant_id = $1 AND asset_id = $2 ORDER BY created_at, id")
+    sqlx::query_as("SELECT * FROM playback_ids WHERE tenant_id = $1 AND asset_id = $2 AND clip_id IS NULL ORDER BY created_at, id")
         .bind(tenant)
         .bind(asset)
         .fetch_all(conn)

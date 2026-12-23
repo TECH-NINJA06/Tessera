@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 pub mod accounts;
+pub mod ai;
 pub mod admin;
 pub mod analytics;
 pub mod api_keys;
@@ -21,6 +22,7 @@ pub mod assets;
 pub mod auth;
 pub mod billing;
 pub mod cdns;
+pub mod clips;
 pub mod connections;
 pub mod d3;
 pub mod deletion;
@@ -36,6 +38,7 @@ pub mod metrics;
 pub mod oauth;
 pub mod openapi;
 pub mod origin;
+pub mod p2p;
 pub mod playback;
 pub mod problem;
 pub mod regions;
@@ -48,6 +51,7 @@ pub mod readiness;
 pub mod steering;
 pub mod uploads;
 pub mod verify;
+pub mod vpc;
 pub mod watch;
 pub mod webhooks;
 
@@ -77,12 +81,22 @@ pub fn router(state: AppState) -> Router {
         .route("/assets/{id}/check-source", post(assets::check_source))
         .route("/assets/{id}/rungs", post(assets::add_rungs))
         .route("/assets/{id}/writeback", post(assets::writeback))
+        // Phase 4: the AI index.
+        .route("/assets/search", post(ai::search))
+        .route("/assets/{id}/transcript", get(ai::transcript))
+        .route("/assets/{id}/clips", post(clips::create))
+        .route("/clips", get(clips::list))
+        .route("/clips/{id}", get(clips::get).delete(clips::delete))
+        .route("/index", get(ai::library))
+        .route("/index/backfill", post(ai::backfill))
         .route("/usage", get(janitor::get_usage))
         .route("/analytics/views", get(analytics::get_views))
         .route("/analytics/export", get(analytics::get_export))
+        .route("/analytics/delivery", get(analytics::get_delivery))
         .route("/analytics/viewers/{viewer_id}", delete(deletion::delete_viewer))
         .route("/settings", get(janitor::get_settings).patch(janitor::patch_settings))
         .route("/features", get(features::list))
+        .route("/vpc/pools", get(vpc::list))
         .route("/regions", get(regions::list))
         .route("/origin-outages", get(origin::list))
         .route("/watch-folders", post(watch::create).get(watch::list))
@@ -97,6 +111,8 @@ pub fn router(state: AppState) -> Router {
         .route("/uploads/{id}", get(uploads::get))
         .route("/playback-ids", post(playback::create))
         .route("/playback-ids/{id}", get(playback::get).delete(playback::disable))
+        .route("/playback-ids/{id}/p2p", get(p2p::get).put(p2p::set))
+        .route("/playback-ids/{id}/p2p/rotate", post(p2p::rotate))
         .route(
             "/signing-keys",
             post(playback::create_signing_key).get(playback::list_signing_keys),

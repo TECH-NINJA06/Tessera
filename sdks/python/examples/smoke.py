@@ -38,6 +38,15 @@ try:
 except urllib.error.HTTPError as e:
     assert e.code == 403
 
+# Clips: a snapped range with its own playback ID, played through the edge.
+clip = tessera.clips.create(asset["id"], start_s=0.5, end_s=1.5, title="smoke")
+assert clip["start_s"] == 0 and clip["end_s"] > 1.5 and clip["playback_id"], clip
+assert [c["id"] for c in tessera.clips.list(asset_id=asset["id"])["data"]] == [clip["id"]]
+assert tessera.clips.get(clip["id"])["title"] == "smoke"
+with urllib.request.urlopen(f"{env('TESSERA_EDGE_URL')}/{clip['playback_id']}.m3u8") as r:
+    assert r.status == 200 and r.read().decode().startswith("#EXTM3U")
+tessera.clips.delete(clip["id"])
+
 headers = {"Webhook-Id": env("WEBHOOK_ID"), "Webhook-Timestamp": env("WEBHOOK_TS"), "Webhook-Signature": env("WEBHOOK_SIG")}
 event = verify_webhook(env("WEBHOOK_SECRET"), headers, env("WEBHOOK_BODY"), now=int(env("WEBHOOK_TS")))
 assert event["type"] == "asset.ready", event

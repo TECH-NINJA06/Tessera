@@ -17,6 +17,10 @@ temporal = [
 otlp = ["tessera-telemetry/otlp"]
 
 [[bin]]
+name = "tessera-indexer"
+path = "src/bin/tessera-indexer.rs"
+
+[[bin]]
 name = "tessera-worker"
 path = "src/bin/tessera-worker.rs"
 required-features = ["temporal"]
@@ -29,8 +33,11 @@ tessera-connector.workspace = true
 tessera-encode = { path = "../tessera-encode" }
 tessera-rangeproxy = { path = "../tessera-rangeproxy" }
 tessera-packager = { path = "../tessera-packager" }
+tessera-index.workspace = true
 tessera-telemetry = { path = "../tessera-telemetry" }
 tessera-metrics = { path = "../tessera-metrics" }
+tessera-vpc = { path = "../tessera-vpc" }
+tessera-conformance.workspace = true
 bytes.workspace = true
 futures.workspace = true
 sha2.workspace = true

@@ -34,6 +34,8 @@ pub struct VideoOut {
     pub cap_kbps: u32,
     pub path: String,
     pub encoder: VideoEncoder,
+    /// HDR rungs keep the source's transfer at 10 bits; `None` is SDR (tone-mapped from HDR sources).
+    pub hdr: Option<crate::hdr::HdrSignal>,
 }
 
 /// AV1 quality targets: CRF on each encoder's own scale, capped by the rung's rate.
@@ -86,7 +88,7 @@ fn s(v: &str) -> String {
     v.to_string()
 }
 
-fn input_args(src: &Source, seek: Vec<String>) -> Vec<String> {
+pub(crate) fn input_args(src: &Source, seek: Vec<String>) -> Vec<String> {
     let mut a = vec![
         s("-hide_banner"),
         s("-v"),
@@ -107,7 +109,8 @@ fn input_args(src: &Source, seek: Vec<String>) -> Vec<String> {
     a
 }
 
-/// x264 + fragmented-MP4 arguments for one video output fed by `[label]`.
+/// x264 + fragmented-MP4 arguments for one video output fed by `[label]`; `crf_offset` moves the
+/// encoder's CRF (per-title ladders; 0 is the default ladder).
 fn video_output(
     label: &str,
     o: &VideoOut,
@@ -115,7 +118,9 @@ fn video_output(
     start_frame: u64,
     frames: Option<u64>,
     x: &X264Settings,
+    crf_offset: f32,
 ) -> Vec<String> {
+    let av1_crf = |base: u32| (base as f32 + crf_offset).round().clamp(1.0, 63.0).to_string();
     let buf = (o.cap_kbps as f32 * x.bufsize_factor).round() as u32;
     let off = start_frame % grid.gop_frames;
     let gop = grid.gop_frames.to_string();
@@ -141,7 +146,7 @@ fn video_output(
             s("-profile:v"),
             s("high"),
             s("-crf"),
-            format!("{}", x.crf),
+            format!("{}", x.crf + crf_offset),
             s("-maxrate"),
             format!("{}k", o.cap_kbps),
             s("-bufsize"),
@@ -151,12 +156,13 @@ fn video_output(
             s("-x264-params"),
             format!("open-gop=0:vbv-init={}", x.vbv_init),
         ]),
+        VideoEncoder::X265 => a.extend(crate::hdr::x265_args(o, x, buf)),
         // Closed GOPs (`irefresh-type=2`: key frames), capped CRF (`mbr`).
         VideoEncoder::SvtAv1 => a.extend([
             s("-preset"),
             SVT_AV1_PRESET.to_string(),
             s("-crf"),
-            SVT_AV1_CRF.to_string(),
+            av1_crf(SVT_AV1_CRF),
             s("-svtav1-params"),
             format!("irefresh-type=2:scd=0:mbr={}", o.cap_kbps),
         ]),
@@ -172,7 +178,7 @@ fn video_output(
             s("-tiles"),
             s(if o.width >= 1280 { "2x2" } else { "2x1" }),
             s("-crf"),
-            AOM_CRF.to_string(),
+            av1_crf(AOM_CRF),
             s("-b:v"),
             format!("{}k", o.cap_kbps),
             s("-maxrate"),
@@ -195,13 +201,9 @@ fn video_output(
         gop,
         s("-force_key_frames"),
         format!("expr:eq(mod(n+{off},{}),0)", grid.gop_frames),
-        // SDR output, tagged: HDR sources are tone-mapped before this.
-        s("-color_primaries"),
-        s("bt709"),
-        s("-color_trc"),
-        s("bt709"),
-        s("-colorspace"),
-        s("bt709"),
+    ]);
+    a.extend(crate::hdr::color_args(o.hdr.as_ref()));
+    a.extend([
         s("-f"),
         s("mp4"),
         s("-movflags"),
@@ -265,13 +267,10 @@ fn fps_filter(fps: Rational) -> String {
 
 /// The decode chain shared by every output: CFR timeline, then HDR to SDR
 /// (BT.2020 PQ/HLG -> linear -> Hable tone curve -> BT.709) when needed.
-fn decode_chain(src: &Source, fps: Rational) -> String {
+pub(crate) fn decode_chain(src: &Source, fps: Rational) -> String {
     let mut c = format!("setpts=PTS-STARTPTS,{}", fps_filter(fps));
     if let Some(tin) = &src.hdr_transfer {
-        c.push_str(&format!(
-            ",zscale=tin={tin}:min=bt2020nc:pin=bt2020:t=linear:npl=100,format=gbrpf32le,\
-             zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
-        ));
+        c.push_str(&format!(",{}", crate::hdr::tone_map(tin)));
     }
     c
 }
@@ -374,7 +373,7 @@ pub fn fast_start_args(
             ));
         }
         a.extend([s("-filter_complex"), graph]);
-        a.extend(video_output("v0", v, grid, 0, None, x));
+        a.extend(video_output("v0", v, grid, 0, None, x, 0.0));
         if let Some(t) = thumbs {
             a.extend([
                 s("-map"),
@@ -419,24 +418,43 @@ pub fn ladder_chunk_args(
     outputs: &[VideoOut],
     x: &X264Settings,
 ) -> Vec<String> {
+    ladder_chunk_args_tuned(src, grid, start_frame, frames, outputs, x, &[])
+}
+
+/// [`ladder_chunk_args`] with a CRF offset per output (missing entries are 0): a per-title plan.
+pub fn ladder_chunk_args_tuned(
+    src: &Source,
+    grid: &Grid,
+    start_frame: u64,
+    frames: u64,
+    outputs: &[VideoOut],
+    x: &X264Settings,
+    crf_offsets: &[f32],
+) -> Vec<String> {
     let seek = crate::ffmpeg::seek_args(start_frame, grid.fps);
     let mut a = input_args(src, seek);
     let vi = src.video_stream.unwrap_or(0);
     let n = outputs.len();
     let mut graph = format!("[0:{vi}]{}", decode_chain(src, grid.fps));
-    if n == 1 {
-        graph.push_str("[s0];");
+    if let (true, Some(tin)) = (outputs.iter().any(|o| o.hdr.is_some()), &src.hdr_transfer) {
+        let head = format!("[0:{vi}]setpts=PTS-STARTPTS,{}", fps_filter(grid.fps));
+        graph = crate::hdr::split_graph(&head, tin, outputs);
     } else {
-        let labels: String = (0..n).map(|i| format!("[s{i}]")).collect();
-        graph.push_str(&format!(",split={n}{labels};"));
+        if n == 1 {
+            graph.push_str("[s0];");
+        } else {
+            let labels: String = (0..n).map(|i| format!("[s{i}]")).collect();
+            graph.push_str(&format!(",split={n}{labels};"));
+        }
+        for (i, o) in outputs.iter().enumerate() {
+            graph.push_str(&format!("[s{i}]{}[o{i}];", scale(o.width, o.height)));
+        }
+        graph.pop();
     }
-    for (i, o) in outputs.iter().enumerate() {
-        graph.push_str(&format!("[s{i}]{}[o{i}];", scale(o.width, o.height)));
-    }
-    graph.pop();
     a.extend([s("-filter_complex"), graph]);
     for (i, o) in outputs.iter().enumerate() {
-        a.extend(video_output(&format!("o{i}"), o, grid, start_frame, Some(frames), x));
+        let off = crf_offsets.get(i).copied().unwrap_or(0.0);
+        a.extend(video_output(&format!("o{i}"), o, grid, start_frame, Some(frames), x, off));
     }
     a
 }
@@ -508,7 +526,7 @@ mod tests {
 
     #[test]
     fn input_is_locked_down() {
-        let a = ladder_chunk_args(&src(), &grid(), 1463, 1587, &[VideoOut { width: 1280, height: 720, cap_kbps: 3000, path: "o.mp4".into(), encoder: VideoEncoder::X264 }], &X264Settings::default());
+        let a = ladder_chunk_args(&src(), &grid(), 1463, 1587, &[VideoOut { width: 1280, height: 720, cap_kbps: 3000, path: "o.mp4".into(), encoder: VideoEncoder::X264, hdr: None }], &X264Settings::default());
         let i = a.iter().position(|x| x == "-i").unwrap();
         let before = &a[..i];
         assert!(before.windows(2).any(|w| w == ["-protocol_whitelist", PROTOCOL_WHITELIST]));
@@ -517,7 +535,7 @@ mod tests {
         assert!(a.iter().any(|x| x == "expr:eq(mod(n+13,50),0)"), "{a:?}");
         assert!(a.iter().any(|x| x.contains("negative_cts_offsets")));
         let hdr = Source { hdr_transfer: Some("smpte2084".into()), ..src() };
-        let a = ladder_chunk_args(&hdr, &grid(), 0, 100, &[VideoOut { width: 640, height: 360, cap_kbps: 800, path: "o.mp4".into(), encoder: VideoEncoder::X264 }], &X264Settings::default());
+        let a = ladder_chunk_args(&hdr, &grid(), 0, 100, &[VideoOut { width: 640, height: 360, cap_kbps: 800, path: "o.mp4".into(), encoder: VideoEncoder::X264, hdr: None }], &X264Settings::default());
         let g = &a[a.iter().position(|x| x == "-filter_complex").unwrap() + 1];
         assert!(g.contains("zscale=tin=smpte2084") && g.contains("tonemap=tonemap=hable"), "{g}");
     }
@@ -532,7 +550,7 @@ mod tests {
 
     #[test]
     fn av1_outputs() {
-        let out = |encoder| VideoOut { width: 1280, height: 720, cap_kbps: 1800, path: "o.mp4".into(), encoder };
+        let out = |encoder| VideoOut { width: 1280, height: 720, cap_kbps: 1800, path: "o.mp4".into(), encoder, hdr: None };
         let a = ladder_chunk_args(&src(), &grid(), 50, 100, &[out(VideoEncoder::X264), out(VideoEncoder::Aom)], &X264Settings::default());
         let j = a.join(" ");
         assert!(j.contains("-c:v libaom-av1 -usage realtime -cpu-used 8 -row-mt 1 -tiles 2x2 -crf 34 -b:v 1800k"), "{j}");
@@ -540,6 +558,12 @@ mod tests {
         assert_eq!(a.iter().filter(|x| *x == "expr:eq(mod(n+0,50),0)").count(), 2, "one GOP grid for both");
         let a = ladder_chunk_args(&src(), &grid(), 0, 100, &[out(VideoEncoder::SvtAv1)], &X264Settings::default());
         assert!(a.join(" ").contains("-c:v libsvtav1 -preset 10 -crf 35 -svtav1-params irefresh-type=2:scd=0:mbr=1800"), "{a:?}");
+        // Per-title CRF offsets: none reproduces the default ladder exactly.
+        let outs = [out(VideoEncoder::X264), out(VideoEncoder::Aom)];
+        let x = X264Settings::default();
+        assert_eq!(ladder_chunk_args_tuned(&src(), &grid(), 0, 100, &outs, &x, &[0.0, 0.0]), ladder_chunk_args(&src(), &grid(), 0, 100, &outs, &x));
+        let j = ladder_chunk_args_tuned(&src(), &grid(), 0, 100, &outs, &x, &[2.5, 3.0]).join(" ");
+        assert!(j.contains("-crf 25.5 -maxrate 1800k") && j.contains("-tiles 2x2 -crf 37 -b:v 1800k"), "{j}");
     }
 
     #[test]
@@ -550,7 +574,7 @@ mod tests {
             columns: 10, rows: 10,
         };
         let audio = [AudioOut { stream_index: 1, bitrate_kbps: 128, channels: 2, offset_s: 0.04, path: "a.mp4".into() }];
-        let v = VideoOut { width: 640, height: 360, cap_kbps: 800, path: "v.mp4".into(), encoder: VideoEncoder::X264 };
+        let v = VideoOut { width: 640, height: 360, cap_kbps: 800, path: "v.mp4".into(), encoder: VideoEncoder::X264, hdr: None };
         let cc = [CaptionOut { stream_index: 2, offset_s: 0.0, path: "cc.vtt".into() }];
         let a = fast_start_args(&src(), &grid(), Some(&v), &audio, &cc, Some(&thumbs), &X264Settings::default());
         assert!(a.windows(2).any(|w| w == ["-map", "0:2"]) && a.iter().any(|x| x == "webvtt"));

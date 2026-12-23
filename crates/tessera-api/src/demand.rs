@@ -49,7 +49,8 @@ pub fn pending_rungs(asset: &AssetRow, rev: &RevisionRow) -> Vec<String> {
     else {
         return vec![];
     };
-    let requested: Vec<String> = serde_json::from_value(rev.ladder_spec.0["rungs"].clone()).unwrap_or_default();
+    let mut requested: Vec<String> = serde_json::from_value(rev.ladder_spec.0["rungs"].clone()).unwrap_or_default();
+    requested.retain(|r| tessera_encode::pertitle::keeps(&rev.ladder_spec.0, r));
     let mut v = tessera_workflow::media::pending_rungs(&info, &requested, &rev.rungs_materialized);
     v.sort_by_key(|r| height(r));
     v
@@ -66,7 +67,7 @@ pub fn pending(asset: &AssetRow, rev: &RevisionRow) -> Option<Pending> {
         revision: rev.id,
         policy: asset.storage_policy.parse().unwrap_or(StoragePolicy::Eager),
         rungs,
-        tops: [ladder::VideoCodec::H264, ladder::VideoCodec::Av1]
+        tops: [ladder::VideoCodec::H264, ladder::VideoCodec::Av1, ladder::VideoCodec::Hevc]
             .into_iter()
             .filter_map(|f| {
                 rev.rungs_materialized.iter().filter(|r| ladder::codec_of(r) == f).max_by_key(|r| height(r)).cloned()

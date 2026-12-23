@@ -174,6 +174,26 @@ func (c *Client) CreatePlaybackID(ctx context.Context, body Object) (Object, err
 	return c.Do(ctx, http.MethodPost, "/v1/playback-ids", body)
 }
 
+// CreateClip saves a clip of an asset: start_s and end_s, or query (the best search hit); no media is written.
+func (c *Client) CreateClip(ctx context.Context, assetID string, body Object) (Object, error) {
+	return c.Do(ctx, http.MethodPost, "/v1/assets/"+url.PathEscape(assetID)+"/clips", body)
+}
+
+// ListClips lists saved clips; params: asset_id, cursor, limit.
+func (c *Client) ListClips(ctx context.Context, params url.Values) (Object, error) {
+	q := ""
+	if len(params) > 0 {
+		q = "?" + params.Encode()
+	}
+	return c.Do(ctx, http.MethodGet, "/v1/clips"+q, nil)
+}
+func (c *Client) GetClip(ctx context.Context, id string) (Object, error) {
+	return c.Do(ctx, http.MethodGet, "/v1/clips/"+url.PathEscape(id), nil)
+}
+func (c *Client) DeleteClip(ctx context.Context, id string) (Object, error) {
+	return c.Do(ctx, http.MethodDelete, "/v1/clips/"+url.PathEscape(id), nil)
+}
+
 // CreateSigningKey returns the private key once; keep it on your server.
 func (c *Client) CreateSigningKey(ctx context.Context) (Object, error) {
 	return c.Do(ctx, http.MethodPost, "/v1/signing-keys", nil)

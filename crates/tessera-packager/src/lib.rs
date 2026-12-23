@@ -1,6 +1,7 @@
 //! Packaging (spec: "Packaging: CMAF fMP4 segments, HLS master and media playlists, DASH MPD, index.json with SHA-256
 //! per segment").
 
+pub mod clip;
 pub mod manifest;
 pub mod mp4;
 pub mod segment;

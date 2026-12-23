@@ -16,6 +16,16 @@ pub use client::{ClickHouse, Error, ch_time};
 pub use report::{ExportFormat, ExportTable, GroupBy, Group, Metrics, Report, ReportQuery, Source};
 pub use sink::{Sink, SinkOptions, SinkSnapshot};
 
+/// Bytes delivered per CDN (P2P share).
+#[derive(Debug, Clone, Default, serde::Deserialize, Serialize)]
+pub struct Delivery {
+    pub cdn: String,
+    pub sessions: i64,
+    pub p2p_bytes: u64,
+    pub http_bytes: u64,
+    pub p2p_rejected: u64,
+}
+
 /// One player beacon as stored (counters are running totals for the session).
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct BeaconRow {
@@ -47,6 +57,10 @@ pub struct BeaconRow {
     pub country: String,
     pub region: String,
     pub retention_days: u16,
+    /// P2P delivery (Phase 4): bytes from peers and over HTTP, and peer segments that failed their hash.
+    pub p2p_bytes: u64,
+    pub cdn_bytes: u64,
+    pub p2p_rejected: u32,
 }
 
 /// One media request that carried CMCD.
@@ -280,6 +294,19 @@ impl Analytics {
         Ok(v)
     }
 
+    /// P2P and HTTP bytes per CDN for sessions that started in the window.
+    pub async fn delivery(&self, f: &ViewsFilter) -> Result<Vec<Delivery>, Error> {
+        let sql = "SELECT cdn, toInt64(count()) AS sessions, sum(p2p) AS p2p_bytes, sum(http) AS http_bytes, sum(rejected) AS p2p_rejected
+            FROM (SELECT session_id, min(first_seen) AS started, max(cdn) AS cdn, max(p2p_bytes) AS p2p, max(cdn_bytes) AS http,
+                         max(p2p_rejected) AS rejected
+                  FROM delivery
+                  WHERE tenant_id = {tenant:UUID} AND ({asset:Nullable(UUID)} IS NULL OR asset_id = {asset:Nullable(UUID)})
+                    AND first_seen < {to:DateTime64(3, 'UTC')}
+                  GROUP BY session_id HAVING started >= {from:DateTime64(3, 'UTC')})
+            GROUP BY cdn ORDER BY cdn";
+        self.ch.query(sql, &Self::filter_params(f)).await
+    }
+
     /// Roll `sessions` up into `daily` for one UTC day (by session start).
     /// Idempotent: a rerun replaces the day's rows.
     pub async fn rollup_day(&self, day: time::Date) -> Result<(), Error> {
@@ -315,7 +342,7 @@ impl Analytics {
 
     /// Remove a tenant's QoE data (account deletion).
     pub async fn delete_tenant(&self, tenant: Uuid) -> Result<(), Error> {
-        for t in ["beacons", "sessions", "cmcd_requests", "daily"] {
+        for t in ["beacons", "sessions", "cmcd_requests", "daily", "delivery"] {
             self.ch
                 .execute(&format!("DELETE FROM {t} WHERE tenant_id = {{tenant:UUID}}"), &[("tenant", tenant.to_string())])
                 .await?;

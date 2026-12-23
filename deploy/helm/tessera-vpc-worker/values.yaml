@@ -1,0 +1,42 @@
+# The same tessera-worker image Tessera runs.
+image:
+  repository: ghcr.io/tessera/tessera-worker
+  tag: "0.0.1"
+  pullPolicy: IfNotPresent
+
+replicas: 2
+slots: 1
+
+gateway:
+  # host:port of the Tessera VPC gateway; the only destination outside your network.
+  address: vpc.tessera.example:7443
+  serverName: vpc.tessera.example
+  # The gateway's addresses, for the egress NetworkPolicy.
+  cidr: 203.0.113.0/24
+  port: 7443
+
+# A Secret with ca.pem, worker.pem and worker.key from `tessera-api admin vpc create-pool`.
+poolCertSecret: tessera-vpc-pool-cert
+
+# Storage credentials: the cluster's workload identity (IRSA on EKS, Workload Identity on GKE).
+# Or mount a Secret with one <connection id>.json per connection.
+credentials:
+  ambient: "true"
+  secretName: ""
+
+serviceAccount:
+  name: tessera-vpc-worker
+  # EKS: eks.amazonaws.com/role-arn; GKE: iam.gke.io/gcp-service-account.
+  roleAnnotationKey: eks.amazonaws.com/role-arn
+  roleAnnotationValue: arn:aws:iam::123456789012:role/tessera-vpc-worker-task
+
+resources:
+  requests:
+    cpu: "4"
+    memory: 8Gi
+  limits:
+    cpu: "8"
+    memory: 16Gi
+
+scratch:
+  sizeLimit: 100Gi

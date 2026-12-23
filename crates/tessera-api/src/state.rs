@@ -55,8 +55,12 @@ pub struct ApiConfig {
     /// Bearer key for the operators' incident routes (`TESSERA_OPS_KEY`). `None`:
     /// they are off, except in development mode.
     pub ops_key: Option<tessera_core::SecretString>,
+    /// Peer-assisted delivery: tracker, STUN and TURN (Phase 4).
+    pub p2p: crate::p2p::P2pConfig,
     /// This node's name in status samples (`TESSERA_NODE_ID`, else the host name).
     pub node_id: String,
+    /// AI index models for queries (`TESSERA_AI_*`; Phase 4). Inline nodes use their workers' set.
+    pub ai: tessera_index::Backends,
 }
 
 /// One region's shield cluster: any node routes a request to its owner.
@@ -170,10 +174,12 @@ impl Default for ApiConfig {
             playback_trace_sample: 0.01,
             metrics_key: None,
             ops_key: None,
+            p2p: Default::default(),
             node_id: std::env::var("TESSERA_NODE_ID")
                 .or_else(|_| std::env::var("COMPUTERNAME"))
                 .or_else(|_| std::env::var("HOSTNAME"))
                 .unwrap_or_else(|_| "api".into()),
+            ai: tessera_index::Backends::from_env(),
         }
     }
 }
@@ -212,6 +218,8 @@ pub struct Inner {
     pub(crate) origin: crate::origin::Tracker,
     /// The status sampler's previous SLI counters: sli -> (good, total).
     pub(crate) slo_last: Mutex<HashMap<&'static str, (f64, f64)>>,
+    /// Parsed AI indexes this node keeps hot (`TESSERA_AI_CACHE_MB`).
+    pub(crate) ai_cache: tessera_index::cache::IndexCache,
 }
 
 impl Deref for AppState {
@@ -246,6 +254,7 @@ impl AppState {
             d3_locks: Mutex::new(HashMap::new()),
             origin: Default::default(),
             slo_last: Mutex::new(HashMap::new()),
+            ai_cache: Default::default(),
         }))
     }
 
@@ -310,6 +319,7 @@ impl AppState {
         self.connections.lock().unwrap().retain(|(t, _), _| *t != tenant);
         self.edge_cache.invalidate();
         self.cdns.invalidate(tenant);
+        self.ai_cache.forget(&tenant.to_string());
     }
 
     pub(crate) fn forget_connection(&self, tenant: Uuid, id: Uuid) {

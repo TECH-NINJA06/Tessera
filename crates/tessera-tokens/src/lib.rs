@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub mod cat;
 pub mod cbor;
+pub mod p2p;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TokenError {

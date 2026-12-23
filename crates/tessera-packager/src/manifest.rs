@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::mp4::{TrackInfo, TrackKind};
+use crate::mp4::{TrackInfo, TrackKind, VideoRange};
 
 pub fn init_path(rendition: &str) -> String {
     format!("cmaf/{rendition}/init.mp4")
@@ -225,6 +225,8 @@ pub fn master_playlist(renditions: &[Rendition], captions: &[Caption]) -> String
         out.push_str(&line);
     }
     let subs = if captions.is_empty() { "" } else { ",SUBTITLES=\"subs\"" };
+    // Once a ladder has HDR every variant says its range, so HDR-incapable clients filter by it.
+    let ranges = renditions.iter().any(|r| r.is_video() && r.track.video_range() != VideoRange::Sdr);
     let mut video: Vec<&Rendition> = renditions.iter().filter(|r| r.is_video()).collect();
     if video.is_empty() {
         // Audio-only source (EC-M05): the default track of each group is a variant.
@@ -241,7 +243,7 @@ pub fn master_playlist(renditions: &[Rendition], captions: &[Caption]) -> String
         }
         return out;
     }
-    video.sort_by_key(|r| (family_rank(&r.track.codec), r.track.height, r.track.width));
+    video.sort_by_key(|r| (family_rank(&r.track.codec), r.track.video_range() != VideoRange::Sdr, r.track.height, r.track.width));
     for v in video {
         let group: Vec<&&Rendition> = v
             .audio_group
@@ -263,6 +265,9 @@ pub fn master_playlist(renditions: &[Rendition], captions: &[Caption]) -> String
         if let Some(fr) = v.frame_rate {
             out.push_str(&format!(",FRAME-RATE={}", fps_string(fr)));
         }
+        if ranges {
+            out.push_str(&format!(",VIDEO-RANGE={}", v.track.video_range().as_str()));
+        }
         if let Some(first) = group.first() {
             out.push_str(&format!(",AUDIO=\"{}\"", audio_group_id(&first.id)));
         }
@@ -272,7 +277,7 @@ pub fn master_playlist(renditions: &[Rendition], captions: &[Caption]) -> String
     out
 }
 
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
@@ -357,7 +362,15 @@ fn representation(r: &Rendition) -> String {
     out
 }
 
-/// A static (VOD) MPD, ISO BMFF live profile (SegmentTemplate + SegmentTimeline).
+/// HDR signalling (DASH-IF IOP): the transfer is essential (SDR-only clients skip the set); primaries and matrix are
+/// supplemental.
+fn cicp_properties(c: crate::mp4::ColorInfo) -> String {
+    format!(
+        "      <EssentialProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:TransferCharacteristics\" value=\"{}\"/>\n      <SupplementalProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:ColourPrimaries\" value=\"{}\"/>\n      <SupplementalProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:MatrixCoefficients\" value=\"{}\"/>\n",
+        c.transfer, c.primaries, c.matrix
+    )
+}
+
 /// A static (VOD) MPD, ISO BMFF live profile (SegmentTemplate + SegmentTimeline).
 pub fn dash_manifest(renditions: &[Rendition], captions: &[Caption]) -> String {
     let duration = renditions.iter().map(Rendition::duration_s).fold(0.0, f64::max);
@@ -371,16 +384,20 @@ pub fn dash_manifest(renditions: &[Rendition], captions: &[Caption]) -> String {
         iso_duration(max_seg)
     );
     let mut set_id = 0;
-    // One video adaptation set per codec family: players pick a family they can
-    // decode and switch bitrates within it.
+    // One video adaptation set per codec family and range: players pick one they can
+    // decode and display, and switch bitrates within it.
     let mut video: Vec<&Rendition> = renditions.iter().filter(|r| r.is_video()).collect();
-    video.sort_by_key(|r| (family_rank(&r.track.codec), r.track.height));
-    let mut families: Vec<&str> = video.iter().map(|r| codec_family(&r.track.codec)).collect();
+    video.sort_by_key(|r| (family_rank(&r.track.codec), r.track.video_range() != VideoRange::Sdr, r.track.height));
+    let mut families: Vec<(&str, VideoRange)> = video.iter().map(|r| (codec_family(&r.track.codec), r.track.video_range())).collect();
     families.dedup();
-    for fam in families {
+    for (fam, range) in families {
         out.push_str(&format!("    <AdaptationSet id=\"{set_id}\" contentType=\"video\" mimeType=\"video/mp4\" segmentAlignment=\"true\" startWithSAP=\"1\">\n"));
         set_id += 1;
-        for v in video.iter().filter(|v| codec_family(&v.track.codec) == fam) {
+        let members = || video.iter().filter(|v| codec_family(&v.track.codec) == fam && v.track.video_range() == range);
+        if let Some(c) = members().find_map(|v| v.track.color).filter(|_| range != VideoRange::Sdr) {
+            out.push_str(&cicp_properties(c));
+        }
+        for v in members() {
             out.push_str(&representation(v));
         }
         out.push_str("    </AdaptationSet>\n");
@@ -489,6 +506,7 @@ mod tests {
                 height: if video { 360 } else { 0 },
                 channels: if video { 0 } else { 2 },
                 sample_rate: if video { 0 } else { 48_000 },
+                color: None,
             },
             frame_rate: video.then_some((25, 1)),
             audio_group: video.then(|| "128k".into()),
@@ -609,6 +627,36 @@ sprite_001.jpg#xywh=160,90,160,90"));
         let av1_set = mpd.find("codecs=\"av01.0.01M.08\"").unwrap();
         let second_set = mpd.match_indices("contentType=\"video\"").nth(1).unwrap().0;
         assert!(av1_set < second_set && mpd[second_set..].contains("codecs=\"avc1.64001e\""), "{mpd}");
+    }
+
+    #[test]
+    fn hdr_ranges_in_hls_and_dash() {
+        use crate::mp4::ColorInfo;
+        let color = |transfer| Some(ColorInfo { primaries: 9, transfer, matrix: 9, full_range: false });
+        let mut renditions = vec![];
+        for (id, codec, c) in [("360p", "avc1.64001e", None), ("hdr_hevc_360p", "hvc1.2.4.L63.90", color(16)), ("hdr_av1_360p", "av01.0.01M.10", color(16)), ("av1_360p", "av01.0.01M.08", None)] {
+            let mut v = rendition(id, TrackKind::Video, &[(0, 360_000)]);
+            v.track.codec = codec.into();
+            v.track.color = c.or(Some(ColorInfo { primaries: 1, transfer: 1, matrix: 1, full_range: false }));
+            renditions.push(v);
+        }
+        renditions.push(rendition("audio_128k", TrackKind::Audio, &[(0, 192_000)]));
+        let m = master_playlist(&renditions, &[]);
+        let order: Vec<&str> = m.lines().filter(|l| l.ends_with("/media.m3u8") && !l.starts_with('#')).collect();
+        assert_eq!(order, ["av1_360p/media.m3u8", "hdr_av1_360p/media.m3u8", "hdr_hevc_360p/media.m3u8", "360p/media.m3u8"], "{m}");
+        assert!(m.contains("CODECS=\"hvc1.2.4.L63.90,mp4a.40.2\",RESOLUTION=640x360,FRAME-RATE=25.000,VIDEO-RANGE=PQ,AUDIO=\"128k\"\nhdr_hevc_360p/"), "{m}");
+        assert!(m.contains("CODECS=\"avc1.64001e,mp4a.40.2\",RESOLUTION=640x360,FRAME-RATE=25.000,VIDEO-RANGE=SDR,"), "{m}");
+        assert!(!m.contains("SUPPLEMENTAL-CODECS"));
+        let mpd = dash_manifest(&renditions, &[]);
+        assert_eq!(mpd.matches("contentType=\"video\"").count(), 4, "{mpd}");
+        assert_eq!(mpd.matches("<EssentialProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:TransferCharacteristics\" value=\"16\"/>").count(), 2, "{mpd}");
+        assert!(mpd.contains("<SupplementalProperty schemeIdUri=\"urn:mpeg:mpegB:cicp:ColourPrimaries\" value=\"9\"/>"));
+        assert!(mpd.contains("cicp:MatrixCoefficients\" value=\"9\"/>\n      <Representation id=\"hdr_hevc_360p\""), "{mpd}");
+        // HLG; and a ladder without HDR has no VIDEO-RANGE at all.
+        renditions[1].track.color = color(18);
+        assert!(master_playlist(&renditions, &[]).contains("VIDEO-RANGE=HLG"));
+        assert!(dash_manifest(&renditions, &[]).contains("TransferCharacteristics\" value=\"18\""));
+        assert!(!master_playlist(&[renditions[0].clone(), renditions[4].clone()], &[]).contains("VIDEO-RANGE"));
     }
 
     #[test]

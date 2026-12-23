@@ -99,6 +99,9 @@ pub async fn create(
     if conn.state != ConnectionState::Active.as_str() {
         return Err(Problem::new(StatusCode::CONFLICT, "connection.not_active", "Connection not active"));
     }
+    if conn.customer_held() {
+        return Err(crate::verify::customer_held());
+    }
     let drive = conn.provider == Provider::Gdrive.as_str();
     let (path, feed) = match (drive, &req.path, &req.drive_folder_id) {
         (true, None, Some(id)) if tessera_connector::drive::valid_file_id(id) => (id.clone(), "drive_changes"),

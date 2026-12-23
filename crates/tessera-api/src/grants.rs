@@ -55,6 +55,9 @@ pub async fn issue(State(state): State<AppState>, headers: HeaderMap, ApiJson(re
         .await?
         .filter(|r| r.state == tessera_core::ConnectionState::Active.as_str())
         .ok_or_else(|| refused("grant.connection_not_active", "the connection is not active"))?;
+    if row.customer_held() {
+        return Err(refused("grant.customer_held", "the connection's credentials stay in the customer's account"));
+    }
     let dek = state.tenant_dek(&mut tx, tenant).await?;
     let plain = tessera_connector::provider::unseal_credentials(&sealed_of(&row), &dek).map_err(|e| Problem::internal(e.to_string()))?;
     drop(dek);

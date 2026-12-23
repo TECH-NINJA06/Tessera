@@ -112,6 +112,23 @@ class _PlaybackIds(_Resource):
         return self._c.request("DELETE", f"/v1/playback-ids/{id}")
 
 
+class _Clips(_Resource):
+    """Saved clips (semantic_clips feature): a snapped range of a revision with its own playback ID."""
+
+    def create(self, asset_id: str, **body: Any) -> dict:
+        """``start_s`` and ``end_s``, or ``query`` (the best search hit); ``padding_s``, ``title``, ``policy``."""
+        return self._c.request("POST", f"/v1/assets/{asset_id}/clips", body)
+
+    def list(self, **params: Any) -> dict:
+        return self._c.request("GET", "/v1/clips" + _query(params))
+
+    def get(self, id: str) -> dict:
+        return self._c.request("GET", f"/v1/clips/{id}")
+
+    def delete(self, id: str) -> dict:
+        return self._c.request("DELETE", f"/v1/clips/{id}")
+
+
 class _SigningKeys(_Resource):
     def create(self) -> dict:
         """The private key is returned once; keep it on your server."""
@@ -169,6 +186,7 @@ class Tessera:
         self.connections = _Connections(self)
         self.assets = _Assets(self)
         self.playback_ids = _PlaybackIds(self)
+        self.clips = _Clips(self)
         self.signing_keys = _SigningKeys(self)
         self.watch_folders = _WatchFolders(self)
         self.webhook_endpoints = _WebhookEndpoints(self)

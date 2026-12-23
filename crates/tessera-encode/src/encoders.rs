@@ -15,6 +15,7 @@ pub enum VideoEncoder {
     X264,
     SvtAv1,
     Aom,
+    X265,
 }
 
 impl VideoEncoder {
@@ -23,6 +24,7 @@ impl VideoEncoder {
             VideoEncoder::X264 => "libx264",
             VideoEncoder::SvtAv1 => "libsvtav1",
             VideoEncoder::Aom => "libaom-av1",
+            VideoEncoder::X265 => "libx265",
         }
     }
 
@@ -30,6 +32,7 @@ impl VideoEncoder {
         match self {
             VideoEncoder::X264 => VideoCodec::H264,
             VideoEncoder::SvtAv1 | VideoEncoder::Aom => VideoCodec::Av1,
+            VideoEncoder::X265 => VideoCodec::Hevc,
         }
     }
 }
@@ -40,6 +43,7 @@ pub struct Encoders {
     pub x264: bool,
     pub svt_av1: bool,
     pub aom_av1: bool,
+    pub x265: bool,
 }
 
 impl Encoders {
@@ -56,6 +60,7 @@ impl Encoders {
                 "libx264" => e.x264 = true,
                 "libsvtav1" => e.svt_av1 = true,
                 "libaom-av1" => e.aom_av1 = true,
+                "libx265" => e.x265 = true,
                 _ => {}
             }
         }
@@ -68,6 +73,7 @@ impl Encoders {
             VideoCodec::H264 => self.x264.then_some(VideoEncoder::X264),
             VideoCodec::Av1 if self.svt_av1 => Some(VideoEncoder::SvtAv1),
             VideoCodec::Av1 => self.aom_av1.then_some(VideoEncoder::Aom),
+            VideoCodec::Hevc => self.x265.then_some(VideoEncoder::X265),
         }
     }
 }
@@ -103,11 +109,13 @@ mod tests {
     fn prefers_svt_av1() {
         let listing = "Encoders:\n V..... = Video\n ------\n V....D libx264              libx264 H.264\n V....D libaom-av1           libaom AV1 (codec av1)\n V....D av1_nvenc            NVIDIA NVENC av1 encoder (codec av1)\n";
         let e = Encoders::parse(listing);
-        assert_eq!(e, Encoders { x264: true, svt_av1: false, aom_av1: true });
+        assert_eq!(e, Encoders { x264: true, svt_av1: false, aom_av1: true, x265: false });
         assert_eq!(e.for_codec(VideoCodec::Av1), Some(VideoEncoder::Aom));
         let e = Encoders::parse(&format!("{listing} V....D libsvtav1            SVT-AV1(Scalable Video Technology for AV1) encoder (codec av1)\n"));
         assert_eq!(e.for_codec(VideoCodec::Av1), Some(VideoEncoder::SvtAv1));
         assert_eq!(Encoders::default().for_codec(VideoCodec::Av1), None);
+        let e = Encoders::parse(" V....D libx265              libx265 H.265 / HEVC (codec hevc)\n");
+        assert_eq!(e.for_codec(VideoCodec::Hevc), Some(VideoEncoder::X265));
     }
 
     #[tokio::test]

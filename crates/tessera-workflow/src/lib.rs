@@ -7,6 +7,8 @@ use std::time::Duration;
 pub mod d1;
 pub mod d3;
 pub mod grants;
+pub mod hdr;
+pub mod index;
 pub mod media;
 pub mod placement;
 pub mod recovery;
@@ -14,6 +16,7 @@ pub mod slo;
 pub mod steps;
 #[cfg(feature = "temporal")]
 pub mod temporal;
+pub mod vpc;
 pub mod writeback;
 
 pub use grants::CredentialSource;
@@ -45,9 +48,13 @@ impl Orchestrator {
         let _span = tessera_telemetry::job_span("job.start", job.revision_id, job.tenant_id, p.placed_from.as_deref().unwrap_or(""), "api");
         match self {
             #[cfg(feature = "temporal")]
+            Orchestrator::Temporal(s) if p.vpc_pool.is_some() => s.start_vpc(&job).await,
+            #[cfg(feature = "temporal")]
             Orchestrator::Temporal(s) => s.start_in(&job, p.region.as_deref()).await,
             Orchestrator::Inline(deps) => {
-                Self::inline_here(deps, p)?;
+                if p.vpc_pool.is_none() {
+                    Self::inline_here(deps, p)?;
+                }
                 tokio::spawn(run_inline(deps.clone(), job));
                 Ok(id)
             }
@@ -175,7 +182,13 @@ pub async fn run_inline(deps: Arc<Deps>, job: AssetJob) {
     if retrying!(d, j, "fast_start", steps::traced(d, "step.fast_start", r, t, media::fast_start(d, j, None))).is_none() {
         return;
     }
-    let _ = retrying!(d, j, "ladder", steps::traced(d, "step.encode_ladder", r, t, media::encode_ladder(d, j, None)));
+    if retrying!(d, j, "ladder", steps::traced(d, "step.encode_ladder", r, t, media::encode_ladder(d, j, None))).is_none() {
+        return;
+    }
+    // The AI index, when the ladder queued it; a failure stays on the library row.
+    if let Err(e) = index::run(d, Some(j.asset_id)).await {
+        tracing::warn!(revision = %r, error = %e, "AI index not run; the indexer retries");
+    }
 }
 
 /// A rung job without an engine: bounded retries, then the job row is failed. The

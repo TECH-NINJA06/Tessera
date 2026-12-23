@@ -3,6 +3,7 @@
 
 pub mod directory;
 pub mod http;
+pub mod tracker;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;

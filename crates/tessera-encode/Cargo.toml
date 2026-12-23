@@ -14,6 +14,10 @@ path = "src/bin/tessera-e1.rs"
 name = "tessera-e3"
 path = "src/bin/tessera-e3.rs"
 
+[[bin]]
+name = "tessera-e11"
+path = "src/bin/tessera-e11.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

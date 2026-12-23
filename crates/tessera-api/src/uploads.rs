@@ -108,6 +108,10 @@ pub async fn create(
                 vec![FieldError::new("connection_id", "no such active connection")],
             )
         })?;
+    // Uploads stream through Tessera: a customer-held connection takes media only inside the customer's account.
+    if conn.customer_held() {
+        return Err(crate::verify::customer_held());
+    }
     let id = ids::new_id();
     let filename = sanitize(&req.filename);
     let path = format!("{}/uploads/{id}/{filename}", conn.root);

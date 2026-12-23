@@ -80,3 +80,43 @@ pub async fn views(
     .fetch_one(conn)
     .await
 }
+
+/// P2P and HTTP bytes per CDN, from the players' running totals (`p2p_bytes`, `cdn_bytes`).
+#[derive(Debug, Clone, Default, FromRow, Serialize)]
+pub struct Delivery {
+    pub cdn: String,
+    pub sessions: i64,
+    pub p2p_bytes: f64,
+    pub http_bytes: f64,
+    pub p2p_rejected: f64,
+}
+
+pub async fn delivery(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    asset: Option<Uuid>,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> Result<Vec<Delivery>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH s AS (
+            SELECT session_id,
+                   coalesce(max(data->>'cdn'), '') AS cdn,
+                   max(coalesce((data->>'p2p_bytes')::float8, 0)) AS p2p,
+                   max(coalesce((data->>'cdn_bytes')::float8, 0)) AS http,
+                   max(coalesce((data->>'p2p_rejected')::float8, 0)) AS rejected
+            FROM qoe_beacons
+            WHERE tenant_id = $1 AND ($2::uuid IS NULL OR asset_id = $2) AND received_at >= $3 AND received_at < $4
+            GROUP BY session_id
+         )
+         SELECT cdn, count(*) AS sessions, coalesce(sum(p2p), 0) AS p2p_bytes, coalesce(sum(http), 0) AS http_bytes,
+                coalesce(sum(rejected), 0) AS p2p_rejected
+         FROM s GROUP BY cdn ORDER BY cdn",
+    )
+    .bind(tenant)
+    .bind(asset)
+    .bind(from)
+    .bind(to)
+    .fetch_all(conn)
+    .await
+}

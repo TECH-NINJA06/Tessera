@@ -167,6 +167,8 @@ pub enum CredentialSource {
     Vault(KeyWrapper),
     /// A remote worker: job-scoped grants from the broker, nothing else.
     Grants(Arc<GrantClient>),
+    /// A customer-VPC worker: credentials local to the customer's account, by connection id.
+    Customer(Arc<crate::vpc::LocalCredentials>),
 }
 
 impl From<KeyWrapper> for CredentialSource {
@@ -211,13 +213,16 @@ impl CredentialSource {
     pub fn keys(&self) -> Option<&KeyWrapper> {
         match self {
             CredentialSource::Vault(k) => Some(k),
-            CredentialSource::Grants(_) => None,
+            CredentialSource::Grants(_) | CredentialSource::Customer(_) => None,
         }
     }
 
     /// Open `row` for work on `revision`. `tx` is the tenant's transaction (the vault
     /// reads the wrapped data key with it).
     pub async fn open(&self, tx: &mut Tx, revision: Uuid, row: &ConnectionRow) -> Result<Connection, OpenFailure> {
+        if row.customer_held() && !matches!(self, CredentialSource::Customer(_)) {
+            return Err(OpenFailure::Invalid("connection.customer_held: its credentials stay in the customer's account".into()));
+        }
         let opened = match self {
             CredentialSource::Vault(keys) => {
                 let t = tessera_db::tenants::get(tx, row.tenant_id)
@@ -234,6 +239,10 @@ impl CredentialSource {
                     GrantError::Invalid(m) => OpenFailure::Retry(format!("grant: {m}")),
                 })?;
                 provider::open_unsealed(&sealed_of(row), &plain, false)
+            }
+            CredentialSource::Customer(local) => {
+                let spec = crate::vpc::ConnSpec::of(row);
+                return local.open(&spec, false).map(|(c, _)| c).map_err(OpenFailure::Invalid);
             }
         };
         opened.map(|(c, _)| c).map_err(|e| OpenFailure::Invalid(e.to_string()))

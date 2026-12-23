@@ -1,0 +1,27 @@
+# Outbound only: no ingress is allowed; egress to DNS, the object store (HTTPS) and the Tessera gateway.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ .Release.Name }}-tessera-vpc-worker
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tessera-vpc-worker
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 443
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.gateway.cidr }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.gateway.port }}

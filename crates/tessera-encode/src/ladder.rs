@@ -9,6 +9,8 @@ pub enum VideoCodec {
     #[default]
     H264,
     Av1,
+    /// HEVC Main10: HDR rungs only ([`crate::hdr`]).
+    Hevc,
 }
 
 impl VideoCodec {
@@ -16,9 +18,11 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => "h264",
             VideoCodec::Av1 => "av1",
+            VideoCodec::Hevc => "hevc",
         }
     }
 
+    /// The families a revision can ask for (HEVC comes with the HDR ladder).
     pub fn parse(s: &str) -> Option<VideoCodec> {
         match s {
             "h264" => Some(VideoCodec::H264),
@@ -32,6 +36,7 @@ impl VideoCodec {
         match self {
             VideoCodec::H264 => "",
             VideoCodec::Av1 => "av1_",
+            VideoCodec::Hevc => "hdr_hevc_",
         }
     }
 }
@@ -78,6 +83,9 @@ pub fn default_ladder() -> Vec<Rung> {
 
 /// A rung by name: `720p` (H.264) or `av1_720p`.
 pub fn by_name(name: &str) -> Option<Rung> {
+    if crate::hdr::is_hdr_rung(name) {
+        return crate::hdr::rung(name);
+    }
     let (codec, base) = split_name(name);
     let mut r = default_ladder().into_iter().find(|r| r.name == base)?;
     if codec == VideoCodec::Av1 {
@@ -90,6 +98,9 @@ pub fn by_name(name: &str) -> Option<Rung> {
 
 /// `av1_720p` -> (AV1, `720p`); `720p` -> (H.264, `720p`).
 pub fn split_name(name: &str) -> (VideoCodec, &str) {
+    if let Some(hdr) = crate::hdr::split(name) {
+        return hdr;
+    }
     match name.strip_prefix(VideoCodec::Av1.prefix()) {
         Some(base) => (VideoCodec::Av1, base),
         None => (VideoCodec::H264, name),

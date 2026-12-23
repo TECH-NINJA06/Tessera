@@ -72,6 +72,27 @@ func main() {
 		log.Fatalf("edge said %d: %s", r.StatusCode, master)
 	}
 
+	// Clips: a snapped range with its own playback ID, played through the edge.
+	clip, err := c.CreateClip(ctx, asset["id"].(string), tessera.Object{"start_s": 0.5, "end_s": 1.5, "title": "smoke"})
+	if err != nil || clip["start_s"] != 0.0 || clip["playback_id"] == nil {
+		log.Fatalf("clip: %v %v", clip, err)
+	}
+	clips, err := c.ListClips(ctx, url.Values{"asset_id": {asset["id"].(string)}})
+	if err != nil || len(clips["data"].([]any)) != 1 {
+		log.Fatalf("clips: %v %v", clips, err)
+	}
+	if got, err := c.GetClip(ctx, clip["id"].(string)); err != nil || got["title"] != "smoke" {
+		log.Fatalf("clip get: %v %v", got, err)
+	}
+	cr, err := http.Get(fmt.Sprintf("%s/%s.m3u8", env("TESSERA_EDGE_URL"), clip["playback_id"]))
+	if err != nil || cr.StatusCode != 200 {
+		log.Fatalf("clip edge: %v %v", cr, err)
+	}
+	cr.Body.Close()
+	if _, err := c.DeleteClip(ctx, clip["id"].(string)); err != nil {
+		log.Fatal(err)
+	}
+
 	h := http.Header{}
 	h.Set("webhook-id", env("WEBHOOK_ID"))
 	h.Set("webhook-timestamp", env("WEBHOOK_TS"))

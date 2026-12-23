@@ -19,11 +19,16 @@ use uuid::Uuid;
 use crate::problem::Problem;
 use crate::state::AppState;
 
+pub(crate) mod clip;
+mod p2p;
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/_health", get(|| async { "ok" }))
         .route("/{name}", get(entry_logged))
         .route("/{pid}/steering", get(steering))
+        .route("/{pid}/p2p", get(p2p::config))
+        .route("/{pid}/p2p/{rung}", get(p2p::hashes))
         .route("/{pid}/beacon", axum::routing::post(beacon).options(beacon_preflight))
         .route("/{pid}/{*path}", get(object_logged))
         .fallback(|| async { Problem::not_found("route") })
@@ -105,6 +110,8 @@ pub struct Target {
     /// The connection's home region's shield, and the shield path of `root`
     /// (`/t/<tenant>/<connection>/<root>`).
     shield: Option<(crate::state::ShieldCluster, String)>,
+    /// A saved clip's playback id: `current` is the clip's pinned revision.
+    clip: Option<Arc<tessera_db::clips::ClipRow>>,
 }
 
 /// How long a resolved playback id (and a checked revision) is reused. The API invalidates entries at once when it
@@ -135,26 +142,42 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
     let Some(p) = found.filter(|p| !p.disabled) else {
         return Err(Problem::not_found("playback ID"));
     };
-    let mut tx = state.db.replica_read_tx(p.tenant_id).await?;
-    let asset = assets::get(&mut tx, p.tenant_id, p.asset_id)
-        .await?
-        .ok_or_else(|| Problem::not_found("playback ID"))?;
-    let current = match asset.current_revision_id {
-        Some(r) => revisions::get(&mut tx, p.tenant_id, r).await?,
+    let clip = match p.clip_id {
+        Some(id) => Some(clip::row(state, p.tenant_id, id).await?),
         None => None,
     };
-    let (plan, allowed) = tessera_db::tenants::get(&mut tx, p.tenant_id)
+    open_target(state, p.tenant_id, p.asset_id, p.policy == "signed", p.allowed_origins, clip).await
+}
+
+/// The asset's media location and current revision (a clip's: its pinned revision).
+async fn open_target(
+    state: &AppState,
+    tenant: Uuid,
+    asset_id: Uuid,
+    signed: bool,
+    origins: Vec<String>,
+    clip: Option<tessera_db::clips::ClipRow>,
+) -> Result<Target, Problem> {
+    let mut tx = state.db.replica_read_tx(tenant).await?;
+    let asset = assets::get(&mut tx, tenant, asset_id)
+        .await?
+        .ok_or_else(|| Problem::not_found("playback ID"))?;
+    let current = match clip.as_ref().map(|c| c.revision_id).or(asset.current_revision_id) {
+        Some(r) => revisions::get(&mut tx, tenant, r).await?,
+        None => None,
+    };
+    let (plan, allowed) = tessera_db::tenants::get(&mut tx, tenant)
         .await?
         .map(|t| (t.plan, t.regions_allowed))
         .unwrap_or_else(|| ("free".into(), vec![]));
-    let conn_row = connections::get(&mut tx, p.tenant_id, asset.connection_id)
+    let conn_row = connections::get(&mut tx, tenant, asset.connection_id)
         .await?
         .ok_or_else(|| Problem::not_found("playback ID"))?;
     // Drives and agents: media is delivered from the customer's streaming bucket; the drive is not even opened and
     // the agent not asked, so either may be revoked, offline or emptied without viewers noticing.
     let read_once = tessera_core::model::read_once(&conn_row.provider, &conn_row.tier);
     let store = match conn_row.streaming_connection_id.filter(|_| read_once) {
-        Some(id) => Some(connections::get(&mut tx, p.tenant_id, id).await?.ok_or_else(|| Problem::not_found("playback ID"))?),
+        Some(id) => Some(connections::get(&mut tx, tenant, id).await?.ok_or_else(|| Problem::not_found("playback ID"))?),
         None => None,
     };
     let from = store.as_ref().unwrap_or(&conn_row);
@@ -170,25 +193,27 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
     let root = from.root.clone();
     tx.commit().await?;
     // Evicted after idling (opt-in): copy it back from the drive or the agent first.
-    if let (true, Some(r)) = (read_once, &current) {
-        crate::d3::ensure_resident(state, p.tenant_id, p.asset_id, &conn_row, r.id).await?;
+    if let (true, Some(r)) = (read_once, current.as_ref().filter(|r| r.purged_at.is_none())) {
+        crate::d3::ensure_resident(state, tenant, asset_id, &conn_row, r.id).await?;
     }
     let shield = region
         .and_then(|r| state.config.shields.get(r))
-        .map(|c| (c.clone(), format!("/t/{}/{}/{root}", p.tenant_id, from.id)));
+        .map(|c| (c.clone(), format!("/t/{}/{}/{root}", tenant, from.id)));
     let duration_s = asset
         .metadata
         .as_ref()
         .and_then(|m| m.0["duration_s"].as_f64())
         .unwrap_or(0.0);
-    let pending = current.as_ref().and_then(|r| crate::demand::pending(&asset, r)).map(Arc::new);
+    // Clips never build rungs: they play only what the revision already has.
+    let pending = current.as_ref().filter(|_| clip.is_none()).and_then(|r| crate::demand::pending(&asset, r)).map(Arc::new);
+    let duration_s = clip.as_ref().map_or(duration_s, |c| c.end_s - c.start_s);
     Ok(Target {
         pending,
         plan,
-        tenant: p.tenant_id,
-        asset: p.asset_id,
-        signed: p.policy == "signed",
-        origins: p.allowed_origins,
+        tenant,
+        asset: asset_id,
+        signed,
+        origins,
         current,
         bucket: from.options.0.get("bucket").and_then(|b| b.as_str()).map(str::to_string),
         root,
@@ -197,6 +222,7 @@ async fn resolve_target(state: &AppState, pid: &str) -> Result<Target, Problem> 
         provider: from.provider.clone(),
         duration_s,
         shield,
+        clip: clip.map(Arc::new),
     })
 }
 
@@ -243,7 +269,8 @@ async fn viewer(state: &AppState, t: &Target, pid: &str, token: Option<&String>,
 /// when it fronts this asset's bucket, else this edge.
 fn media_base(state: &AppState, t: &Target, pid: &str, rev: Uuid, exp: i64, derived: &str) -> (String, String) {
     match &state.config.cdn {
-        Some(cdn) if t.bucket.as_deref() == Some(cdn.bucket.as_str()) => {
+        // Clips stay on the edge, which enforces their segment scope.
+        Some(cdn) if t.bucket.as_deref() == Some(cdn.bucket.as_str()) && t.clip.is_none() => {
             let prefix = format!("{}/{}/{}", t.root, t.asset, rev);
             (
                 format!("{}/{prefix}", cdn.base_url.trim_end_matches('/')),
@@ -255,6 +282,9 @@ fn media_base(state: &AppState, t: &Target, pid: &str, rev: Uuid, exp: i64, deri
 }
 
 fn playable(t: &Target) -> Result<Uuid, Problem> {
+    if t.clip.is_some() {
+        return clip::playable(t);
+    }
     match &t.current {
         Some(r) if r.state().is_some_and(RevisionState::is_playable) && r.commit_generation >= 1 => Ok(r.id),
         _ => Err(Problem::new(
@@ -428,7 +458,7 @@ async fn read(state: &AppState, t: &Target, revision: Uuid, path: &str, span: &t
 /// errors, rung and CDN used"). Counters are running totals for the session.
 const BEACON_FIELDS: &[&str] = &[
     "startup_ms", "watch_ms", "rebuffer_count", "rebuffer_ms", "bitrate", "bitrate_switches", "rung",
-    "dropped_frames", "error", "cdn", "position_s", "player", "format", "width", "height",
+    "dropped_frames", "error", "cdn", "position_s", "player", "format", "width", "height", "p2p_bytes", "cdn_bytes", "p2p_rejected",
 ];
 const BEACONS_PER_SESSION_MINUTE: u32 = 30;
 
@@ -563,6 +593,9 @@ fn beacon_row(
         country: tessera_analytics::client_info::country_from(|h| header_str(headers, h)).unwrap_or_default(),
         region: a.region.clone(),
         retention_days: tessera_analytics::schema::raw_retention_days(&t.plan),
+        p2p_bytes: num("p2p_bytes").unwrap_or(0.0) as u64,
+        cdn_bytes: num("cdn_bytes").unwrap_or(0.0) as u64,
+        p2p_rejected: num("p2p_rejected").unwrap_or(0.0) as u32,
     }
 }
 
@@ -775,15 +808,16 @@ async fn entry(state: &AppState, name: &str, q: &HashMap<String, String>, header
     let span = edge_span(&state, &t, &token);
     let prefix = format!("/{pid}");
     let cdns = crate::cdns::for_tenant(&state, t.tenant).await?;
+    let file = if kind == "hls" { "hls/master.m3u8" } else { "dash/manifest.mpd" };
+    let text = match &t.clip {
+        Some(_) => clip::entry(&state, &t, rev, kind, &span).await?,
+        None => String::from_utf8_lossy(&read(&state, &t, rev, file, &span).await?).into_owned(),
+    };
     let (path, body) = if !cdns.is_empty() {
-        let file = if kind == "hls" { "hls/master.m3u8" } else { "dash/manifest.mpd" };
-        let text = String::from_utf8_lossy(&read(&state, &t, rev, file, &span).await?).into_owned();
         (if kind == "hls" { "master.m3u8" } else { "manifest.mpd" }, steered(&state, &cdns, &pid, kind, &text, &token, exp))
     } else if kind == "hls" {
-        let text = String::from_utf8_lossy(&read(&state, &t, rev, "hls/master.m3u8", &span).await?).into_owned();
-        ("master.m3u8", rewrite_playlist(&text, "hls/master.m3u8", &prefix, &token))
+        ("master.m3u8", rewrite_playlist(&text, file, &prefix, &token))
     } else {
-        let text = String::from_utf8_lossy(&read(&state, &t, rev, "dash/manifest.mpd", &span).await?).into_owned();
         let (base, media_token) = media_base(&state, &t, &pid, rev, exp, &token);
         ("manifest.mpd", rewrite_mpd(&text, &base, &media_token))
     };
@@ -924,7 +958,7 @@ async fn object(
         }
         let token = derive(&state.config.edge_key, &pid, rev, exp);
         let (base, media_token) = media_base(&state, &t, &pid, rev, exp, &token);
-        let vtt = String::from_utf8_lossy(&read(&state, &t, rev, "thumbs/sprite.vtt", &span).await?)
+        let vtt = clip::window(&t, String::from_utf8_lossy(&read(&state, &t, rev, "thumbs/sprite.vtt", &span).await?).into_owned())
             .replace("sprite_", &format!("{base}/thumbs/sprite_"))
             .replace(".jpg#", &format!(".jpg?t={media_token}#"));
         state.meter_delivery(t.tenant, t.asset, vtt.len());
@@ -960,13 +994,23 @@ async fn object(
         let pending = t.pending.clone().filter(|p| p.revision == rev);
         crate::demand::on_rung_played(&state, t.tenant, rev, rung, pending);
     }
-    // Tier B/C chunk files are byte-range addressed: serve ranges.
+    let view = match &t.clip {
+        Some(_) => Some(clip::scope(&state, &t, rev, &path, headers, &span).await?),
+        None => None,
+    };
+    // Tier B/C chunk files are byte-range addressed: serve ranges (a clip's captions are cut first).
     if !path.ends_with(".m3u8")
+        && !(view.is_some() && path.starts_with("captions/"))
         && let Some(range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
     {
         return read_range(&state, &t, rev, &path, range, cors, &span).await;
     }
-    let body = read(&state, &t, rev, &path, &span).await?;
+    let body = match view.as_ref().and_then(|v| v.playlist(&path)) {
+        Some(generated) => generated.into_bytes(),
+        None if view.is_some() && path.ends_with(".m3u8") => return Err(Problem::not_found("object")),
+        None => read(&state, &t, rev, &path, &span).await?,
+    };
+    let body = if view.is_some() && path.starts_with("captions/") { clip::window(&t, String::from_utf8_lossy(&body).into_owned()).into_bytes() } else { body };
     if path.ends_with(".m3u8") {
         let text = String::from_utf8_lossy(&body).into_owned();
         // Media and subtitle playlists list media objects: the CDN this playlist came

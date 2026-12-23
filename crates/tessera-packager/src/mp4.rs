@@ -101,6 +101,47 @@ pub struct TrackInfo {
     pub height: u32,
     pub channels: u32,
     pub sample_rate: u32,
+    /// Video: the sample entry's `colr` (nclx) box, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<ColorInfo>,
+}
+
+/// ISO/IEC 23091-2 (CICP) colour description of a video track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ColorInfo {
+    pub primaries: u16,
+    pub transfer: u16,
+    pub matrix: u16,
+    pub full_range: bool,
+}
+
+/// HLS `VIDEO-RANGE` of a video track.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoRange {
+    Sdr,
+    Pq,
+    Hlg,
+}
+
+impl VideoRange {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VideoRange::Sdr => "SDR",
+            VideoRange::Pq => "PQ",
+            VideoRange::Hlg => "HLG",
+        }
+    }
+}
+
+impl TrackInfo {
+    /// PQ (transfer 16) or HLG (18) from `colr`; anything else is SDR.
+    pub fn video_range(&self) -> VideoRange {
+        match self.color.map(|c| c.transfer) {
+            Some(16) => VideoRange::Pq,
+            Some(18) => VideoRange::Hlg,
+            _ => VideoRange::Sdr,
+        }
+    }
 }
 
 /// One `moof` + `mdat` pair.
@@ -353,6 +394,8 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
             let width = be_u16(d, entry.start + 32)? as u32;
             let height = be_u16(d, entry.start + 34)? as u32;
             // VisualSampleEntry is 78 bytes of payload before its child boxes.
+            let boxes = children(d, entry.body + 78, entry.end)?;
+            let color = boxes.iter().find(|b| &b.kind == b"colr").and_then(|c| nclx(&d[c.body..c.end]));
             let codec = match &entry.kind {
                 b"avc1" | b"avc3" => {
                     let avcc = children(d, entry.body + 78, entry.end)?
@@ -378,6 +421,11 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
                         .ok_or(Mp4Error::Missing("av1C"))?;
                     av1_codec(&d[av1c.body..av1c.end]).ok_or(Mp4Error::Malformed(av1c.start))?
                 }
+                b"hvc1" | b"hev1" => {
+                    let hvcc = boxes.iter().find(|b| &b.kind == b"hvcC").ok_or(Mp4Error::Missing("hvcC"))?;
+                    let tag = String::from_utf8_lossy(&entry.kind).into_owned();
+                    hevc_codec(&tag, &d[hvcc.body..hvcc.end]).ok_or(Mp4Error::Malformed(hvcc.start))?
+                }
                 other => {
                     return Err(Mp4Error::Unsupported(format!(
                         "video sample entry {:?}",
@@ -394,6 +442,7 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
                 height,
                 channels: 0,
                 sample_rate: 0,
+                color,
             })
         }
         b"soun" => {
@@ -420,6 +469,7 @@ fn track_info(d: &[u8], trak: &BoxRef) -> Result<TrackInfo> {
                 height: 0,
                 channels,
                 sample_rate,
+                color: None,
             })
         }
         other => Err(Mp4Error::Unsupported(format!(
@@ -461,6 +511,34 @@ pub fn av1_codec(c: &[u8]) -> Option<String> {
         _ => 8,
     };
     Some(format!("av01.{profile}.{level:02}{tier}.{depth:02}"))
+}
+
+/// RFC 6381 codec string for HEVC from an `hvcC` body (ISO/IEC 14496-15 annex E): `hvc1.2.4.L120.B0` is Main10,
+/// main tier, level 4, with the constraint bytes after the level (trailing zero bytes dropped).
+pub fn hevc_codec(tag: &str, c: &[u8]) -> Option<String> {
+    if c.len() < 13 || c[0] != 1 {
+        return None;
+    }
+    let space = ["", "A", "B", "C"][(c[1] >> 6) as usize];
+    let tier = if c[1] & 0x20 != 0 { 'H' } else { 'L' };
+    let compat = u32::from_be_bytes([c[2], c[3], c[4], c[5]]).reverse_bits();
+    let mut s = format!("{tag}.{space}{}.{compat:X}.{tier}{}", c[1] & 0x1f, c[12]);
+    let constraints = &c[6..12];
+    let n = constraints.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    for b in &constraints[..n] {
+        s.push_str(&format!(".{b:X}"));
+    }
+    Some(s)
+}
+
+/// A `colr` body of type `nclx`; `nclc` (QuickTime) has no range flag; ICC profiles are not CICP.
+fn nclx(c: &[u8]) -> Option<ColorInfo> {
+    let kind = c.get(..4)?;
+    if kind != b"nclx" && kind != b"nclc" {
+        return None;
+    }
+    let u = |i: usize| Some(u16::from_be_bytes([*c.get(i)?, *c.get(i + 1)?]));
+    Some(ColorInfo { primaries: u(4)?, transfer: u(6)?, matrix: u(8)?, full_range: c.get(10).is_some_and(|b| b & 0x80 != 0) })
 }
 
 /// AAC audio object type from an ES descriptor (ES_Descr > DecoderConfigDescr >
@@ -552,6 +630,19 @@ mod tests {
         // Profile 2, 12-bit.
         assert_eq!(av1_codec(&[0x81, 0x4d, 0x60, 0x00]).as_deref(), Some("av01.2.13M.12"));
         assert_eq!(av1_codec(&[]), None, "empty av1C");
+    }
+
+    #[test]
+    fn hevc_codec_strings_and_colr() {
+        // x265 Main10 640x360: profile 2, compat 0x20000000, constraints 0x90, level 63.
+        let hvcc = [0x01, 0x02, 0x20, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 63, 0xf0];
+        assert_eq!(hevc_codec("hvc1", &hvcc).as_deref(), Some("hvc1.2.4.L63.90"));
+        let main = [0x01, 0x21, 0x60, 0, 0, 0, 0xb0, 0, 0, 0, 0, 0, 120, 0xf0];
+        assert_eq!(hevc_codec("hev1", &main).as_deref(), Some("hev1.1.6.H120.B0"));
+        assert_eq!(hevc_codec("hvc1", &[1, 2]), None);
+        let pq = nclx(&[b'n', b'c', b'l', b'x', 0, 9, 0, 16, 0, 9, 0]).unwrap();
+        assert_eq!((pq.primaries, pq.transfer, pq.matrix, pq.full_range), (9, 16, 9, false));
+        assert_eq!(nclx(b"prof\0\0\0\0\0\0\0"), None);
     }
 
     #[test]

@@ -34,6 +34,7 @@ tessera-connector = { path = "crates/tessera-connector" }
 tessera-conformance = { path = "crates/tessera-conformance" }
 tessera-core = { path = "crates/tessera-core" }
 tessera-db = { path = "crates/tessera-db" }
+tessera-index = { path = "crates/tessera-index" }
 socket2 = "0.6"
 sqlx = { version = "0.9", default-features = false, features = [
   "runtime-tokio", "tls-rustls-ring", "postgres", "uuid", "time", "json", "migrate", "macros",

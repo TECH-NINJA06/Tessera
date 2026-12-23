@@ -8,7 +8,7 @@ use tessera_core::RevisionState;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, FromRow)]
+#[derive(Debug, Clone, FromRow, serde::Serialize, serde::Deserialize)]
 pub struct RevisionRow {
     pub id: Uuid,
     pub tenant_id: Uuid,
@@ -147,6 +147,28 @@ pub async fn set_source_version(
     .execute(conn)
     .await
     .map(|_| ())
+}
+
+/// Replace a revision's ladder spec (the probe adds the HDR rungs, Phase 4).
+pub async fn set_ladder_spec(conn: &mut PgConnection, tenant: Uuid, id: Uuid, spec: &Value) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE revisions SET ladder_spec = $3, updated_at = now() WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(id)
+        .bind(Json(spec))
+        .execute(conn)
+        .await
+        .map(|_| ())
+}
+
+/// Phase 4: store a revision's per-title ladder plan in its ladder spec (`per_title`).
+pub async fn set_per_title(conn: &mut PgConnection, tenant: Uuid, id: Uuid, plan: &Value) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE revisions SET ladder_spec = jsonb_set(ladder_spec, '{per_title}', $3), updated_at = now() WHERE tenant_id = $1 AND id = $2")
+        .bind(tenant)
+        .bind(id)
+        .bind(Json(plan))
+        .execute(conn)
+        .await
+        .map(|_| ())
 }
 
 /// Record a committed `tessera.json` generation.

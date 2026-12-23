@@ -185,6 +185,9 @@ pub struct VideoInfo {
     pub pix_fmt: Option<String>,
     pub bit_depth: u8,
     pub hdr: Option<Hdr>,
+    /// HDR sources: primaries, matrix and HDR10 static metadata ([`crate::hdr`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_metadata: Option<crate::hdr::HdrMetadata>,
     pub closed_captions: bool,
 }
 
@@ -245,6 +248,8 @@ struct FfStream {
     r_frame_rate: Option<String>,
     avg_frame_rate: Option<String>,
     color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    color_space: Option<String>,
     bits_per_raw_sample: Option<String>,
     channels: Option<u32>,
     sample_rate: Option<String>,
@@ -399,8 +404,12 @@ pub fn analyze(json: &str) -> Result<MediaInfo, Rejection> {
                 _ => None,
             };
             if hdr.is_some() {
-                warnings.push("HDR source: tone-mapped to an SDR ladder (EC-M04)".into());
+                warnings.push("HDR source: SDR rungs are tone-mapped (EC-M04); HDR rungs need the hdr feature".into());
             }
+            let hdr_metadata = hdr.map(|_| {
+                let (mastering_display, content_light) = crate::hdr::from_side_data(&s.side_data_list);
+                crate::hdr::HdrMetadata { primaries: s.color_primaries.clone(), matrix: s.color_space.clone(), mastering_display, content_light }
+            });
             if rot != 0 {
                 warnings.push(format!("rotated {rot} degrees: rotation applied (EC-M03)"));
             }
@@ -422,6 +431,7 @@ pub fn analyze(json: &str) -> Result<MediaInfo, Rejection> {
                 pix_fmt: s.pix_fmt.clone(),
                 bit_depth: bit_depth(s),
                 hdr,
+                hdr_metadata,
                 closed_captions: s.closed_captions.unwrap_or(0) != 0,
             })
         }
@@ -581,6 +591,7 @@ mod tests {
         assert_eq!((vi.hdr, vi.bit_depth), (Some(Hdr::Pq), 10));
         let v = video(json!({"color_transfer": "arib-std-b67"}));
         assert_eq!(analyze(&probe(vec![v], mp4("10"))).unwrap().video.unwrap().hdr, Some(Hdr::Hlg));
+        assert!(analyze(&probe(vec![video(json!({}))], mp4("10"))).unwrap().video.unwrap().hdr_metadata.is_none());
     }
 
     #[test]

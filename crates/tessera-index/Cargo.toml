@@ -1,0 +1,33 @@
+[package]
+name = "tessera-index"
+description = "AI index (Phase 4): transcripts, text and frame embeddings per 4 s segment, Arrow IPC files in the customer's storage, hybrid search; E10 harness."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tessera-e10"
+path = "src/bin/tessera-e10.rs"
+
+[dependencies]
+tessera-encode = { path = "../tessera-encode" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+clap.workspace = true
+sha2.workspace = true
+hex.workspace = true
+base64.workspace = true
+reqwest = { workspace = true, features = ["multipart"] }
+# Arrow IPC only (no compute kernels, no compression): the in-memory format Lance is built on.
+arrow-array = { version = "60.2", default-features = false }
+arrow-schema = { version = "60.2", default-features = false }
+arrow-ipc = { version = "60.2", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
+axum.workspace = true

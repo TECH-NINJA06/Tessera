@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use tessera_conformance::{KitOptions, KitProfile, Outcome, Report, run_kit};
+use tessera_conformance::{KitOptions, KitProfile, Report, run_kit};
 use tessera_connector::Connection;
 use tessera_core::secret::redact;
 use tessera_core::vault::DataKey;
@@ -116,6 +116,9 @@ pub fn open_row(
     dek: &DataKey,
     with_scope_probe: bool,
 ) -> Result<(Connection, Credentials), Problem> {
+    if row.customer_held() {
+        return Err(customer_held());
+    }
     provider::open_sealed(
         &provider::SealedConnection {
             id: row.id,
@@ -155,6 +158,14 @@ async fn run(state: &AppState, tenant: Uuid, id: Uuid, profile: KitProfile) -> O
         Ok(None) => return None,
         Err(p) => return Some(Verification::failed(&p.code, p.detail.unwrap_or(p.title.into_owned()))),
     };
+    // Customer-held: a worker of its VPC pool runs the kit in the customer's account; Tessera never opens it.
+    if row.customer_held() {
+        drop(dek);
+        return Some(match tessera_workflow::vpc::verify(&state.db, &row).await {
+            Ok(report) => evaluate_json(&report, &[], state.config.dev_mode, None),
+            Err((code, detail)) => Verification::failed(&code, detail),
+        });
+    }
     // Tier C: nothing to probe from here. The agent proves itself to the relay with its token, the relay records its
     // presence, and its folders are confined on the customer's machine; outputs go to D3, then back by write-back.
     if row.provider == tessera_core::Provider::Agent.as_str() {
@@ -195,50 +206,54 @@ async fn run(state: &AppState, tenant: Uuid, id: Uuid, profile: KitProfile) -> O
 }
 
 fn evaluate(report: &Report, secrets: &[&str], dev_mode: bool, conn: Arc<Connection>) -> Verification {
+    match serde_json::to_value(report) {
+        Ok(v) => evaluate_json(&v, secrets, dev_mode, Some(conn)),
+        Err(e) => Verification::failed("connection.verification_crashed", e.to_string()),
+    }
+}
+
+/// Judge a kit report (as JSON: a VPC worker's comes over the job channel).
+fn evaluate_json(report: &Value, secrets: &[&str], dev_mode: bool, conn: Option<Arc<Connection>>) -> Verification {
     let mut blocking = vec![];
     let mut warnings = vec![];
-    for c in report.blocking_failures() {
-        if c.id == "scope.outside_prefix" && dev_mode {
-            warnings.push(format!(
-                "{}: {} (allowed in development mode only)",
-                c.id,
-                redact(&c.detail, secrets)
-            ));
+    let empty = vec![];
+    let checks = report["checks"].as_array().unwrap_or(&empty);
+    let s = |c: &Value, k: &str| c[k].as_str().unwrap_or_default().to_string();
+    for c in checks.iter().filter(|c| c["outcome"] == "fail" && tessera_conformance::REQUIRED_CHECKS.contains(&c["id"].as_str().unwrap_or_default())) {
+        let (id, detail) = (s(c, "id"), redact(&s(c, "detail"), secrets));
+        if id == "scope.outside_prefix" && dev_mode {
+            warnings.push(format!("{id}: {detail} (allowed in development mode only)"));
         } else {
-            blocking.push(format!("{}: {}", c.id, redact(&c.detail, secrets)));
+            blocking.push(format!("{id}: {detail}"));
         }
     }
-    if let Some(c) = report
-        .checks
-        .iter()
-        .find(|c| c.id == "scope.outside_prefix" && c.outcome == Outcome::Skipped)
-    {
-        warnings.push(format!("{}: {}", c.id, c.detail));
+    if let Some(c) = checks.iter().find(|c| c["id"] == "scope.outside_prefix" && c["outcome"] == "skipped") {
+        warnings.push(format!("{}: {}", s(c, "id"), s(c, "detail")));
     }
     let conformance = json!({
-        "profile": report.profile,
-        "run_id": report.run_id,
-        "started_at": report.started_at,
+        "profile": report["profile"],
+        "run_id": report["run_id"],
+        "started_at": report["started_at"],
         "finished_at": now_rfc3339(),
         "passed": blocking.is_empty(),
-        "checks": report.checks.iter().map(|c| json!({
-            "id": c.id,
-            "title": c.title,
-            "outcome": c.outcome,
-            "detail": redact(&c.detail, secrets),
-            "elapsed_ms": c.elapsed_ms,
+        "checks": checks.iter().map(|c| json!({
+            "id": c["id"],
+            "title": c["title"],
+            "outcome": c["outcome"],
+            "detail": redact(&s(c, "detail"), secrets),
+            "elapsed_ms": c["elapsed_ms"],
         })).collect::<Vec<_>>(),
-        "gaps": report.gaps,
+        "gaps": report["gaps"],
         "warnings": warnings,
     });
-    let capabilities = serde_json::to_value(&report.capabilities).ok();
+    let capabilities = Some(report["capabilities"].clone()).filter(|c| !c.is_null());
     if blocking.is_empty() {
         Verification {
             state: ConnectionState::Active,
             capabilities,
             conformance: Some(conformance),
             last_error: None,
-            connection: Some(conn),
+            connection: conn,
         }
     } else {
         Verification {
@@ -256,4 +271,10 @@ fn evaluate(report: &Report, secrets: &[&str], dev_mode: bool, conn: Arc<Connect
 
 fn now_rfc3339() -> String {
     crate::ts(time::OffsetDateTime::now_utc())
+}
+
+/// `409 connection.customer_held`: the credentials stay in the customer's account, so Tessera cannot open it.
+pub fn customer_held() -> Problem {
+    Problem::new(axum::http::StatusCode::CONFLICT, "connection.customer_held", "Storage held in the customer's account")
+        .detail("this connection's credentials live with your VPC workers; Tessera never opens it (customer-VPC mode)")
 }

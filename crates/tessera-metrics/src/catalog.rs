@@ -98,6 +98,14 @@ pub static INCIDENTS_OPEN: Family = gauge("tessera_status_incidents_open", "Tess
 pub static ORIGIN_OUTAGES_OPEN: Family = gauge("tessera_origin_outages_open", "Customer storage connections with an open outage, by provider (not Tessera outages).", &["provider"]);
 pub static BUILD_INFO: Family = gauge("tessera_build_info", "Always 1; the service and version.", &["service", "version"]);
 
+// P2P tracker (relay fleet).
+pub static P2P_CONNECTIONS: Family = gauge("tessera_p2p_tracker_connections", "Open tracker WebSocket connections.", &[]);
+pub static P2P_PEERS: Family = gauge("tessera_p2p_tracker_peers", "Peers announced in a swarm.", &[]);
+pub static P2P_SWARMS: Family = gauge("tessera_p2p_tracker_swarms", "Swarms (tenant, revision, rung, epoch) with at least one peer.", &[]);
+pub static P2P_ANNOUNCES: Family = counter("tessera_p2p_tracker_announces_total", "Tracker messages by result (ok, refused).", &["result"]);
+pub static P2P_REFUSED: Family = counter("tessera_p2p_tracker_refused_total", "Refused connections and announces by reason.", &["reason"]);
+pub static P2P_RELAYED: Family = counter("tessera_p2p_tracker_relayed_total", "Signaling messages relayed between peers, by kind (offer, answer).", &["kind"]);
+
 /// Exported in this order.
 pub static CATALOG: &[&Family] = &[
     &HTTP_REQUESTS,
@@ -130,4 +138,10 @@ pub static CATALOG: &[&Family] = &[
     &INCIDENTS_OPEN,
     &ORIGIN_OUTAGES_OPEN,
     &BUILD_INFO,
+    &P2P_CONNECTIONS,
+    &P2P_PEERS,
+    &P2P_SWARMS,
+    &P2P_ANNOUNCES,
+    &P2P_REFUSED,
+    &P2P_RELAYED,
 ];

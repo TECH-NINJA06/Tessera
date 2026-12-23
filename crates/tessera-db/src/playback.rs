@@ -13,6 +13,9 @@ pub struct PlaybackIdRow {
     pub allowed_origins: Vec<String>,
     pub created_at: OffsetDateTime,
     pub disabled_at: Option<OffsetDateTime>,
+    /// Set for a saved clip's playback id: it plays only that clip.
+    #[sqlx(default)]
+    pub clip_id: Option<Uuid>,
 }
 
 pub async fn insert(
@@ -54,7 +57,7 @@ pub async fn list_for_asset(
     asset: Uuid,
 ) -> Result<Vec<PlaybackIdRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT * FROM playback_ids WHERE tenant_id = $1 AND asset_id = $2 AND disabled_at IS NULL
+        "SELECT * FROM playback_ids WHERE tenant_id = $1 AND asset_id = $2 AND disabled_at IS NULL AND clip_id IS NULL
          ORDER BY created_at",
     )
     .bind(tenant)
@@ -85,6 +88,8 @@ pub struct PlaybackLookup {
     pub policy: String,
     pub allowed_origins: Vec<String>,
     pub disabled: bool,
+    #[sqlx(default)]
+    pub clip_id: Option<Uuid>,
 }
 
 /// The edge's lookup, before the tenant is known (SECURITY DEFINER function).

@@ -35,6 +35,15 @@ if (r.status !== 200 || !master.startsWith("#EXTM3U")) throw new Error(`edge sai
 const unsigned = await fetch(`${env("TESSERA_EDGE_URL")}/${pb.id}.m3u8`);
 if (unsigned.status !== 403) throw new Error("signed playback without a token must be refused");
 
+// Clips: a snapped range with its own playback ID, played through the edge.
+const clip = await tessera.clips.create(asset.id, { start_s: 0.5, end_s: 1.5, title: "smoke" });
+if (clip.start_s !== 0 || !(clip.end_s > 1.5) || !clip.playback_id) throw new Error(`clip: ${JSON.stringify(clip)}`);
+const clips = await tessera.clips.list({ asset_id: asset.id });
+if (clips.data.length !== 1 || (await tessera.clips.get(clip.id)).title !== "smoke") throw new Error(`clips: ${JSON.stringify(clips)}`);
+const cr = await fetch(`${env("TESSERA_EDGE_URL")}/${clip.playback_id}.m3u8`);
+if (cr.status !== 200 || !(await cr.text()).startsWith("#EXTM3U")) throw new Error(`clip edge said ${cr.status}`);
+await tessera.clips.delete(clip.id);
+
 const headers = { "webhook-id": env("WEBHOOK_ID"), "webhook-timestamp": env("WEBHOOK_TS"), "webhook-signature": env("WEBHOOK_SIG") };
 const event = verifyWebhook(env("WEBHOOK_SECRET"), headers, env("WEBHOOK_BODY"), { now: Number(env("WEBHOOK_TS")) });
 if (event.type !== "asset.ready") throw new Error(`webhook type ${event.type}`);

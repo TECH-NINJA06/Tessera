@@ -34,6 +34,18 @@ pub struct ConnectionRow {
     pub region: Option<String>,
     /// Drives and agents: the tenant's own bucket their renditions stream from.
     pub streaming_connection_id: Option<Uuid>,
+    /// `customer`: the credentials stay in the customer's account; a VPC pool's workers hold them.
+    #[sqlx(default)]
+    pub credentials_location: String,
+    #[sqlx(default)]
+    pub vpc_pool_id: Option<Uuid>,
+}
+
+impl ConnectionRow {
+    /// Credentials held by the customer's VPC workers, never by Tessera.
+    pub fn customer_held(&self) -> bool {
+        self.credentials_location == "customer"
+    }
 }
 
 /// Name a drive's or agent's streaming bucket.

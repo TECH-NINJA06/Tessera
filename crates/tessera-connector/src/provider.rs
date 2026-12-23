@@ -472,6 +472,21 @@ pub fn open_unsealed(
     plain: &[u8],
     with_scope_probe: bool,
 ) -> Result<(crate::Connection, Credentials), OpenError> {
+    open_with(s, plain, with_scope_probe, false)
+}
+
+/// A customer-VPC worker opening a connection in the customer's own account: `ambient` lets an object store use the
+/// account's own identity (instance role, workload identity) when no keys were given.
+pub fn open_in_account(s: &SealedConnection<'_>, plain: &[u8], with_scope_probe: bool, ambient: bool) -> Result<(crate::Connection, Credentials), OpenError> {
+    open_with(s, plain, with_scope_probe, ambient)
+}
+
+fn open_with(
+    s: &SealedConnection<'_>,
+    plain: &[u8],
+    with_scope_probe: bool,
+    ambient: bool,
+) -> Result<(crate::Connection, Credentials), OpenError> {
     let provider: Provider = s
         .provider
         .parse()
@@ -480,7 +495,12 @@ pub fn open_unsealed(
         .map_err(|e| OpenError::Corrupt(format!("options: {e}")))?;
     let creds = Credentials::from_sealable(plain)
         .map_err(|e| OpenError::Corrupt(format!("credentials: {e}")))?;
-    let map = opendal_options(provider, &options, &creds);
+    let mut map = opendal_options(provider, &options, &creds);
+    if ambient && creds.kind() == "none" {
+        for k in ["disable_config_load", "disable_ec2_metadata", "disable_vm_metadata"] {
+            map.remove(k);
+        }
+    }
     // drive.file cannot be narrowed to one folder (it reaches what the app created or
     // the user picked), so Drive has no scope probe.
     let outside_probe = (with_scope_probe && !matches!(provider, Provider::Fs | Provider::Gdrive | Provider::Agent)).then(|| {

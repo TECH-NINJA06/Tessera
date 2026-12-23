@@ -18,6 +18,7 @@ use tessera_encode::encoders::{self, Encoders, VideoEncoder};
 use tessera_encode::ffmpeg::X264Settings;
 use tessera_encode::job::{self as cmd, AudioOut, Grid, Source, Thumbs, VideoOut};
 use tessera_encode::ladder;
+use tessera_encode::pertitle::{self, ProbeTarget};
 use tessera_encode::plan::{self, PlanParams, Rational};
 use tessera_encode::probe::MediaInfo;
 use tessera_encode::run::run_ffmpeg;
@@ -47,6 +48,8 @@ pub struct MediaConfig {
     pub straggler_factor: f64,
     /// Speech-recognition captions for assets that opt in (`TESSERA_ASR_CMD`).
     pub asr: Option<AsrConfig>,
+    /// AI index models (`TESSERA_AI_*`; Phase 4).
+    pub ai: tessera_index::Backends,
 }
 
 impl Default for MediaConfig {
@@ -61,6 +64,7 @@ impl Default for MediaConfig {
             chunk_parallelism: 2,
             straggler_factor: 2.0,
             asr: AsrConfig::from_env(),
+            ai: tessera_index::Backends::from_env(),
         }
     }
 }
@@ -235,7 +239,7 @@ fn rendition_from(
 
 /// Write `files` under `prefix` (recorded for the commit verifier), and to the
 /// mirror (D3) when the revision has one.
-async fn upload(
+pub(crate) async fn upload(
     conn: &Connection,
     prefix: &str,
     files: Vec<(String, Bytes)>,
@@ -405,10 +409,89 @@ pub async fn fast_start(
         .map_err(retry)?;
     tx.commit().await.map_err(retry)?;
 
+    let done = match l.vpc {
+        Some(_) => crate::vpc::fast_start(deps, job, &l, &info, &rungs).await,
+        None => fast_start_media(deps, job, &l, &info, &rungs, workflow_id).await,
+    };
+    let FastStartDone { ids, checksum, detail, video_renditions, written, encode_s } = match done {
+        Ok(d) => d,
+        Err(StepError::Fatal { code, detail }) => return Err(fatal(deps, job, &code, detail).await),
+        Err(e) => return Err(e),
+    };
+    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+    match revisions::transition(&mut tx, t, l.rev.id, RevisionState::FastStartReady, None)
+        .await
+        .map_err(retry)?
+    {
+        Transition::Applied | Transition::AlreadyThere => {}
+        other => return Err(retry(format!("revision moved during fast-start: {other:?}"))),
+    }
+    revisions::record_commit(&mut tx, t, l.rev.id, 1, &checksum, &[FAST_START_RUNG.to_string()])
+        .await
+        .map_err(retry)?;
+    tessera_db::webhooks::emit(
+        &mut tx,
+        t,
+        tessera_db::webhooks::ASSET_FAST_START_READY,
+        json!({"asset_id": l.asset.id, "revision_id": l.rev.id, "generation": 1, "renditions": ids}),
+    )
+    .await
+    .map_err(retry)?;
+    // Metered in the same transaction as the state change: exactly once per step.
+    let minutes = info.duration_s / 60.0;
+    for (kind, qty) in [
+        (usage::ENCODE_SOURCE_MINUTES, minutes),
+        (usage::ENCODE_RENDITION_MINUTES, minutes * video_renditions as f64),
+        (usage::STORAGE_BYTES_WRITTEN, written as f64),
+    ] {
+        usage::record(&mut tx, t, kind, qty, Some(l.asset.id), Some(l.rev.id), None)
+            .await
+            .map_err(retry)?;
+    }
+    jobs::finish(&mut tx, t, job_row.id, JobState::Succeeded, Some(&detail), None)
+        .await
+        .map_err(retry)?;
+    tx.commit().await.map_err(retry)?;
+    crate::slo::encoded("fast_start", info.duration_s, encode_s);
+    crate::slo::fast_start_ready(l.conn.tier(), info.duration_s, crate::slo::since(l.rev.created_at));
+    tracing::info!(revision = %l.rev.id, encode_s, "fast-start committed");
+    Ok(StageOutcome {
+        state: RevisionState::FastStartReady.as_str().into(),
+        generation: 1,
+        renditions: ids,
+    })
+}
+
+/// What fast-start's media part produced (generation 1 committed in storage).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FastStartDone {
+    pub ids: Vec<String>,
+    pub checksum: String,
+    pub detail: Value,
+    pub video_renditions: usize,
+    pub written: u64,
+    pub encode_s: f64,
+}
+
+/// A step's failure for the caller to record in D0 (media parts run without D0 on VPC workers).
+fn fatal_now(code: &str, detail: String) -> StepError {
+    StepError::Fatal { code: code.into(), detail }
+}
+
+/// Fast-start's media part: encode, package, upload and commit generation 1. No D0 access.
+pub async fn fast_start_media(
+    deps: &Deps,
+    job: &AssetJob,
+    l: &Loaded,
+    info: &MediaInfo,
+    rungs: &[String],
+    workflow_id: Option<&str>,
+) -> Result<FastStartDone, StepError> {
+    let t = job.tenant_id;
     let started = Instant::now();
     let scratch = Scratch::new(&deps.media.scratch_dir, &format!("fs-{}", l.rev.id))?;
     let path = |name: &str| scratch.0.join(name).to_string_lossy().into_owned();
-    let (grid, frame_duration) = grid_for(&info, &deps.media.plan);
+    let (grid, frame_duration) = grid_for(info, &deps.media.plan);
     let video_out = info.video.as_ref().and_then(|v| {
         rung_size(FAST_START_RUNG, v.display_width, v.display_height).map(|(w, h)| VideoOut {
             width: w,
@@ -416,6 +499,7 @@ pub async fn fast_start(
             cap_kbps: ladder::by_name(FAST_START_RUNG).map(|r| r.video_cap_kbps).unwrap_or(800),
             path: path("v_360p.mp4"),
             encoder: VideoEncoder::X264,
+            hdr: None,
         })
     });
     // EC-M07: every audio track (up to MAX_AUDIO_TRACKS) becomes an alternate
@@ -509,7 +593,7 @@ pub async fn fast_start(
     let proxy = RangeProxy::start(src_conn, &src_path, deps.proxy.clone(), 0)
         .await
         .map_err(retry)?;
-    let src = source_for(&proxy, deps, &info);
+    let src = source_for(&proxy, deps, info);
     let audio_only: Vec<AudioOut> = audio_outs.iter().map(|(_, o, ..)| o.clone()).collect();
     let caption_only: Vec<cmd::CaptionOut> = caption_outs.iter().map(|(_, o)| o.clone()).collect();
     let args = cmd::fast_start_args(
@@ -530,7 +614,7 @@ pub async fn fast_start(
         // the customer's problem, not a retry: but only ffmpeg's own failure says so.
         return Err(match e {
             tessera_encode::run::RunError::Failed { stderr, .. } => {
-                fatal(deps, job, "media.decode_failed", stderr).await
+                fatal_now("media.decode_failed", stderr)
             }
             other => retry(other),
         });
@@ -552,16 +636,12 @@ pub async fn fast_start(
         let expected = (info.duration_s * grid.fps.as_f64()).round().max(1.0);
         let decoded = frames as f64 / expected;
         if decoded < 0.9 {
-            return Err(fatal(
-                deps,
-                job,
-                "media.truncated",
+            return Err(fatal_now("media.truncated",
                 format!(
                     "only {:.0}% of the source decoded ({frames} of {expected} frames); it is corrupt or truncated",
                     decoded * 100.0
                 ),
-            )
-            .await);
+            ));
         }
         if decoded < 0.995 {
             warnings.push(format!("decoded {:.1}% of the source: encoded up to the last decodable frame", decoded * 100.0));
@@ -600,7 +680,7 @@ pub async fn fast_start(
         }
     }
     if renditions.is_empty() {
-        return Err(fatal(deps, job, "media.no_output", "nothing to encode".into()).await);
+        return Err(fatal_now("media.no_output", "nothing to encode".into()));
     }
     // The 64k audio track belongs to 240p, which the ladder adds later.
     let duration = renditions.iter().map(Rendition::duration_s).fold(0.0, f64::max);
@@ -628,7 +708,7 @@ pub async fn fast_start(
     let body = commit_body(
         1,
         RevisionState::FastStartReady,
-        &l,
+        l,
         &index,
         &index_sha,
         &thumbnails,
@@ -637,7 +717,7 @@ pub async fn fast_start(
     commit::commit_generation(&l.conn, &prefix, &records, &body, 1)
         .await
         .map_err(commit_err)?;
-    mirror_commit(deps, &l, &body).await?;
+    mirror_commit(deps, l, &body).await?;
     let checksum = sha256_hex(&commit::seal(&body));
 
     let ids: Vec<String> = renditions.iter().map(|r| r.id.clone()).collect();
@@ -653,54 +733,13 @@ pub async fn fast_start(
         "warnings": warnings,
         "elapsed_ms": started.elapsed().as_millis() as u64,
     });
-    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
-    match revisions::transition(&mut tx, t, l.rev.id, RevisionState::FastStartReady, None)
-        .await
-        .map_err(retry)?
-    {
-        Transition::Applied | Transition::AlreadyThere => {}
-        other => return Err(retry(format!("revision moved during fast-start: {other:?}"))),
-    }
-    revisions::record_commit(&mut tx, t, l.rev.id, 1, &checksum, &[FAST_START_RUNG.to_string()])
-        .await
-        .map_err(retry)?;
-    tessera_db::webhooks::emit(
-        &mut tx,
-        t,
-        tessera_db::webhooks::ASSET_FAST_START_READY,
-        json!({"asset_id": l.asset.id, "revision_id": l.rev.id, "generation": 1, "renditions": ids}),
-    )
-    .await
-    .map_err(retry)?;
-    // Metered in the same transaction as the state change: exactly once per step.
-    let minutes = info.duration_s / 60.0;
     let video_renditions = renditions
         .iter()
         .filter(|r| r.track.kind == tessera_packager::mp4::TrackKind::Video)
         .count()
         .max(1);
     let written: u64 = records.iter().map(|r| r.size).sum();
-    for (kind, qty) in [
-        (usage::ENCODE_SOURCE_MINUTES, minutes),
-        (usage::ENCODE_RENDITION_MINUTES, minutes * video_renditions as f64),
-        (usage::STORAGE_BYTES_WRITTEN, written as f64),
-    ] {
-        usage::record(&mut tx, t, kind, qty, Some(l.asset.id), Some(l.rev.id), None)
-            .await
-            .map_err(retry)?;
-    }
-    jobs::finish(&mut tx, t, job_row.id, JobState::Succeeded, Some(&detail), None)
-        .await
-        .map_err(retry)?;
-    tx.commit().await.map_err(retry)?;
-    crate::slo::encoded("fast_start", info.duration_s, encode_s);
-    crate::slo::fast_start_ready(l.conn.tier(), info.duration_s, crate::slo::since(l.rev.created_at));
-    tracing::info!(revision = %l.rev.id, encode_s, "fast-start committed");
-    Ok(StageOutcome {
-        state: RevisionState::FastStartReady.as_str().into(),
-        generation: 1,
-        renditions: ids,
-    })
+    Ok(FastStartDone { ids, checksum, detail, video_renditions, written, encode_s })
 }
 
 /// One chunk's output: per rung, the init segment and the kept segments.
@@ -719,7 +758,11 @@ struct ChunkEnv {
     frames_per_segment: u64,
     outputs: Vec<(String, u32, u32, u32)>,
     x: X264Settings,
+    /// Phase 4: the revision's per-title plan (CRF offsets per rung).
+    plan: Option<pertitle::Plan>,
     encoders: Encoders,
+    /// The source's HDR signal, for the HDR rungs among `outputs`.
+    hdr: Option<tessera_encode::hdr::HdrSignal>,
     scratch: PathBuf,
     timeout: Duration,
     last_index: u64,
@@ -738,10 +781,12 @@ async fn encode_chunk(env: Arc<ChunkEnv>, c: plan::ChunkSpec, attempt: u32) -> R
             cap_kbps: *cap,
             path: dir.join(format!("{id}.mp4")).to_string_lossy().into_owned(),
             encoder: env.encoders.for_codec(ladder::codec_of(id)).unwrap_or_default(),
+            hdr: env.hdr.clone().filter(|_| tessera_encode::hdr::is_hdr_rung(id)),
         })
         .collect();
+    let offsets: Vec<f32> = env.outputs.iter().map(|(id, ..)| env.plan.as_ref().map_or(0.0, |p| p.crf_offset(id))).collect();
     let started = Instant::now();
-    let args = cmd::ladder_chunk_args(&env.src, &env.grid, c.encode_start(), c.encode_frames(), &outs, &env.x);
+    let args = cmd::ladder_chunk_args_tuned(&env.src, &env.grid, c.encode_start(), c.encode_frames(), &outs, &env.x, &offsets);
     run_ffmpeg(&env.ffmpeg, &args, &dir, env.timeout).await.map_err(retry)?;
     let encode_s = started.elapsed().as_secs_f64();
     let keep = if c.index == env.last_index { Keep::ToEnd } else { Keep::Frames(c.frames) };
@@ -869,6 +914,9 @@ fn rung_outputs<'a>(info: &MediaInfo, rungs: impl IntoIterator<Item = &'a String
             continue;
         }
         let Some(r) = ladder::by_name(rung) else { continue };
+        if tessera_encode::hdr::is_hdr_rung(rung) && v.hdr.is_none() {
+            continue;
+        }
         if let Some((w, h)) = ladder::output_size(&r, v.display_width, v.display_height) {
             out.push((rung.clone(), w, h, r.video_cap_kbps));
         }
@@ -1078,7 +1126,9 @@ async fn add_rungs(
                     frames_per_segment,
                     outputs: outputs.clone(),
                     x: x264(&deps.media.ladder_preset, deps.media.crf),
+                    plan: pertitle::Plan::from_spec(&l.rev.ladder_spec.0),
                     encoders: encoders::detect(&deps.media.ffmpeg).await,
+                    hdr: tessera_encode::hdr::signal(info),
                     scratch: scratch.0.clone(),
                     timeout: chunk_timeout(deps),
                     last_index: chunk_plan.chunks.last().map(|c| c.index).unwrap_or(0),
@@ -1236,7 +1286,7 @@ struct Extras {
 }
 
 /// ISO 639-2 (what containers carry) to the ISO 639-1 codes Whisper expects.
-fn whisper_language(l: Option<&str>) -> Option<&str> {
+pub(crate) fn whisper_language(l: Option<&str>) -> Option<&str> {
     const MAP: &[(&str, &str)] = &[
         ("eng", "en"), ("spa", "es"), ("fra", "fr"), ("fre", "fr"), ("deu", "de"), ("ger", "de"), ("ita", "it"),
         ("por", "pt"), ("nld", "nl"), ("dut", "nl"), ("rus", "ru"), ("jpn", "ja"), ("kor", "ko"), ("zho", "zh"),
@@ -1340,6 +1390,70 @@ async fn extras(
     Ok(out)
 }
 
+/// Phase 4 (`Feature::PerTitle`): analyse the source and store the revision's per-title plan, once, before the
+/// ladder. A failed analysis is recorded and the default ladder used; flag off leaves the ladder untouched.
+async fn per_title_plan(
+    deps: &Deps,
+    l: &mut Loaded,
+    info: &MediaInfo,
+    gen1: &Index,
+    requested: &[String],
+    workflow_id: Option<&str>,
+) -> Result<(), StepError> {
+    let t = l.rev.tenant_id;
+    let Some(v) = info.video.as_ref().filter(|_| l.rev.ladder_spec.0.get("per_title").is_none()) else { return Ok(()) };
+    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+    let on = tessera_db::features::enabled(&mut tx, t, tessera_core::features::Feature::PerTitle).await.map_err(retry)?;
+    tx.commit().await.map_err(retry)?;
+    if !on {
+        return Ok(());
+    }
+    let mut bases: Vec<&str> = requested.iter().map(|r| ladder::split_name(r).1).chain([FAST_START_RUNG]).collect();
+    bases.sort_by_key(|b| ladder::by_name(b).map(|r| r.height).unwrap_or(0));
+    bases.dedup();
+    let targets: Vec<ProbeTarget> = bases
+        .iter()
+        .filter_map(|b| {
+            let r = ladder::by_name(b)?;
+            let (width, height) = ladder::output_size(&r, v.display_width, v.display_height)?;
+            Some(ProbeTarget { rung: b.to_string(), width, height, cap_kbps: r.video_cap_kbps, fixed: *b == FAST_START_RUNG })
+        })
+        .collect();
+    if targets.len() < 2 {
+        return Ok(());
+    }
+    let (grid, frame_duration) = grid_for(info, &deps.media.plan);
+    let total_frames: u64 = gen1
+        .renditions
+        .iter()
+        .find(|r| r.id == FAST_START_RUNG)
+        .map(|r| r.segments.iter().map(|s| s.d / frame_duration).sum())
+        .unwrap_or(0);
+    let scratch = Scratch::new(&deps.media.scratch_dir, &format!("pertitle-{}", l.rev.id))?;
+    let (src_conn, src_path) = crate::d1::source(deps, t, l.rev.id, &l.conn, &l.asset.source_path, workflow_id).await?;
+    let proxy = RangeProxy::start(src_conn, &src_path, deps.proxy.clone(), 0).await.map_err(retry)?;
+    let x = x264(&deps.media.ladder_preset, deps.media.crf);
+    let src = source_for(&proxy, deps, info);
+    let analysis = pertitle::analyze(&deps.media.ffmpeg, &src, &grid, total_frames, &targets, &x, &scratch.0, chunk_timeout(deps)).await;
+    proxy.shutdown().await;
+    let plan = match analysis {
+        Ok(a) => {
+            let p = pertitle::choose(&a, &pertitle::Params::default());
+            tracing::info!(revision = %l.rev.id, dropped = ?p.dropped, analysis_s = a.elapsed_s, "per-title plan");
+            serde_json::to_value(p).expect("plan serializes")
+        }
+        Err(e) => {
+            tracing::warn!(revision = %l.rev.id, error = %e, "per-title analysis failed: default ladder");
+            pertitle::failed(&e.to_string())
+        }
+    };
+    let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
+    revisions::set_per_title(&mut tx, t, l.rev.id, &plan).await.map_err(retry)?;
+    tx.commit().await.map_err(retry)?;
+    l.rev.ladder_spec.0["per_title"] = plan;
+    Ok(())
+}
+
 /// Step 3: the chunked ladder. Writes the rungs the asset's storage policy builds at ingest (eager: all; lazy: the
 /// 720p anchor; archive: none beyond fast-start's 360p), commits generation 2 and moves the revision to `committed`;
 pub async fn encode_ladder(
@@ -1348,7 +1462,7 @@ pub async fn encode_ladder(
     workflow_id: Option<&str>,
 ) -> Result<StageOutcome, StepError> {
     let t = job.tenant_id;
-    let l = load_job(deps, job).await?;
+    let mut l = load_job(deps, job).await?;
     match l.rev.state() {
         Some(RevisionState::FastStartReady | RevisionState::Encoding) => {}
         Some(RevisionState::Committed) => {
@@ -1371,8 +1485,6 @@ pub async fn encode_ladder(
         .as_ref()
         .and_then(|m| serde_json::from_value(m.0.clone()).ok())
         .ok_or_else(|| retry("no probe metadata"))?;
-    let prefix = l.revision_prefix();
-    let (gen1, _) = read_index(&l).await?;
     let requested: Vec<String> = serde_json::from_value(l.rev.ladder_spec.0["rungs"].clone()).unwrap_or_default();
     let policy = policy_of(&l.asset);
 
@@ -1382,43 +1494,28 @@ pub async fn encode_ladder(
         .map_err(retry)?;
     tx.commit().await.map_err(retry)?;
 
-    let started = Instant::now();
-    // Extras first: their caption files exist before any manifest names them.
-    let mut base = gen1.clone();
-    let extra = extras(deps, &l, &info, &base.captions, workflow_id).await?;
-    base.captions.extend(extra.captions.iter().cloned());
-    let outputs = rung_outputs(&info, requested.iter().filter(|r| policy.ingests(r)));
-    let encoded = outputs.len();
-    let mut layered = add_rungs(deps, &l, &info, &base, outputs, workflow_id, true, None).await?;
-    layered.records.extend(extra.records);
-
-    let gen1_body = match commit::read_commit(&l.conn, &prefix).await.map_err(retry)? {
-        commit::CommitRead::Committed(b) => b,
-        other => return Err(retry(format!("generation 1 not readable: {other:?}"))),
+    let done = match l.vpc {
+        Some(_) => crate::vpc::ladder(deps, job, &l, &info, &requested).await,
+        // Per-title needs the media, so it runs here only: a VPC tenant's control plane can't read it.
+        None => match read_index(&l).await {
+            Ok((gen1, _)) => match per_title_plan(deps, &mut l, &info, &gen1, &requested, workflow_id).await {
+                Ok(()) => ladder_media(deps, &l, &info, &requested, workflow_id, true).await,
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        },
     };
-    let body = commit_body(
-        2,
-        RevisionState::Committed,
-        &l,
-        &layered.index,
-        &layered.index_sha,
-        &gen1_body["thumbnails"],
-        gen1_body["objects"].as_u64().unwrap_or(0) as usize + layered.records.len(),
-    );
-    commit::commit_generation(&l.conn, &prefix, &layered.records, &body, 2)
-        .await
-        .map_err(commit_err)?;
-    mirror_commit(deps, &l, &body).await?;
-    let checksum = sha256_hex(&commit::seal(&body));
-
-    let encode_s = started.elapsed().as_secs_f64();
-    let encoders_used = encoders::detect(&deps.media.ffmpeg).await;
-    let rungs = video_rungs(&layered.renditions);
+    let done = match done {
+        Ok(d) => d,
+        Err(StepError::Fatal { code, detail }) => return Err(fatal(deps, job, &code, detail).await),
+        Err(e) => return Err(e),
+    };
+    let (checksum, rungs, encoded, written, encode_s) = (&done.checksum, &done.rungs, done.encoded, done.written, done.elapsed_s);
     let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
     revisions::transition(&mut tx, t, l.rev.id, RevisionState::Committed, None)
         .await
         .map_err(retry)?;
-    revisions::record_commit(&mut tx, t, l.rev.id, 2, &checksum, &rungs)
+    revisions::record_commit(&mut tx, t, l.rev.id, 2, checksum, rungs)
         .await
         .map_err(retry)?;
     tessera_db::webhooks::emit(
@@ -1429,7 +1526,6 @@ pub async fn encode_ladder(
     )
     .await
     .map_err(retry)?;
-    let written: u64 = layered.records.iter().map(|r| r.size).sum();
     for (kind, qty) in [
         (usage::ENCODE_RENDITION_MINUTES, info.duration_s / 60.0 * encoded as f64),
         (usage::STORAGE_BYTES_WRITTEN, written as f64),
@@ -1438,6 +1534,8 @@ pub async fn encode_ladder(
             .await
             .map_err(retry)?;
     }
+    // Phase 4: queue the AI index when the tenant has it on.
+    crate::index::queue(&mut tx, &l.asset, l.rev.id, &l.rev.ladder_spec.0, info.duration_s).await.map_err(retry)?;
     // The asset now plays this revision; the one it replaces is superseded.
     if let Some(prev) = l.asset.current_revision_id.filter(|p| *p != l.rev.id) {
         revisions::transition(&mut tx, t, prev, RevisionState::Superseded, None)
@@ -1446,6 +1544,13 @@ pub async fn encode_ladder(
         assets::set_current_revision(&mut tx, t, l.asset.id, l.rev.id)
             .await
             .map_err(retry)?;
+    }
+    if l.vpc.is_some() {
+        for (index, secs) in &done.chunk_times {
+            let j = jobs::start(&mut tx, t, l.rev.id, JobKind::EncodeChunk, *index as u32, &deps.worker_id, workflow_id).await.map_err(retry)?;
+            let d = json!({"chunk": index, "encode_s": secs, "vpc_pool_id": l.vpc});
+            jobs::finish(&mut tx, t, j.id, JobState::Succeeded, Some(&d), None).await.map_err(retry)?;
+        }
     }
     let ladder_job = jobs::start(&mut tx, t, l.rev.id, JobKind::Package, 0, &deps.worker_id, workflow_id)
         .await
@@ -1456,16 +1561,15 @@ pub async fn encode_ladder(
         ladder_job.id,
         JobState::Succeeded,
         Some(&json!({
-            "chunks": layered.chunks,
-            "speculative_attempts": layered.speculative,
+            "chunks": done.chunks,
+            "speculative_attempts": done.speculative,
             "rungs": rungs,
             "storage_policy": policy.as_str(),
-            "captions_added": extra.captions.iter().map(|c| &c.id).collect::<Vec<_>>(),
-            "extras_s": extra.elapsed_s,
-            "warnings": extra.warnings,
-            "av1_encoder": requested.iter().any(|r| ladder::codec_of(r) == ladder::VideoCodec::Av1).then(|| {
-                encoders_used.for_codec(ladder::VideoCodec::Av1).map(|e| e.ffmpeg_name())
-            }),
+            "captions_added": done.captions_added,
+            "extras_s": done.extras_s,
+            "warnings": done.warnings,
+            "av1_encoder": done.av1_encoder,
+            "hdr": l.rev.ladder_spec.0.get("hdr"),
             "elapsed_s": encode_s,
             "realtime_factor": if encode_s > 0.0 { info.duration_s / encode_s } else { 0.0 },
         })),
@@ -1478,11 +1582,92 @@ pub async fn encode_ladder(
     crate::slo::full_ladder_ready(l.conn.tier(), &l.asset.storage_policy, info.duration_s, crate::slo::since(l.rev.created_at));
     // The ladder was the last step to read the source: free the D1 copy.
     crate::d1::release(deps, l.rev.id);
-    tracing::info!(revision = %l.rev.id, chunks = layered.chunks, encode_s, "ladder committed");
+    tracing::info!(revision = %l.rev.id, chunks = done.chunks, encode_s, "ladder committed");
     Ok(StageOutcome {
         state: RevisionState::Committed.as_str().into(),
         generation: 2,
-        renditions: rungs,
+        renditions: done.rungs,
+    })
+}
+
+/// What the ladder's media part produced (generation 2 committed in storage).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LadderDone {
+    pub checksum: String,
+    pub rungs: Vec<String>,
+    pub encoded: usize,
+    pub written: u64,
+    pub chunks: usize,
+    pub speculative: u32,
+    pub chunk_times: Vec<(u64, f64)>,
+    pub captions_added: Vec<String>,
+    pub extras_s: f64,
+    pub warnings: Vec<String>,
+    pub av1_encoder: Value,
+    pub elapsed_s: f64,
+}
+
+/// The ladder's media part: extras, chunked encodes, manifests and the generation 2 commit. With `chunk_rows`, one
+/// D0 job row per chunk (local workers only).
+pub async fn ladder_media(
+    deps: &Deps,
+    l: &Loaded,
+    info: &MediaInfo,
+    requested: &[String],
+    workflow_id: Option<&str>,
+    chunk_rows: bool,
+) -> Result<LadderDone, StepError> {
+    let prefix = l.revision_prefix();
+    let (gen1, _) = read_index(l).await?;
+    let policy = policy_of(&l.asset);
+
+    let started = Instant::now();
+    // Extras first: their caption files exist before any manifest names them.
+    let mut base = gen1.clone();
+    let extra = extras(deps, l, info, &base.captions, workflow_id).await?;
+    base.captions.extend(extra.captions.iter().cloned());
+    let outputs = rung_outputs(info, requested.iter().filter(|r| policy.ingests(r) && pertitle::keeps(&l.rev.ladder_spec.0, r)));
+    let encoded = outputs.len();
+    let mut layered = add_rungs(deps, l, info, &base, outputs, workflow_id, chunk_rows, None).await?;
+    layered.records.extend(extra.records);
+
+    let gen1_body = match commit::read_commit(&l.conn, &prefix).await.map_err(retry)? {
+        commit::CommitRead::Committed(b) => b,
+        other => return Err(retry(format!("generation 1 not readable: {other:?}"))),
+    };
+    let body = commit_body(
+        2,
+        RevisionState::Committed,
+        l,
+        &layered.index,
+        &layered.index_sha,
+        &gen1_body["thumbnails"],
+        gen1_body["objects"].as_u64().unwrap_or(0) as usize + layered.records.len(),
+    );
+    commit::commit_generation(&l.conn, &prefix, &layered.records, &body, 2)
+        .await
+        .map_err(commit_err)?;
+    mirror_commit(deps, l, &body).await?;
+    let checksum = sha256_hex(&commit::seal(&body));
+
+    let encode_s = started.elapsed().as_secs_f64();
+    let encoders_used = encoders::detect(&deps.media.ffmpeg).await;
+    let rungs = video_rungs(&layered.renditions);
+    Ok(LadderDone {
+        written: layered.records.iter().map(|r| r.size).sum(),
+        checksum,
+        rungs,
+        encoded,
+        chunks: layered.chunks,
+        speculative: layered.speculative,
+        chunk_times: layered.chunk_times.clone(),
+        captions_added: extra.captions.iter().map(|c| c.id.clone()).collect(),
+        extras_s: extra.elapsed_s,
+        warnings: extra.warnings,
+        av1_encoder: json!(requested.iter().any(|r| ladder::codec_of(r) == ladder::VideoCodec::Av1).then(|| {
+            encoders_used.for_codec(ladder::VideoCodec::Av1).map(|e| e.ffmpeg_name())
+        })),
+        elapsed_s: encode_s,
     })
 }
 
@@ -1554,6 +1739,10 @@ async fn load_rung(deps: &Deps, rj: &RungJob, workflow_id: Option<&str>, mark_ru
         .unwrap_or_default();
     let job = rj.asset_job();
     let l = load_job(deps, &job).await?;
+    if l.vpc.is_some() {
+        let why = "rung jobs (lazy materialization, demotion) do not run on customer-VPC workers yet".to_string();
+        return Err(rung_job_fatal(deps, rj, "vpc.rung_jobs_unsupported", why).await);
+    }
     if l.rev.state() != Some(RevisionState::Committed) || l.asset.current_revision_id != Some(l.rev.id) {
         let mut tx = deps.db.tenant_tx(t).await.map_err(retry)?;
         demand::finish_job(&mut tx, t, rj.job_id, JobState::Cancelled, Some(&json!({"outcome": "revision no longer current"})), None)
@@ -1635,7 +1824,9 @@ pub async fn rung_chunk(deps: &Deps, task: &ChunkTask) -> Result<ChunkDone, Step
         frames_per_segment: grid.gop_frames * deps.media.plan.gops_per_segment,
         outputs: task.outputs.clone(),
         x: x264(&deps.media.ladder_preset, deps.media.crf),
+        plan: pertitle::Plan::from_spec(&l.rev.ladder_spec.0),
         encoders: encoders::detect(&deps.media.ffmpeg).await,
+        hdr: tessera_encode::hdr::signal(&info),
         scratch: scratch.0.clone(),
         timeout: chunk_timeout(deps),
         last_index: task.last_index,
@@ -1853,7 +2044,7 @@ mod tests {
         for c in &p.chunks {
             for (i, encoder) in [VideoEncoder::X264, av1].into_iter().enumerate() {
                 let path = dir.path().join(format!("c{}_{i}.mp4", c.index)).to_string_lossy().into_owned();
-                let out = VideoOut { width: 640, height: 360, cap_kbps: if i == 0 { 800 } else { 480 }, path: path.clone(), encoder };
+                let out = VideoOut { width: 640, height: 360, cap_kbps: if i == 0 { 800 } else { 480 }, path: path.clone(), encoder, hdr: None };
                 let args = cmd::ladder_chunk_args(&src, &grid, c.encode_start(), c.encode_frames(), &[out], &x264("faster", 23.0));
                 let t = Instant::now();
                 run_ffmpeg("ffmpeg", &args, dir.path(), Duration::from_secs(300)).await.unwrap();
